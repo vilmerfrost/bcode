@@ -1,0 +1,162 @@
+namespace bcode
+
+struct Doc { declaration: bool, phrase: bool, path: str, size: u64, tf: Vec<u64>, line: u64, score: f64 = 0.0 }
+struct Corpus { phrase: str, terms: Vec<str>, docs: Vec<Doc> = [], df: Vec<u64>, bytes: u64 = 0, count: u64 = 0 }
+
+fn corpus(task: str) -> Corpus {
+    let terms: Vec<str> = []
+    let s = bcode.util.lower(task)
+    let i: u64 = 0
+    while i < s.len() && terms.len() < 24 {
+        if !bcode.util.is_word(s.byte(i)) { i += 1; continue }
+        let start = i
+        while i < s.len() && bcode.util.is_word(s.byte(i)) { i += 1 }
+        let term = s[start..i].clone()
+        if !terms.contains(term) { terms.push(term) }
+    }
+    let df = Vec.filled(terms.len(), 0u64)
+    Corpus { phrase: s.trim().clone(), terms, df }
+}
+
+fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs } {
+    let s = bcode.util.lower(data)
+    let tf: Vec<u64> = []
+    let first = s.len()
+    let found = false
+    for i in 0..c.terms.len() {
+        let term = c.terms[i]
+        let freq: u64 = if bcode.util.lower(path).contains(term) { 4 } else { 0 }
+        let at: u64 = 0
+        while at < s.len() && freq < 128 {
+            let hit = s.find_from(term, at) ?? break
+            first = std.num.min(first, hit)
+            freq += 1
+            at = hit + term.len()
+        }
+        if freq > 0 { found = true; c.df[i] += 1 }
+        tf.push(freq)
+    }
+    c.bytes += s.len()
+    c.count += 1
+    if !found { return }
+    let phrase = s.find(c.phrase) ?? s.len()
+    if phrase < s.len() { first = phrase }
+    let line: u64 = 1
+    if first < s.len() { for i in 0..first { if s.byte(i) == '\n' { line += 1 } } }
+    let declaration = for sym in symbols(p, language(path), data) {
+        if c.terms.contains(bcode.util.lower(sym.name)) { break true }
+    } else { false }
+    c.docs.push(Doc { declaration, phrase: phrase < s.len(), path: path.clone(), size: s.len(), tf, line })
+}
+
+fn rank(mut c: Corpus, recent: Map<str, u64>) {
+    let avg = (c.bytes + 1).to_f64() / (c.count + 1).to_f64()
+    for doc in mut c.docs {
+        let score = 0.0
+        for i in 0..doc.tf.len() {
+            let f = doc.tf[i].to_f64()
+            let idf = std.f64.ln((c.count.to_f64() + 1.0) / (c.df[i].to_f64() + 0.5))
+            score += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * doc.size.to_f64() / avg))
+        }
+        if doc.phrase { score += 3.0 }
+        if doc.declaration { score += 5.0 }
+        doc.score = score * (1.0 + 0.06 * (recent.get(doc.path) ?? 0).to_f64())
+    }
+    c.docs.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.path.cmp(b.path) } }
+}
+
+fn excerpt(p: Policy, d: Doc, terms: Vec<str>, data: str, cap: u64) -> str needs { std.sys.Fs } {
+    let lines = data.lines()
+    let start = d.line
+    let end = start + 12
+    let best: u64 = 0
+    for s in symbols(p, language(d.path), data) {
+        if s.start == 0 || s.start > s.end || s.end > lines.len() { continue }
+        let score: u64 = if s.start <= d.line && d.line <= s.end { 1 } else { 0 }
+        let name = bcode.util.lower(s.name)
+        for term in terms {
+            if name == term { score += 5 }
+            else if name.contains(term) { score += 2 }
+        }
+        if score > best { start = s.start; end = s.end; best = score }
+    }
+    end = std.num.min(end, lines.len())
+    if start > end { return "" }
+    let out = "${d.path}:$start..$end\n"
+    for i in start - 1..end {
+        out.push(lines[i])
+        out.push("\n")
+        if out.len() > cap { break }
+    }
+    move out
+}
+
+fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } {
+    let recent = activity(p, q.rev) ?? Map.new()
+    rank(mut c, recent)
+    let body: str = ""
+    let cut = partial
+    let count: u64 = 0
+    for d in c.docs {
+        if body.len() >= cap { cut = true; break }
+        let data = source(p, d.path, q.rev) ?? continue
+        let part = excerpt(p, d, c.terms, data, cap - body.len())
+        if part.len() > cap - body.len() { cut = true }
+        body.push(clip(part, cap - body.len()))
+        count += 1
+    }
+    if !q.json { return body }
+    "{\"content\":${quoted(body)},\"count\":$count,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut}"
+}
+
+struct Scan { rows: Rows, re: Option<regex.Matcher>, index: Corpus, fuel: u64 = 64000000 }
+
+fn collect(p: Policy, q: Query, path: str, data: str, mut scan: Scan, cap: u64) needs { std.sys.Fs } {
+    if q.op == "pack" { index_doc(p, mut scan.index, path, data) }
+    else { search_file(q, path, data, scan.re, mut scan.rows, cap, mut scan.fuel) }
+}
+
+fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let glob = matcher(if q.op == "glob" { q.arg } else { q.glob })?
+    let scan = Scan { rows: Rows {}, re: pattern(q)?, index: corpus(q.arg) }
+    if q.rev != "" {
+        let r = repository(p)?
+        defer bgit.close(move r)
+        q.rev = r.resolve(q.rev)?.hex()
+        for path in revision_files(p, mut r, q.rev, glob)? {
+            if scan.rows.cut { break }
+            let data = history(p, mut r, q.rev, path) ?? continue
+            collect(p, q, path, data, mut scan, cap)
+        }
+    } else {
+        for path in checkout_files(p, glob)? {
+            if scan.rows.cut { break }
+            if q.op == "glob" {
+                let row = if q.json { quoted(path) } else { path.clone() }
+                if !scan.rows.add(move row, cap) { break }
+                continue
+            }
+            let data = working(p, path) ?? continue
+            collect(p, q, path, data, mut scan, cap)
+        }
+    }
+    if q.op == "pack" { return pack_answer(p, q, mut scan.index, cap, scan.rows.cut) }
+    scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
+}
+
+fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if q.arg == "" { fail bgit.bad_args("missing argument") }
+    let cap = ceiling(p, q)
+    if q.op == "git" { return git_answer(p, q)? }
+    if q.op == "read" || q.op == "outline" {
+        let data = source(p, q.arg, q.rev)?
+        if q.op == "read" { return read_answer(q, data, cap)? }
+        return outline_answer(p, q, data, cap)
+    }
+    if q.op == "glob" && q.rev != "" { fail bgit.bad_args("glob uses the checkout") }
+    if q.op == "search" || q.op == "glob" || q.op == "pack" {
+        let request = q.clone()
+        return enumerate(p, mut request, cap)?
+    }
+    fail bgit.bad_args("unknown command")
+}

@@ -1,0 +1,158 @@
+namespace bcode
+
+fn swap_parents(root: str) -> bool needs { std.sys.Fs } {
+    for _ in 0..200 {
+        std.sys.Fs.rename("$root/live", "$root/saved") ?? return false
+        std.sys.Fs.rename("$root/link", "$root/live") ?? return false
+        std.sys.Fs.rename("$root/live", "$root/link") ?? return false
+        std.sys.Fs.rename("$root/saved", "$root/live") ?? return false
+    }
+    true
+}
+
+fn race_checks(p: Policy, outside: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let root = p.root.clone()
+    std.sys.Fs.make_dir_all("$root/live")?
+    std.sys.write_text("$root/live/visible", "inside")?
+    std.sys.Fs.symlink(outside, "$root/link")?
+    if !refused_read(p, "link/visible") { return false }
+    let safe = true
+    scope {
+        let writer = fork { swap_parents(root) }
+        for _ in 0..400 {
+            let data = working(p, "live/visible") ?? continue
+            if data != "inside" { safe = false }
+        }
+        if !std.tasks.Task.join_ok(move writer) { safe = false }
+    }
+    safe
+}
+
+fn churn(root: str, rounds: u64) -> bool needs { std.sys.Fs } {
+    for i in 0..rounds {
+        std.sys.write_text("$root/moving", "change $i\n") ?? return false
+        std.sys.Fs.rename("$root/moving", "$root/moved") ?? return false
+        std.sys.Fs.rename("$root/moved", "$root/moving") ?? return false
+    }
+    true
+}
+
+fn reader(p: Policy, i: u64, glob: bool) -> bool needs { std.sys.Fs } {
+    for j in 0..8 {
+        let q = if (i + j) % 2 == 0 { Query { op: "search", arg: "change" } }
+            else if glob { Query { op: "glob", arg: "**/*" } }
+            else { Query { op: "read", arg: "live/visible" } }
+        let answer = execute(p, q) ?? return false
+        if !valid_json(answer) || answer.contains(MARK) { return false }
+    }
+    true
+}
+
+fn parallel(p: Policy, many: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let ids = [i for i in 0u64..if many { 12u64 } else { 2u64 }]
+    let ok = true
+    scope {
+        let writer = fork { churn(p.root, 160) }
+        let results = std.tasks.par_map(ids) { i => reader(p, i, !many) }
+        for success in results { if !success { ok = false } }
+        if !std.tasks.Task.join_ok(move writer) { ok = false }
+    }
+    ok
+}
+
+fn policy_check(p: Policy, outside: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bgit.GitError } {
+    let file = "${p.root}/bcode.toml"
+    std.sys.write_text(file, "allowed_roots = [${quoted(p.root)}]\nextra_deny_globs = [\"*.hidden\"]\nmax_tokens = 20\n")?
+    std.sys.write_text("${p.root}/a.hidden", MARK)?
+    let cfg = policy(p.root, "")?
+    let answer = rpc_tool(cfg, "code_read", "{\"path\":\"a.hidden\"}")
+    let denied_root = rpc_tool(cfg, "code_glob", "{\"root\":${quoted(outside)},\"pattern\":\"*\"}")
+    let good = refused_read(cfg, "bcode.toml") && refused_read(cfg, "a.hidden") && cfg.budget == 20 &&
+        answer.contains("\"isError\":true") && denied_root.contains("\"isError\":true")
+    std.sys.write_text(file, "allowed_roots = [${quoted(outside)}]\n")?
+    let blocked = try { let _ = policy(p.root, "")?; false } catch { bgit.GitError { .. } => true }
+    std.sys.Fs.remove(file)?
+    std.sys.Fs.remove("${p.root}/a.hidden")?
+    good && blocked
+}
+
+fn nasty_patterns(p: Policy) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let large: str = ""
+    for _ in 0..102400 { large.push("a") }
+    std.sys.write_text("${p.root}/big.txt", large)?
+    let now = std.perf.now_ns()
+    for pat in ["(a+)+b", "(.*a){25}"] {
+        let answer = try { execute(p, Query { op: "search", arg: pat.clone(), regex: true, glob: "big.txt" })? }
+            catch { bgit.GitError { code, .. } => { if code is .BadArgs { continue }; return false } }
+        if !valid_json(answer) { return false }
+    }
+    std.sys.Fs.remove("${p.root}/big.txt")?
+    std.perf.now_ns() - now < 30000000000
+}
+
+const LIST_REQUEST: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+
+fn rpc_checks(p: Policy) -> bool needs { std.sys.Fs } {
+    let list = respond(p, LIST_REQUEST, false)
+    let off = respond(p, LIST_REQUEST, true)
+    let answer = rpc_tool(p, "code_read", r#"{"path":"CLIENT.PEM"}"#)
+    for name in TOOLS { if !list.contains(name) { return false } }
+    list.len() + 1 <= 2200 && valid_json(list) && off.contains("\"tools\":[]") && answer.contains("\"isError\":true") && !answer.contains(MARK)
+}
+
+fn report(n: u64, label: str, success: bool) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let result = if success { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("$n $result $label\n")?
+    if success { 1 } else { 0 }
+}
+
+fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bgit.GitError } {
+    let dir = std.r#test.TempDir.with_prefix("bcode-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base = canonical(dir.path())?
+    let root = "$base/repo"
+    let outside = "$base/outside"
+    std.sys.Fs.make_dir_all("$root/sub")?
+    std.sys.Fs.make_dir_all(outside)?
+    std.sys.write_text("$outside/visible", MARK)?
+    let p = Policy { root: root.clone() }
+    let total = report(1, "parent swaps", race_checks(p, outside)?)?
+    let safe = true
+    for name in ["../outside/visible", "live/../live/visible", "link/../visible", "/etc/passwd", "live\\visible"] {
+        if !refused_read(p, name) { safe = false }
+    }
+    total += report(2, "lexical traversal", safe)?
+    for name in PRIVATE_NAMES { std.sys.write_text("$root/$name", MARK)? }
+    total += report(3, "case folding", refused_read(p, "CLIENT.PEM") && refused_read(p, "Prod.Env") && refused_read(p, "sub/Credentials.JSON"))?
+    std.sys.write_text("$root/.git", "gitdir: $outside\n")?
+    let pointer = denied(p, Query { op: "git", arg: "status" })
+    std.sys.Fs.remove("$root/.git")?
+    git_fixture(root)?
+    std.sys.write_text("$root/.git/index", "DIRC")?
+    total += report(4, "Git metadata", pointer && refused_read(p, ".git/index"))?
+    std.sys.Fs.write("$root/bad", [255, 0, 17])?
+    let corrupt = denied(p, Query { op: "git", arg: "status" }) && refused_read(p, "bad") && valid_json(respond(p, "{", false))
+    std.sys.Fs.remove("$root/.git/index")?
+    total += report(5, "binary and truncated input", corrupt)?
+    total += report(6, "moves during glob and search", parallel(p, false))?
+    let deep: str = "deep"
+    for _ in 0..24 { deep.push("/next") }
+    std.sys.Fs.make_dir_all("$root/$deep")?
+    std.sys.write_text("$root/$deep/leaf", "depth")?
+    total += report(7, "deep tree", execute(p, Query { op: "glob", arg: "leaf" })?.contains("$deep/leaf"))?
+    total += report(8, "secret names across commands", secret_checks(p)?)?
+    total += report(9, "policy parity", policy_check(p, outside)?)?
+    total += report(10, "alternate store and pack links", object_checks(p, outside)?)?
+    total += report(11, "hostile regex", nasty_patterns(p)?)?
+    total += report(12, "twelve readers during writes", parallel(p, true))?
+    total += report(13, "deleted historical file and budget", old_checks(p)?)?
+    total += report(14, "MCP discovery, disable and refusal", rpc_checks(p))?
+    total += report(15, "fenced Git changes and counts", withheld_check("$base/fenced")?)?
+    total += report(16, "repository and explicit root grants", roots_check(base)?)?
+    total += report(17, "strict MCP arguments", arguments_check(p))?
+    total += report(18, "emitted slice ranges", slices_check()?)?
+    total += report(19, "disabled torture exit", disabled_exit("torture-check") == 78)?
+    total += report(20, "conditional Python definitions", python_check())?
+    std.sys.Stdio.write_out("$total/20 passed, tools/list ${respond(p, LIST_REQUEST, false).len()} bytes\n")?
+    if total == 20 { 0 } else { 1 }
+}

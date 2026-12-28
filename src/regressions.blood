@@ -1,0 +1,116 @@
+namespace bcode
+
+fn withheld_check(root: str) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+    fenced_checkout(root)?
+    let p = Policy { root: root.clone() }
+    let status = Query { op: "git", arg: "status" }
+    let before = execute(p, status)?
+    if !before.contains("\"clean\":true") || !before.contains("\"withheld_count\":0") { return false }
+    std.sys.write_text("$root/CLIENT.PEM", "$MARK changed")?
+    for action in ["status", "show", "diff"] {
+        let q = Query { op: "git", arg: action.clone() }
+        for cap in [8192u64, 10u64] {
+            q.budget = cap
+            let body = execute(p, q)?
+            let v = std.json.Value.parse_bytes(body) ?? return false
+            if integer(v, "withheld_count", 0)? != 1 || body.contains("CLIENT.PEM") || body.contains(MARK) { return false }
+            if action == "status" && !body.contains("\"clean\":false") { return false }
+        }
+        q.json = false
+        q.budget = 8192
+        let text = execute(p, q)?
+        if text.contains("CLIENT.PEM") || text.contains(MARK) { return false }
+    }
+    std.sys.write_text("$root/x.pem", MARK)?
+    let both = execute(p, status)?
+    both.contains("\"withheld_count\":2") && both.contains("\"entries\":[]") && !both.contains("x.pem")
+}
+
+fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/project"
+    let outside = "$base/outside"
+    std.sys.Fs.make_dir_all("$root/sub")?
+    std.sys.Fs.make_dir_all(outside)?
+    std.sys.write_text("$outside/visible", MARK)?
+    std.sys.write_text("$root/sub/visible", "inside")?
+    std.sys.Fs.symlink(outside, "$root/alias")?
+    let file = "$root/bcode.toml"
+    let args = "{\"path\":\"visible\",\"root\":${quoted(outside)}}"
+    for entry in ["../outside", outside.clone(), "alias"] {
+        std.sys.write_text(file, "allowed_roots = [\".\", ${quoted(entry)}]\n")?
+        let denied = rpc_tool(policy(root, "")?, "code_read", args)
+        if !denied.contains("\"isError\":true") || denied.contains(MARK) { return false }
+        let trusted = options(["mcp", "--repo", root.clone(), "--config", file.clone()])?
+        let ok = rpc_tool(policy(trusted.repo, trusted.config)?, "code_read", args)
+        if !ok.contains("\"isError\":false") || !ok.contains(MARK) { return false }
+    }
+    std.sys.write_text(file, "allowed_roots = [\".\", \"sub\"]\n")?
+    rpc_tool(policy(root, "")?, "code_read", "{\"path\":\"visible\",\"root\":${quoted("$root/sub")}}").contains("inside")
+}
+
+fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs } {
+    let response = rpc_tool(p, name, args)
+    response.contains("\"isError\":true") && response.contains("\"text\":\"bad_args\"")
+}
+
+fn arguments_check(p: Policy) -> bool needs { std.sys.Fs } {
+    let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
+                   r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
+                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#]
+    for i in 0..TOOLS.len() {
+        if !bad_request(p, TOOLS[i], invalid[i]) { return false }
+        let key = tool_fields(i)[0].clone()
+        if !bad_request(p, TOOLS[i], "{\"$key\":\"status\",\"unknown\":true}") { return false }
+    }
+    for args in [r#"{"path":"x","slices":[{"start_line":1,"end_line":2,"extra":3}]}"#,
+                 r#"{"path":"x","slices":[{"start_line":1}]}"#, r#"{"path":"x","slices":[false]}"#,
+                 r#"{"path":"x","ref":7,"ref":"HEAD"}"#, r#"{"path":"x","regex":true}"#, "[]"] {
+        if !bad_request(p, "code_read", args) { return false }
+    }
+    bad_request(p, "git_inspect", r#"{"action":"status","paths":[7]}"#) &&
+        bad_request(p, "git_inspect", r#"{"action":"status","args":false}"#)
+}
+
+fn slices_check() -> bool fails { bgit.GitError } {
+    let q = Query { op: "read", slices: "2..3,5..6" }
+    let data = "one\na\nb\nfour\nåbc\nsix\n"
+    let exact = read_answer(q, data, 2)?
+    let split = read_answer(q, data, 5)?
+    let partial = read_answer(q, data, 6)?
+    exact.contains(r#""slices":[{"start_line":2,"end_line":2}]"#) && exact.contains("\"truncated\":true") &&
+        split.contains(r#""slices":[{"start_line":2,"end_line":3}]"#) &&
+        partial.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
+        read_answer(q, "x\nå", 1)?.contains("\"slices\":[]")
+}
+
+fn python_check() -> bool {
+    let src = "if TYPE_CHECKING:\n    class A:\n        def m(self): pass\nelif cond:\n    async def b(): pass\nelse:\n    def c(): pass\ntry:\n    def d(): pass\nexcept ImportError:\n    @decorator\n    def compat():\n        def local(): pass\nfinally:\n    class E: pass\nwith cm:\n    if cond:\n        async def f(): pass\n"
+    let syms = parse_symbols("python", src)
+    let names = [s.name.clone() for s in syms]
+    std.text.join(names, ",") == "A,m,b,c,d,compat,E,f" && syms[1].parent == "A" &&
+        syms[2].kind == "async_function" && syms[5].start == 11 && syms[5].end == 13 && syms[7].start == 18
+}
+
+test "fenced tracked changes are counted without naming them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-fenced-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert withheld_check(canonical(dir.path())?)?
+    }
+}
+
+test "only explicit config grants an outside MCP root" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-roots-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert roots_check(canonical(dir.path())?)?
+    }
+}
+
+test "MCP rejects malformed and unknown arguments" {
+    provide { std.sys.Host } { assert arguments_check(Policy { root: "." }) }
+}
+
+test "clipped slices describe only emitted lines" { assert slices_check()? }
+test "disabled torture cannot pass" { assert disabled_exit("torture-check") == 78 && disabled_exit("read") == 0 }
+test "conditional Python declarations keep their enclosing scope" { assert python_check() }

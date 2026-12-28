@@ -1,0 +1,119 @@
+namespace bcode
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+fn clip(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    s[..s.floor_char_boundary(cap)].clone()
+}
+
+fn ranges(q: Query) -> Vec<(u64, u64)> fails { bgit.GitError } {
+    let list: Vec<(u64, u64)> = []
+    if q.slices == "" {
+        if q.end < q.start || q.start == 0 { fail bgit.bad_args("invalid line range") }
+        list.push((q.start, q.end))
+    } else {
+        for s in q.slices.split(",") {
+            let pair = s.split("..")
+            if pair.len() != 2 || list.len() >= 64 { fail bgit.bad_args("expected start..end ranges") }
+            let a = number(pair[0])?
+            let b = number(pair[1])?
+            if b < a { fail bgit.bad_args("reversed range") }
+            list.push((a, b))
+        }
+    }
+    move list
+}
+
+fn read_answer(q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
+    let lines = data.lines()
+    let content: str = ""
+    let cut = false
+    let spans: Vec<str> = []
+    for span in ranges(q)? {
+        let start = span.0
+        let end = std.num.min(lines.len(), span.1)
+        if start > end { continue }
+        let last = start - 1
+        for i in start - 1..end {
+            if content.len() > 0 && !content.ends_with("\n") { content.push("\n") }
+            let before = content.len()
+            content.push(lines[i])
+            if i + 1 < lines.len() || data.ends_with("\n") { content.push("\n") }
+            if content.len() > cap {
+                if content.floor_char_boundary(cap) > before { last = i + 1 }
+                cut = true
+                break
+            }
+            last = i + 1
+        }
+        if last >= start { spans.push("{\"start_line\":$start,\"end_line\":$last}") }
+        if cut { break }
+    }
+    let body = clip(content, cap)
+    if !q.json { return if cut { "$body\n[truncated]" } else { body } }
+    "{\"path\":${quoted(q.arg)},\"total_lines\":${lines.len()},\"slices\":[${std.text.join(spans, ",")}],\"content\":${quoted(body)},\"tokens\":${body.len()},\"truncated\":$cut}"
+}
+
+struct Rows { items: Vec<str> = [], used: u64 = 0, cut: bool = false }
+
+fn Rows.add(mut rows: Rows, move row: str, cap: u64) -> bool {
+    let extra: u64 = if rows.items.len() > 0 { 1 } else { 0 }
+    if rows.used + row.len() + extra > cap { rows.cut = true; return false }
+    rows.used += row.len() + extra
+    rows.items.push(move row)
+    true
+}
+
+fn Rows.result(rows: Rows, key: str, json: bool) -> str {
+    if !json {
+        let body = std.text.join(rows.items, "\n")
+        return if rows.cut { "$body\n[truncated]" } else { body }
+    }
+    "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":${rows.items.len()},\"tokens\":${rows.used},\"truncated\":${rows.cut}}"
+}
+
+fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.sys.Fs } {
+    let lang = language(q.arg)
+    let rows = Rows {}
+    for sym in symbols(p, lang, data) {
+        let row = if q.json {
+            "{\"kind\":${quoted(sym.kind)},\"name\":${quoted(sym.name)},\"parent\":${quoted(sym.parent)},\"start_line\":${sym.start},\"end_line\":${sym.end}}"
+        } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}" }
+        if !rows.add(move row, cap) { break }
+    }
+    let body = rows.result("symbols", q.json)
+    if !q.json { return body }
+    "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},${body[1..]}"
+}
+
+fn pattern(q: Query) -> Option<regex.Matcher> fails { bgit.GitError } {
+    if !q.regex { return .None }
+    if q.arg.len() > 512 { fail bgit.bad_args("regex too long") }
+    let m = try { regex.Matcher.compile(q.arg, regex.CompileOptions { budget: .Runtime })? }
+        catch { _ => fail bgit.bad_args("unsupported or excessive regex") }
+    .Some(move m)
+}
+
+fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut rows: Rows, cap: u64, mut fuel: u64) {
+    if re is .None && !data.contains(q.arg) { return }
+    let n: u64 = 0
+    for line in data.lines() {
+        n += 1
+        if re is .Some(m) {
+            let cost = (q.arg.len() + 1) * (line.len() + 1)
+            if cost > fuel { rows.cut = true; return }
+            fuel -= cost
+            if !m.is_match_bytes_at(line, 0) { continue }
+        } else if !line.contains(q.arg) { continue }
+        if rows.items.len() >= q.limit { rows.cut = true; return }
+        let row = if q.json { "{\"path\":${quoted(path)},\"line\":$n,\"text\":${quoted(line)}}" } else { "$path:$n:$line" }
+        if !rows.add(move row, cap) { return }
+    }
+}
+
+test "utf8 slices have strict byte ceilings" {
+    let q = Query { op: "read", slices: "1..1,3..3", json: false }
+    assert read_answer(q, "abc\nxx\nå", 6)? == "abc\nå"
+    assert clip("å", 1) == ""
+}

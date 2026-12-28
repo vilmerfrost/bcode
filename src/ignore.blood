@@ -1,0 +1,81 @@
+namespace bcode.ignore
+
+// Per-directory ignore rules, with the last matching line taking precedence.
+
+struct Rule { glob: bcode.glob.Glob, keep: bool, dir_only: bool }
+
+pub struct Rules { rules: Vec<Rule> }
+
+@derive(Copy, Eq)
+pub enum Verdict { None, Ignore, Keep }
+
+pub fn empty() -> Rules { Rules { rules: [] } }
+
+pub fn Rules.len(r: Rules) -> u64 { r.rules.len() }
+
+/// Add one line. A line that is no valid glob fails; a .gitignore reader skips it.
+pub fn Rules.add(mut r: Rules, raw: str, fold: bool) fails { bcode.glob.BadGlob } {
+    if raw.starts_with("#") { return }
+    let hi = raw.len()
+    if !raw.ends_with("\\ ") { while hi > 0 && bcode.util.is_space(std.text.byte(raw, hi - 1)) { hi -= 1 } }
+    if hi == 0 { return }
+    let line: str = raw[0..hi]
+    let keep = false
+    let anchored = false
+    if line.starts_with("\\!") || line.starts_with("\\#") {
+        line = line[1..]
+        anchored = line.starts_with("/")
+    } else {
+        if line.starts_with("!") { keep = true; line = line[1..] }
+        if line.starts_with("/") { anchored = true; line = line[1..] }
+    }
+    let dir_only = false
+    if line.ends_with("/") {
+        dir_only = true
+        line = line[0..line.len() - 1]
+        if line.ends_with("\\") { line = line[0..line.len() - 1] }
+    }
+    let actual = line
+    if !anchored && !actual.contains("/") && !actual.starts_with("**/") { actual = "**/$actual" }
+    if actual.ends_with("/**") { actual = "$actual/*" }
+    let glob = bcode.glob.compile(actual, fold)?
+    r.rules.push(Rule { glob, keep, dir_only })
+}
+
+pub fn parse(text: [u8], fold: bool) -> Rules {
+    let out = empty()
+    let at: u64 = 0
+    if bcode.util.at(text, 0, "\u{FEFF}") { at = 3 }
+    while at < text.len() {
+        let nl = std.bytes.find_byte(text, at, text.len(), '\n')
+        let end = nl
+        if end > at && text[end - 1] == '\r' { end -= 1 }
+        let line = text[at..end]
+        if line.is_valid_utf8() {
+            let row = bcode.util.text(line)
+            try { out.add(row, fold)? } catch { bcode.glob.BadGlob { .. } => { at = nl + 1; continue } }
+        }
+        at = nl + 1
+    }
+    out
+}
+
+/// The verdict on a path relative to the folder of the rules: the last rule that matches wins.
+pub fn Rules.check(r: Rules, path: str, is_dir: bool) -> Verdict {
+    let i = r.rules.len()
+    while i > 0 {
+        i -= 1
+        if r.rules[i].dir_only && !is_dir { continue }
+        if r.rules[i].glob.matches(path) { return if r.rules[i].keep { .Keep } else { .Ignore } }
+    }
+    .None
+}
+
+test "gitignore lines" {
+    let r = parse("# c\n*.log\n!keep.log\n/build\ndist/\ndocs/*.tmp\n\\#x\nlogs/**\n", false)
+    assert r.check("a/x.log", false) is .Ignore && r.check("a/keep.log", false) is .Keep
+    assert r.check("build", true) is .Ignore && r.check("a/build", true) is .None
+    assert r.check("a/dist", true) is .Ignore && r.check("a/dist", false) is .None
+    assert r.check("docs/a.tmp", false) is .Ignore && r.check("x/docs/a.tmp", false) is .None
+    assert r.check("#x", false) is .Ignore && r.check("logs/a/b", false) is .Ignore && r.check("logs", true) is .None
+}

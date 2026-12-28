@@ -1,0 +1,153 @@
+namespace bcode
+
+fn comparison(q: Query) -> bgit.Range fails { bgit.GitError } {
+    if q.staged { return .Staged }
+    if q.args.len() == 0 {
+        if q.rev != "" { return .Since { rev: q.rev.clone() } }
+        return .Checkout
+    }
+    if q.args.len() == 2 { return .Between { from: q.args[0].clone(), to: q.args[1].clone() } }
+    if q.args.len() != 1 { fail bgit.bad_args("expected up to two revisions") }
+    for sep in ["...", ".."] {
+        let pair = q.args[0].split(sep)
+        if pair.len() != 2 { continue }
+        let from = pair[0].clone()
+        let to = pair[1].clone()
+        if sep == "..." { return .Fork { from, to } }
+        return .Between { from, to }
+    }
+    .Since { rev: q.args[0].clone() }
+}
+
+// bgit's status renderer derives clean from the visible list. Keep the
+// checkout's original verdict separate from the filtered entry count.
+fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("branch")
+    if s.branch is .Some(name) { w.str(name) } else { w.null() }
+    w.oid("head", s.head)
+    w.key("upstream")
+    if s.upstream is .Some(u) {
+        w.open('{')
+        w.kv("name", u.name)
+        w.kb("gone", u.gone)
+        w.kn("ahead", u.ahead)
+        w.kn("behind", u.behind)
+        w.close('}')
+    } else { w.null() }
+    w.kb("clean", clean)
+    w.key("entries")
+    w.open('[')
+    for e in s.entries { w.open('{'); w.kv("status", e.code); w.kv("path", e.path); w.close('}') }
+    for path in s.untracked { w.open('{'); w.kv("status", "??"); w.kv("path", path); w.close('}') }
+    w.close(']')
+    w.kn("count", s.entries.len() + s.untracked.len())
+    w.close('}')
+}
+
+fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    for path in q.paths { require_path(p, path)? }
+    let r = repository(p)?
+    defer bgit.close(move r)
+    // Validate the object store even for metadata-only operations.
+    let store = bgit.odb.store(r.place.root, r.place.common)
+    defer bgit.odb.close(move store)
+    let _ = store.scan()?
+    let w = bgit.json.writer()
+    let withheld: u64 = 0
+    let clean = false
+    let a = if q.args.len() > 0 { q.args[0].clone() } else if q.rev != "" { q.rev.clone() } else { "HEAD" }
+    if q.arg == "status" {
+        let s = r.status(bgit.StatusOptions { paths: q.paths.clone(), untracked: .Files })?
+        clean = s.is_clean()
+        let total = s.entries.len() + s.untracked.len()
+        s.entries = [e.clone() for e in s.entries if allowed(p, e.path)]
+        s.untracked = [path.clone() for path in s.untracked if allowed(p, path)]
+        withheld = total - s.entries.len() - s.untracked.len()
+        if q.json { status_json(s, clean, mut w) } else { bgit.render.status_text(s, mut w.b) }
+    } else if q.arg == "log" {
+        let pair = a.split("..")
+        let opts = bgit.LogOptions { tip: a.clone(), limit: std.num.min(q.limit, 1000u64), paths: q.paths.clone() }
+        if pair.len() == 2 { opts.base = .Some(pair[0].clone()); opts.tip = pair[1].clone() }
+        let l = r.log(opts)?
+        if q.json { bgit.render.log_json(l, mut w) } else { bgit.render.log_text(l, mut w.b) }
+    } else if q.arg == "refs" {
+        let folder = if q.args.len() == 0 { "refs" } else { a }
+        let list = r.refs(folder)?
+        if q.json { bgit.render.refs_json(r.head()?, list, mut w) } else { bgit.render.refs_text(list, mut w.b) }
+    } else if q.arg == "show" {
+        let at = a.find(":") ?? a.len()
+        if at < a.len() || q.paths.len() == 1 || q.args.len() == 2 {
+            let path = if at < a.len() { a[at + 1..].clone() } else if q.paths.len() == 1 { q.paths[0].clone() } else { q.args[1].clone() }
+            require_path(p, path)?
+            let f = r.show_file(a[..at], path)?
+            if f.mode == bgit.tree.LINK { fail bgit.refused("symbolic link") }
+            if q.json { bgit.render.file_json(f, mut w) } else { w.b.push_str(as_text(f.data)?) }
+        } else {
+            let s = r.show(a)?
+            withheld = s.diff.withheld.len()
+            s.diff.withheld = []
+            if q.json { bgit.render.show_json(s, mut w) } else { bgit.render.show_text(s, mut w.b) }
+        }
+    } else if q.arg == "diff" {
+        let d = r.diff(comparison(q)?, q.paths)?
+        withheld = d.withheld.len()
+        d.withheld = []
+        if q.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut w.b) }
+    } else if q.arg == "diff-stat" {
+        let d = r.diff_stat(comparison(q)?, q.paths)?
+        d.files = [f.clone() for f in d.files if allowed(p, f.path)]
+        if q.json { bgit.render.stat_json(d, mut w) } else { bgit.render.stat_text(d, mut w.b) }
+    } else if q.arg == "changed-files" {
+        let changed = r.changed_files(comparison(q)?, q.paths)?
+        let list = [c.clone() for c in changed if allowed(p, c.path)]
+        if q.json { bgit.render.changed_json(list, mut w) } else { bgit.render.changed_text(list, mut w.b) }
+    } else if q.arg == "merge-base" && q.args.len() == 2 {
+        let bases = r.merge_bases(a, q.args[1])?
+        if q.json { bgit.render.bases_json(bases, mut w) } else { bgit.render.bases_text(bases, mut w.b) }
+    } else if q.arg == "merge-tree" && (q.args.len() == 2 || q.args.len() == 3) {
+        let m = if q.args.len() == 2 { r.merge_tree(a, q.args[1])? } else { r.merge_tree_over(a, q.args[1], q.args[2])? }
+        for c in m.conflicts { require_path(p, c.path)?; for path in c.moved { require_path(p, path)? } }
+        for path in m.merged { require_path(p, path)? }
+        if q.json { bgit.render.merge_json(m, mut w) } else { bgit.render.merge_text(m, mut w.b) }
+    } else { fail bgit.bad_args("unsupported Git action or arguments") }
+    let counted = q.arg == "status" || q.arg == "show" || q.arg == "diff"
+    if q.json && counted {
+        // Reopen the outer object so show and diff share the same count field.
+        w.b.truncate(w.b.len() - 1)
+        w.kn("withheld_count", withheld)
+        w.close('}')
+    } else if withheld > 0 { w.b.push_str("[withheld: $withheld]\n") }
+    let result = std.bytes.to_str(w.b) ?? fail bgit.refused("invalid Git output")
+    let cap = ceiling(p, q)
+    if result.len() <= cap { return result }
+    let body = clip(result, cap)
+    if !q.json { return "$body\n[truncated]" }
+    let meta = if counted { "\"withheld_count\":$withheld," } else { "" }
+    if q.arg == "status" { meta.push("\"clean\":$clean,") }
+    "{${meta}\"truncated\":true,\"content\":${quoted(body)},\"tokens\":${body.len()}}"
+}
+
+fn activity(p: Policy, rev: str) -> Map<str, u64> needs { std.sys.Fs } fails { bgit.GitError } {
+    let weights: Map<str, u64> = Map.new()
+    let r = repository(p)?
+    defer bgit.close(move r)
+    let tip = if rev == "" { "HEAD" } else { rev }
+    let recent = r.log(bgit.LogOptions { tip: tip.clone(), limit: 4 })?
+    let weight: u64 = 4
+    for c in recent.commits {
+        if c.parents.len() > 0 {
+            let range = bgit.Range.Between { from: c.parents[0].hex(), to: c.oid.hex() }
+            for f in r.changed_files(range, [])? {
+                if allowed(p, f.path) && !weights.contains(f.path) { weights.insert(f.path.clone(), weight) }
+            }
+        }
+        weight -= 1
+    }
+    if rev == "" {
+        for f in r.changed_files(bgit.Range.Since { rev: "HEAD" }, [])? {
+            if allowed(p, f.path) { weights.insert(f.path.clone(), 5) }
+        }
+    }
+    move weights
+}

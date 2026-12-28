@@ -1,0 +1,12 @@
+Package {
+    name: "bcode"
+    version: "2.0.0"
+    entry: "bcode.main"
+    src: "src"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "d68aa356c6dd15878ef615f0445c8527837a307b" }, caps: [.Fs] }
+        Dep { name: "regex", source: .Blood }
+    ]
+    grants: [Grant { via: ["bgit", "bsafe"], caps: [.Fs] }]
+}

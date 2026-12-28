@@ -1,0 +1,152 @@
+namespace bcode
+
+fn language(path: str) -> str {
+    let ext = bcode.util.lower(bcode.util.ext(path))
+    if ext == ".py" || ext == ".pyi" { return "python" }
+    if ext == ".ts" || ext == ".mts" || ext == ".cts" { return "typescript" }
+    if ext == ".tsx" { return "tsx" }
+    for x in [".js", ".jsx", ".mjs", ".cjs"] { if ext == x { return "javascript" } }
+    if ext == ".vue" { return "vue" }
+    if ext == ".blood" { return "blood" }
+    if ext == ".c" || ext == ".h" { return "c" }
+    for x in [".bash", ".zsh", ".sh"] { if ext == x { return "shell" } }
+    if ext == ".sql" { return "sql" }
+    if ext == ".bicep" { return "bicep" }
+    "text"
+}
+
+fn word(s: str) -> str {
+    let end: u64 = 0
+    while end < s.len() && (bcode.util.is_word(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    s[..end].clone()
+}
+
+fn declaration(lang: str, raw: str) -> (str, str) {
+    let s = raw.trim().clone()
+    if s == "" || s.starts_with("//") || s.starts_with("#") || s.starts_with("--") { return ("", "") }
+    if lang == "sql" {
+        if !bcode.util.lower(s).starts_with("create ") { return ("", "") }
+        s = s[7..].trim().clone()
+        for prefix in ["or replace ", "temporary ", "unique ", "materialized "] {
+            if bcode.util.lower(s).starts_with(prefix) { s = s[prefix.len()..].trim().clone() }
+        }
+        let kind = word(s)
+        s = s[kind.len()..].trim().clone()
+        if bcode.util.lower(s).starts_with("if not exists ") { s = s[14..].trim().clone() }
+        return (bcode.util.lower(kind), word(s.replace("\"", "").replace("[", "").replace("]", "")))
+    }
+    for prefix in ["pub ", "priv ", "linear ", "typedef ", "export "] {
+        if s.starts_with(prefix) { s = s[prefix.len()..].trim().clone() }
+    }
+    for kind in ["fn", "function", "struct", "enum", "union", "const", "service", "layer", "resource", "module", "output", "param", "var", "type", "func"] {
+        if s.starts_with("$kind ") {
+            let name = word(s[kind.len()..].trim())
+            if kind == "fn" || kind == "function" || kind == "func" { return (if name.contains(".") { "method" } else { "function" }, name) }
+            return (kind.clone(), name)
+        }
+    }
+    let at = s.find("(") ?? return ("", "")
+    if lang == "shell" && s.contains("()") { return ("function", word(s)) }
+    if lang == "c" {
+        let left = s[..at].trim()
+        if !left.contains(" ") || left.contains("=") || left.starts_with("return ") { return ("", "") }
+        let i = left.len()
+        while i > 0 && bcode.util.is_word(left.byte(i - 1)) { i -= 1 }
+        return ("function", left[i..].clone())
+    }
+    ("", "")
+}
+
+// Track braces across lines, skipping comments, quoted text and Blood effect clauses.
+fn simple(lang: str, text: str) -> Vec<bcode.code.Sym> {
+    let syms: Vec<bcode.code.Sym> = []
+    let depth: u64 = 0
+    let block = false
+    let n: u64 = 0
+    let pending = false
+    for line in text.lines() {
+        n += 1
+        if depth == 0 && !block {
+            let (kind, name) = declaration(lang, line)
+            if name != "" {
+                syms.push(bcode.code.Sym { kind, name, start: n, end: n, parent: "" })
+                pending = true
+            }
+        }
+        let quote: u8 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            i += 1
+            if block {
+                if c == '*' && i < line.len() && line.byte(i) == '/' { block = false; i += 1 }
+                continue
+            }
+            if quote != 0 {
+                if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+                continue
+            }
+            if c == '"' || c == '\'' { quote = c; continue }
+            if c == '/' && i < line.len() && line.byte(i) == '*' { block = true; i += 1; continue }
+            if (c == '/' && i < line.len() && line.byte(i) == '/') || (lang == "shell" && c == '#') { break }
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+        }
+        if pending {
+            let last = syms.len() - 1
+            syms[last].end = n
+            if depth == 0 && (lang != "sql" || line.contains(";")) && !(lang == "c" && line.trim().ends_with(")")) { pending = false }
+        }
+    }
+    move syms
+}
+
+fn parse_symbols(lang: str, data: str) -> Vec<bcode.code.Sym> {
+    if lang == "text" { return [] }
+    let src = bcode.code.clean(data)
+    if lang == "python" { return bcode.py.outline(src).syms }
+    if lang == "vue" { return bcode.vue.outline(src).syms }
+    if lang == "typescript" || lang == "javascript" || lang == "tsx" { return bcode.js.outline(src, lang).syms }
+    simple(lang, bcode.util.text(src))
+}
+
+// Immutable, content-addressed entries. Publish a complete file in one rename.
+fn discard_partial(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? return }
+
+fn publish(dir: str, key: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+    let st = std.sys.Fs.lstat(dir)?
+    if !(st.kind is .Dir) || (st.mode & 511) != 448 { return }
+    let (pid, seq) = std.sys.Fs.temp_seed(key)
+    let tmp = "$dir/$pid-$seq.part"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { discard_partial(tmp) }
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(tmp, "$dir/$key")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
+    if p.cache == "" { return parse_symbols(lang, data) }
+    let version = if lang == "python" { "v3" } else { "v2" }
+    let key = "$version-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
+    if bcode.code.unpack_syms(cached.bytes) is .Some(entries) { return entries.clone() }
+    cache_miss(p, key, lang, data)
+}
+
+fn cache_miss(p: Policy, key: str, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
+    let entries = parse_symbols(lang, data)
+    publish(p.cache, key, bcode.code.pack_syms(entries)) ?? return entries
+    move entries
+}
+
+test "native declarations and ranges" {
+    assert simple("blood", "pub fn A.x() {\n}\n")[0].end == 2
+    assert simple("c", "int hello(void) { return 0; }")[0].name == "hello"
+    assert simple("sql", "CREATE OR REPLACE VIEW foo AS\nSELECT 1;")[0].end == 2
+    assert simple("shell", "deploy() { echo hi; }")[0].name == "deploy"
+    assert simple("bicep", "resource app 'service' = {}")[0].name == "app"
+}

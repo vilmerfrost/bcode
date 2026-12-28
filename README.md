@@ -1,0 +1,97 @@
+# bcode v2
+
+Read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.25 throughout, with 0% Python and no Git subprocesses.
+
+## Build
+
+Install Blood 0.0.25. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`d68aa356c6dd15878ef615f0445c8527837a307b`) and its transitive [`bsafe`](https://github.com/vilmerfrost/bsafe) (`bd21c96f58007b7b8d8dda26775241bd849f531b`) dependency directly from GitHub, with only `.Fs` capability granted:
+
+```sh
+blood build --release -o ./bcode
+./bcode --help
+```
+
+## CLI
+
+```sh
+./bcode read --repo . src/main.blood --start 1 --end 12 --json
+./bcode read --repo . src/main.blood --slices 1..3,15..18 --ref HEAD
+./bcode search --repo . 'fn main' --glob '*.blood' --max-matches 10
+./bcode search --repo . 'fn [a-z_]+' --regex --ref HEAD --json
+./bcode glob --repo . 'src/**/*.blood'
+./bcode outline --repo . src/main.blood --ref HEAD --json
+./bcode pack --repo . --task 'pinned file reader' --budget 1200 --json
+./bcode git --repo . status --json
+./bcode git --repo . show HEAD:src/main.blood
+./bcode git --repo . diff HEAD -- src/main.blood
+```
+
+The repository defaults to the current directory. Use paths relative to its root. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. The JSON `slices` array covers only the lines returned. A partial line counts if at least one full character fits. Line endings are normalized to LF. Files over 2 MiB, invalid UTF-8 and NUL bytes are refused for text operations. A scan skips unreadable files.
+
+Search returns matching lines, up to 100 by default. Globs without a slash match basenames at any depth. Search, glob and pack honor nested `.gitignore` rules including negation. Historical scans use the commit's own ignore files. The native regex matcher uses DFA or PikeVM execution and a bounded compiler. Patterns are limited to 512 bytes. Search stops after 64 million units of work, charged per line as (pattern bytes + 1) × (line bytes + 1). Excessive expressions can be refused.
+
+Outlines cover Blood, Python, TypeScript, JavaScript, Vue, Shell, C headers and source, SQL and Bicep. Python outlines include classes, functions and async functions under conditional branches, exception handlers and context managers. They skip function-local declarations. These are lexical outlines. Complex macros and unusual multiline declarations can be missed.
+
+Pack ranks substring frequencies with BM25 length normalization and boosts paths changed in the last four commits or the working tree. An exact phrase or a matching declaration raises the file score. Matching symbol names take priority when selecting a slice. Other matches use nearby lines. Without Git history, text ranking still works.
+
+`--max-tokens` lowers the policy ceiling. Pack also accepts `--budget`. A token is charged for each UTF-8 byte of content, a conservative upper bound for byte-based tokenizers. For result lists, the charge includes serialized rows and separators. JSON metadata and the MCP envelope are outside the budget. A clipped Git response contains a text prefix. Use `--json` for explicit truncation flags.
+
+| Git action | Arguments |
+| --- | --- |
+| `status` | Optional paths after `--` |
+| `log` | `[-n N] [REV or BASE..TIP] [-- PATH ...]` |
+| `refs` | Optional prefix such as `refs/heads` |
+| `show` | Commit or `REV:PATH` |
+| `diff`, `diff-stat`, `changed-files` | Checkout, `--cached`, one revision, two revisions, `A..B` or `A...B`, then optional paths after `--` |
+| `merge-base` | Two revisions |
+| `merge-tree` | Optional base followed by two revisions. Merges stay in memory. |
+
+Git operations require an ordinary checkout with a local `.git` directory. Linked worktrees, bare repositories and external Git pointers are refused. Fenced paths are omitted from status and change lists. JSON responses for `status`, `show` and `diff` report a top-level integer `withheld_count`, even when clipped. Status computes `clean` before filtering. A fenced change can therefore give `clean: false` with zero visible entries. The fence protects file paths. It cannot remove sensitive content from an otherwise allowed file or a commit message.
+
+## Policy and cache
+
+Set `--config FILE` or place an optional `bcode.toml` in the repository root. The CLI loads it on each invocation. Restart MCP to load changes. This example uses the supported flat TOML subset with one setting per line, double-quoted string arrays, positive integers, booleans and comments.
+
+```toml
+allowed_roots = ["."]
+extra_deny_globs = ["*.private", "restricted/**"]
+max_tokens = 8192
+cache = false
+```
+
+Roots are exact canonical repository directories. Relative entries resolve against the startup repository, which must itself be allowed. Without an explicit list, MCP stays in its startup root. An automatically loaded `bcode.toml` cannot grant access outside that root. Entries that resolve outside it are ignored, including symlinks. Only `--config FILE` can authorize external roots. Use it with a trusted file. Invalid policy fails closed. The default ceiling is 8192 and the maximum is 1000000. `budget` is an alias for `max_tokens`.
+
+Working files pass through `bsafe.pinned.read_file_safe`. Historical reads use `bgit.Repo.show_file` with the same bsafe policy. Absolute file paths, lexical parent traversal, linked files, Git metadata, `.blood`, the policy filename and bsafe secret names are refused. Additional deny globs only tighten these rules.
+
+With `cache = true`, parsed symbol tables are shared under `bcode-v2` in the XDG cache directory or temporary directory. Entries use a language and content digest, mode 0600 and atomic publication in a 0700 directory. A cache miss or unavailable storage falls back to in-memory parsing. The source is always checked first. Delete the cache directory to reclaim space.
+
+## MCP
+
+```sh
+./bcode mcp --repo .
+```
+
+Send one JSON-RPC 2.0 object per line on stdin, up to 1 MiB. Responses go to stdout. Discovery exposes `code_read`, `code_search`, `code_glob`, `code_outline`, `code_pack` and `git_inspect`. Supply an optional `root` and use snake_case options. Read accepts either a range string or an array of objects with `start_line` and `end_line`. Git accepts `action`, `args` and `paths`. Tool results contain JSON in a text content block.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"path":"src/main.blood","end_line":3}}}
+```
+
+Tool arguments must match the advertised schema. Unknown or duplicate keys, wrong JSON types and malformed slice objects return a `bad_args` tool error. Integer arguments must be positive.
+
+With `BCODE_OFF=1`, `torture-check` exits 78 and reports that the checks did not run. Other CLI commands exit successfully without reading the repository and give `{"disabled":true}` in JSON mode. MCP advertises zero tools and returns a disabled tool error for direct calls. No alternate interpreter starts.
+
+## Verify
+
+```sh
+blood check
+blood lint
+blood test
+blood build --release -o ./bcode
+./bcode torture-check --all
+bsynth scan --repo . --json
+```
+
+`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 20/20 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, disabled checks and conditional Python declarations. The discovery response must fit in 2200 bytes including the newline. Fixtures construct Git objects and the index in process.
+
+[MIT license](LICENSE)

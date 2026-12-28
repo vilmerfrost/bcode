@@ -1,0 +1,136 @@
+namespace bcode
+
+// Make a real loose-object repository using only the standard library.
+fn put_object(root: str, kind: str, data: [u8]) -> bgit.util.Oid needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("$kind ${data.len()}\0")
+    b.push_bytes(data)
+    let oid = bgit.util.oid_at(std.crypto.sha1(b), 0)?
+    let name = oid.hex()
+    let dir = "$root/.git/objects/${name[..2]}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/${name[2..]}", std.compress.deflate.deflate_zlib(b))?
+    oid
+}
+
+const PRIVATE_NAMES: [str; 10] = ["CLIENT.PEM", "Prod.Env", "a.key", "b.p12", "c.pfx", "credentials.json", "id_ed25519", ".env", "x.pem", "sub/Credentials.JSON"]
+const MARK: str = "FENCED_FIXTURE_854"
+const OLD: str = "pub fn old_value() -> u64 {\n    23\n}\n"
+
+fn git_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
+    for sub in ["objects/info", "objects/pack", "refs/heads"] { std.sys.Fs.make_dir_all("$root/.git/$sub")? }
+    let file = put_object(root, "blob", OLD)?
+    let secret = put_object(root, "blob", MARK)?
+    let tree = std.bytes.Bytes.new()
+    let names = [name.clone() for name in PRIVATE_NAMES if !name.contains("/")]
+    names.push("mod.blood")
+    names.sort()
+    for name in names {
+        tree.push_str("100644 $name\0")
+        if name == "mod.blood" { file.push_raw(mut tree) } else { secret.push_raw(mut tree) }
+    }
+    commit_tree(root, tree)?
+}
+
+fn commit_tree(root: str, tree: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
+    let t = put_object(root, "tree", tree)?
+    let who = "Test <test@example.org> 1700000000 +0000"
+    let commit = put_object(root, "commit", "tree ${t.hex()}\nauthor $who\ncommitter $who\n\nfixture\n")?
+    std.sys.write_text("$root/.git/HEAD", "ref: refs/heads/main\n")?
+    std.sys.write_text("$root/.git/refs/heads/main", "${commit.hex()}\n")?
+}
+
+// A one-entry Git v2 index lets us modify only a fenced tracked file.
+fn fenced_checkout(root: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    let name = "CLIENT.PEM"
+    let oid = put_object(root, "blob", MARK)?
+    let tree = std.bytes.Bytes.new()
+    tree.push_str("100644 $name\0")
+    oid.push_raw(mut tree)
+    commit_tree(root, tree)?
+    let index = std.bytes.Bytes.new()
+    index.push_str("DIRC")
+    index.push_u32_be(2)
+    index.push_u32_be(1)
+    for _ in 0..6 { index.push_u32_be(0) }
+    index.push_u32_be(bgit.tree.FILE)
+    index.push_u64_be(0)
+    index.push_u32_be(MARK.len().to_u32())
+    oid.push_raw(mut index)
+    index.push_u16_be(name.len().to_u16())
+    index.push_str(name)
+    index.push_byte(0)
+    while (index.len() - 12) % 8 != 0 { index.push_byte(0) }
+    let checksum = std.crypto.sha1(index)
+    index.push_bytes(checksum)
+    std.sys.Fs.write("$root/.git/index", std.bytes.Bytes.into_vec(move index))?
+    std.sys.write_text("$root/$name", MARK)?
+}
+
+fn valid_json(s: str) -> bool {
+    let v = std.json.Value.parse_bytes(s) ?? return false
+    v is .Object
+}
+
+fn denied(p: Policy, q: Query) -> bool needs { std.sys.Fs } {
+    let _ = execute(p, q) ?? return true
+    false
+}
+
+fn rpc_tool(p: Policy, tool: str, args: str) -> str needs { std.sys.Fs } {
+    respond(p, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}", false)
+}
+
+fn refused_read(p: Policy, name: str) -> bool needs { std.sys.Fs } {
+    denied(p, Query { op: "read", arg: name.clone() }) && denied(p, Query { op: "outline", arg: name.clone() })
+}
+
+fn secret_checks(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    for name in PRIVATE_NAMES {
+        if !refused_read(p, name) || !denied(p, Query { op: "read", arg: name.clone(), rev: "HEAD" }) { return false }
+        if !denied(p, Query { op: "git", arg: "show", args: ["HEAD:$name"] }) { return false }
+        for tool in ["code_read", "code_outline"] {
+            let response = rpc_tool(p, tool, "{\"path\":${quoted(name)}}")
+            if !response.contains("\"isError\":true") || response.contains(MARK) { return false }
+        }
+        let git = rpc_tool(p, "git_inspect", "{\"action\":\"show\",\"args\":[\"HEAD:$name\"]}")
+        if !git.contains("\"isError\":true") || git.contains(MARK) { return false }
+    }
+    for q in [Query { op: "glob", arg: "**/*" }, Query { op: "git", arg: "status" }, Query { op: "search", arg: MARK },
+              Query { op: "pack", arg: MARK }, Query { op: "search", arg: MARK, rev: "HEAD" }, Query { op: "pack", arg: MARK, rev: "HEAD" }] {
+        let result = execute(p, q)?
+        if result.contains(MARK) { return false }
+        for name in PRIVATE_NAMES { if result.contains(name) { return false } }
+    }
+    true
+}
+
+fn poison_denied(p: Policy) -> bool needs { std.sys.Fs } {
+    denied(p, Query { op: "git", arg: "log" }) && denied(p, Query { op: "read", arg: "mod.blood", rev: "HEAD" })
+}
+
+fn object_checks(p: Policy, outside: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let objs = "${p.root}/.git/objects"
+    std.sys.write_text("$objs/info/alternates", "$outside\n")?
+    let first = poison_denied(p)
+    std.sys.Fs.remove("$objs/info/alternates")?
+    let pack = "$objs/pack/pack-0000000000000000000000000000000000000000.pack"
+    std.sys.Fs.symlink("$outside/visible", pack)?
+    let second = poison_denied(p)
+    std.sys.Fs.remove(pack)?
+    first && second
+}
+
+fn old_checks(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+    let path = "${p.root}/mod.blood"
+    std.sys.write_text(path, "changed\n")?
+    if source(p, "mod.blood", "HEAD")? != OLD { return false }
+    std.sys.Fs.remove(path)?
+    let search = execute(p, Query { op: "search", arg: "old_value", rev: "HEAD" })?
+    let outline = execute(p, Query { op: "outline", arg: "mod.blood", rev: "HEAD" })?
+    let pack = execute(p, Query { op: "pack", arg: "old_value", rev: "HEAD", budget: 40 })?
+    let v = std.json.Value.parse_bytes(pack) ?? return false
+    let body = field(v, "content")
+    search.contains("old_value") && outline.contains("old_value") && body.contains("old_value") && body.len() <= 40 && field(v, "content").len() == integer(v, "tokens", 0)?
+}

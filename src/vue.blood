@@ -1,0 +1,163 @@
+namespace bcode.vue
+
+// A Vue component: its script blocks by tokens, and the shape of its template. Line numbers are those of the
+// component. Keep template and script ranges in the original file.
+
+fn low_at(b: [u8], i: u64, name: str) -> bool {
+    if i + name.len() > b.len() { return false }
+    for k in 0..name.len() { if bcode.util.low(b[i + k]) != std.text.byte(name, k) { return false } }
+    true
+}
+
+fn is_name(c: u8) -> bool { bcode.util.is_word(c) || c == '.' || c == '-' }
+
+struct Tag { at: u64, name: str, attrs: str, to: u64, comment: bool }
+
+/// The next opening tag, `</template>` or comment at or after `from`.
+fn next_tag(b: [u8], from: u64) -> Option<Tag> {
+    let n = b.len()
+    let i = from
+    while i < n {
+        i = std.bytes.find_byte(b, i, n, '<')
+        if i >= n { return .None }
+        if bcode.util.at(b, i, "<!--") {
+            let e = std.bytes.find(b, i + 4, n, "-->")
+            if e < n { return .Some(Tag { at: i, name: "", attrs: "", to: e + 3, comment: true }) }
+            i += 1
+            continue
+        }
+        let k = i + 1
+        if low_at(b, k, "/template") { k += 9 } else { while k < n && is_name(b[k]) { k += 1 } }
+        if k == i + 1 || k >= n || !(bcode.util.is_space(b[k]) || b[k] == '>' || (b[k] == '/' && k + 1 < n && b[k + 1] == '>')) { i += 1; continue }
+        let j = k
+        let ok = true
+        while j < n && b[j] != '>' {
+            if b[j] == '<' { ok = false; break }
+            if b[j] == '"' || b[j] == '\'' {
+                j = std.bytes.find_byte(b, j + 1, n, b[j])
+                if j >= n { ok = false; break }
+            }
+            j += 1
+        }
+        if !ok || j >= n { i += 1; continue }
+        return .Some(Tag { at: i, name: bcode.util.text(b[i + 1..k]), attrs: bcode.util.text(b[k..j]), to: j + 1, comment: false })
+    }
+    .None
+}
+
+fn blanks(b: [u8], i: u64) -> u64 {
+    let k = i
+    while k < b.len() && bcode.util.is_space(b[k]) { k += 1 }
+    k
+}
+
+fn word(b: [u8], i: u64, dots: bool) -> str {
+    let k = i
+    while k < b.len() && (bcode.util.is_word(b[k]) || b[k] == '-' || (dots && b[k] == '.')) { k += 1 }
+    bcode.util.text(b[i..k])
+}
+
+fn lang_of(attrs: str) -> str {
+    let b: [u8] = attrs
+    for i in 0..b.len() {
+        if !bcode.util.is_space(b[i]) || !low_at(b, i + 1, "lang") { continue }
+        let k = blanks(b, i + 5)
+        if k >= b.len() || b[k] != '=' { continue }
+        k = blanks(b, k + 1)
+        if k < b.len() && (b[k] == '"' || b[k] == '\'') { k += 1 }
+        let w = word(b, k, false)
+        if w.len() > 0 { return bcode.util.lower(w) }
+    }
+    ""
+}
+
+fn slot_of(attrs: str) -> str {
+    let b: [u8] = attrs
+    for i in 0..b.len() {
+        if !bcode.util.is_space(b[i]) { continue }
+        let k = i + 1
+        if k < b.len() && b[k] == '#' { k += 1 }
+        else if bcode.util.at(b, k, "v-slot:") { k += 7 }
+        else if bcode.util.at(b, k, "name") {
+            k = blanks(b, k + 4)
+            if k >= b.len() || b[k] != '=' { continue }
+            k = blanks(b, k + 1)
+            if k >= b.len() || !(b[k] == '"' || b[k] == '\'') { continue }
+            k += 1
+        } else { continue }
+        let w = word(b, k, true)
+        if w.len() > 0 { return w }
+    }
+    ""
+}
+
+const LANDMARKS: [str; 8] = ["main", "header", "footer", "section", "nav", "form", "slot", "template"]
+
+fn shown(name: str) -> bool {
+    let c = std.text.byte(name, 0)
+    if (c >= 'A' && c <= 'Z') || name.contains("-") { return true }
+    for l in LANDMARKS { if name == l { return true } }
+    false
+}
+
+pub fn outline(src: [u8]) -> bcode.code.Parsed {
+    let out: Vec<bcode.code.Sym> = []
+    let imports: Vec<bcode.code.Import> = []
+    let n = src.len()
+    let pos: u64 = 0
+    let lines: u64 = 0      // newlines before pos
+    let templates: u64 = 0
+    let first = false
+    while next_tag(src, pos) is .Some(tag) {
+        let line = lines + src[pos..tag.at].count_byte('\n') + 1
+        lines += src[pos..tag.to].count_byte('\n')
+        pos = tag.to
+        if tag.comment { continue }
+        let low = bcode.util.lower(tag.name)
+        if low == "/template" { if templates > 0 { templates -= 1 }; continue }
+        if templates > 0 && (first || shown(tag.name)) {
+            let slot: str = if tag.name == "template" || tag.name == "slot" { slot_of(tag.attrs) } else { "" }
+            let name = if slot.len() > 0 { "${tag.name}#${slot}" } else { tag.name.clone() }
+            out.push(bcode.code.Sym { kind: "template", name, start: line, end: lines + 1, parent: "" })
+            first = false
+        }
+        if tag.attrs.trim().ends_with("/") { continue }
+        if low == "template" { first = templates == 0; templates += 1; continue }
+        if templates > 0 && !(low == "style" || low == "script" || low == "textarea" || low == "title") { continue }
+        // The text up to the closing tag is raw: a tag inside it is no tag.
+        let end = pos
+        let to: u64 = 0
+        while end < n {
+            end = std.bytes.find(src, end, n, "</")
+            if end >= n { break }
+            if low_at(src, end + 2, low) {
+                let k = blanks(src, end + 2 + low.len())
+                if k < n && src[k] == '>' { to = k + 1; break }
+            }
+            end += 2
+        }
+        if to == 0 { break }
+        let body = src[pos..end]
+        let start = lines
+        lines += src[pos..to].count_byte('\n')
+        pos = to
+        if templates > 0 || low != "script" { continue }
+        let lang = lang_of(tag.attrs)
+        let language: str = if lang == "" || lang == "js" || lang == "jsx" || lang == "mjs" || lang == "cjs" { "javascript" }
+            else if lang == "ts" || lang == "mts" || lang == "cts" { "typescript" } else if lang == "tsx" { "tsx" } else { "" }
+        if language == "" || bcode.util.trim(body).len() == 0 { continue }
+        let p = bcode.js.outline(body, language)
+        for s in p.syms { out.push(bcode.code.Sym { start: s.start + start, end: s.end + start, ..s.clone() }) }
+        for i in p.imports { imports.push(bcode.code.Import { line: i.line + start, spec: i.spec.clone(), names: i.names.clone() }) }
+    }
+    bcode.code.Parsed { language: "vue", engine: "blood-tokens", note: "", total: bcode.code.line_count(src), syms: move out, imports: move imports }
+}
+
+test "component" {
+    let src = "<script setup lang=\"ts\">\nimport X from './X.vue'\nconst n = ref(0)\n</script>\n<!-- <template> -->\n<template>\n  <div class=\"a > b\">\n    <X-Card\n      a=\"1\" />\n    <template #head><b/></template>\n    <slot name=\"foot\" />\n  </div>\n</template>\n<style>\n.a { }\n</style>\n"
+    let p = outline(src)
+    let out: str = ""
+    for s in p.syms { out.push("${s.kind} ${s.name} ${s.start}-${s.end};") }
+    assert out == "ref n 3-3;template div 7-7;template X-Card 8-9;template template#head 10-10;template slot#foot 11-11;"
+    assert p.imports.len() == 1 && p.imports[0].line == 2 && p.imports[0].spec == "./X.vue"
+}

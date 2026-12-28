@@ -1,0 +1,89 @@
+namespace bcode
+
+test "each native Git action returns structured data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-git-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Policy { root: canonical(dir.path())? }
+        git_fixture(p.root)?
+        for action in ["status", "log", "show", "diff", "diff-stat", "refs", "changed-files", "merge-base", "merge-tree"] {
+            let q = Query { op: "git", arg: action.clone() }
+            if action.starts_with("merge-") { q.args = ["main", "HEAD"] }
+            let answer = execute(p, q)?
+            assert valid_json(answer)
+            assert !answer.contains(MARK)
+            assert !answer.contains("CLIENT.PEM")
+        }
+        let good = execute(p, Query { op: "git", arg: "show", args: ["HEAD:mod.blood"] })?
+        assert good.contains("old_value")
+    }
+}
+
+test "all six tool schemas accept working requests" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-rpc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Policy { root: canonical(dir.path())? }
+        git_fixture(p.root)?
+        std.sys.write_text("${p.root}/mod.blood", OLD)?
+        let args = [r#"{"path":"mod.blood","slices":"1..1,3..3"}"#, r#"{"pattern":"old_\\w+","regex":true}"#,
+                    r#"{"pattern":"*.blood"}"#, r#"{"path":"mod.blood","ref":"HEAD"}"#, r#"{"task":"old_value","budget":120}"#, r#"{"action":"log"}"#]
+        for i in 0..TOOLS.len() {
+            let answer = rpc_tool(p, TOOLS[i], args[i])
+            assert valid_json(answer) && answer.contains("\"isError\":false")
+            assert answer.contains(if i == 2 { "mod.blood" } else if i == 5 { "fixture" } else { "old_value" })
+        }
+        assert respond(p, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, false) == ""
+    }
+}
+
+test "nested ignore rules and negation apply to search and glob" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-ignore-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Policy { root: canonical(dir.path())? }
+        std.sys.Fs.make_dir_all("${p.root}/sub")?
+        std.sys.write_text("${p.root}/.gitignore", "*.log\n")?
+        std.sys.write_text("${p.root}/sub/.gitignore", "!ok.log\n")?
+        for name in ["ok.log", "no.log"] { std.sys.write_text("${p.root}/sub/$name", "target")? }
+        for q in [Query { op: "search", arg: "target" }, Query { op: "glob", arg: "*.log" }] {
+            let answer = execute(p, q)?
+            assert answer.contains("ok.log") && !answer.contains("no.log")
+        }
+    }
+}
+
+test "parallel symbol cache publication, invalidation and unavailable directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cache-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let p = Policy { root: path.clone(), cache: "$path/cache" }
+        let successes = std.tasks.par_map([0u64,1,2,3,4,5,6,7,8,9,10,11]) { _ => symbols(p, "blood", OLD).len() == 1 }
+        for ok in successes { assert ok }
+        let files = std.sys.Fs.list(p.cache)?
+        assert files.len() == 1
+        let key = "${p.cache}/${files[0].name}"
+        assert (std.sys.Fs.lstat(key)?.mode & 511) == 384
+        assert symbols(p, "blood", "fn newer() {}")[0].name == "newer"
+        std.sys.write_text(key, "")?
+        assert symbols(p, "blood", OLD)[0].name == "old_value"
+        p.cache = "$key/invalid"
+        assert symbols(p, "blood", OLD)[0].name == "old_value"
+    }
+}
+
+test "pack places an exact declaration ahead of repeated calls" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-pack-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Policy { root: canonical(dir.path())? }
+        std.sys.write_text("${p.root}/calls.blood", "fn a() { execute(); execute(); execute() }\n// example: fn execute\n")?
+        std.sys.write_text("${p.root}/lib.blood", "fn other() {}\nfn execute() {\n    other()\n}\n")?
+        let body = execute(p, Query { op: "pack", arg: "fn execute", json: false, budget: 36 })?
+        assert body.starts_with("lib.blood:2..4\nfn execute")
+        assert body.len() <= 36
+        let single = execute(p, Query { op: "pack", arg: "execute", json: false, budget: 36 })?
+        assert single.starts_with("lib.blood:2..4")
+    }
+}

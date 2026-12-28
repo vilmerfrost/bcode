@@ -1,0 +1,125 @@
+namespace bcode
+
+struct Policy {
+    root: str
+    roots: Vec<str> = []
+    deny: Vec<str> = [".git", "bcode.toml", ".blood"]
+    budget: u64 = 8192
+    cache: str = ""
+}
+
+fn canonical(path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail bgit.refused("unresolved root") }
+}
+
+fn number(s: str) -> u64 fails { bgit.GitError } {
+    let n = std.text.parse_u64(s) ?? 0
+    if n == 0 { fail bgit.bad_args("expected a positive integer") }
+    n
+}
+
+fn fence(p: Policy) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: p.deny.clone() } }
+
+fn allowed(p: Policy, path: str) -> bool {
+    if path == "" || path.contains("\\") || path.starts_with("/") { return false }
+    for part in path.split("/") { if part == ".." || part == "." || part == "" { return false } }
+    bsafe.fence.check_path(fence(p), path).is_allowed()
+}
+
+fn require_path(p: Policy, path: str) fails { bgit.GitError } {
+    if !allowed(p, path) { fail bgit.refused("path refused") }
+}
+
+fn inspect(p: Policy, path: str) -> bsafe.pinned.Contained needs { std.sys.Fs } fails { bgit.GitError } {
+    require_path(p, path)?
+    let c = try { bsafe.pinned.resolve_contained(p.root, path)? } catch { _ => fail bgit.refused("unavailable path") }
+    if c.rel != path || (c.stat.kind is .File && c.stat.nlink > 1) { fail bgit.refused("linked path") }
+    move c
+}
+
+const MAX_FILE: u64 = 2097152
+
+fn as_text(data: [u8]) -> str fails { bgit.GitError } {
+    if data.len() > MAX_FILE || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { fail bgit.refused("binary or oversized file") }
+    std.bytes.to_str(data) ?? fail bgit.refused("invalid UTF-8")
+}
+
+fn working(p: Policy, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    require_path(p, path)?
+    let f = try { bsafe.pinned.read_file_safe(fence(p), p.root, path, MAX_FILE)? }
+        catch { _ => fail bgit.refused("unavailable path") }
+    if f.rel != path { fail bgit.refused("linked path") }
+    as_text(f.bytes)?
+}
+
+fn config_text(root: str, file: str, optional: bool) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let dir = std.path.parent(file) ?? "."
+    let base = if dir == "" { "." } else { dir }
+    let folder = if optional { root.clone() } else { canonical(base)? }
+    let leaf = bcode.util.base(file).to_owned()
+    let st = try { std.sys.Fs.lstat("$folder/$leaf")? } catch {
+        std.sys.IoError { kind, .. } => {
+            if optional && kind is .NotFound { return "" }
+            fail bgit.refused("missing policy")
+        }
+    }
+    if !(st.kind is .File) { fail bgit.refused("invalid policy") }
+    let f = try { bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, folder, leaf, 65536)? }
+        catch { _ => fail bgit.refused("cannot read policy") }
+    if f.rel != leaf { fail bgit.refused("linked policy") }
+    as_text(f.bytes)?
+}
+
+// A # starts a comment only outside a double-quoted string.
+fn policy_line(raw: str) -> str {
+    let quoted = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '#' && !quoted { return raw[..i].trim().clone() }
+        if c == '"' { quoted = !quoted }
+        if c == '\\' && quoted { i += 1 }
+        i += 1
+    }
+    raw.trim().clone()
+}
+
+fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError } {
+    let p = Policy { root: canonical(repo)? }
+    let file = if config == "" { "bcode.toml" } else { config }
+    let raw = config_text(p.root, file, config == "")?
+    p.deny.push(bcode.util.base(file).to_owned())
+    let seen: Set<str> = Set.new()
+    for line in raw.lines() {
+        let s = policy_line(line)
+        if s == "" { continue }
+        let eq = s.find("=") ?? fail bgit.bad_args("invalid policy")
+        let key = s[..eq].trim()
+        let value = s[eq + 1..].trim()
+        if key == "budget" && seen.contains("max_tokens") || key == "max_tokens" && seen.contains("budget") { fail bgit.bad_args("duplicate budget") }
+        if !seen.insert(key.clone()) { fail bgit.bad_args("duplicate policy key") }
+        if key == "max_tokens" || key == "budget" { p.budget = std.num.min(number(value)?, 1000000u64); continue }
+        if key == "cache" {
+            if value == "true" {
+                let base = std.os.env("XDG_CACHE_HOME") ?? (std.os.env("TMPDIR") ?? "/tmp")
+                if base.starts_with("/") { p.cache = "$base/bcode-v2" }
+            } else if value != "false" { fail bgit.bad_args("expected boolean") }
+            continue
+        }
+        if key != "allowed_roots" && key != "extra_deny_globs" { fail bgit.bad_args("unknown policy key") }
+        let items = std.json.decode<Vec<str>>(value) ?? fail bgit.bad_args("expected quoted string array")
+        if key == "allowed_roots" && items.len() == 0 { fail bgit.refused("no roots allowed") }
+        for item in items {
+            if item == "" { fail bgit.bad_args("empty policy value") }
+            if key == "allowed_roots" {
+                let path = if item.starts_with("/") { item.clone() } else { "${p.root}/$item" }
+                let dir = canonical(path)?
+                // Only an explicit configuration can grant access outside the checkout.
+                if config == "" && dir != p.root && p.root != "/" && !dir.starts_with("${p.root}/") { continue }
+                p.roots.push(dir)
+            } else { p.deny.push(item.clone()) }
+        }
+    }
+    if seen.contains("allowed_roots") && !p.roots.contains(p.root) { fail bgit.refused("repository outside allowed roots") }
+    move p
+}

@@ -1,0 +1,901 @@
+namespace bcode.js
+
+// JavaScript, TypeScript, JSX and TSX by tokens. Strings, templates, regular expressions, comments and
+// JSX text are told apart, so brackets match; declarations are then read from the token stream. It
+// extracts common declarations without building a complete syntax tree.
+
+@derive(Copy, Eq)
+enum Mode {
+    /// Plain code; `open` is the token of the brace that began it.
+    Code { open: u32 }
+    /// In a template string.
+    Tpl
+    /// In a tag: `close` for `</x>`, `first` until the name is read.
+    Tag { close: bool }
+    /// Between tags.
+    Kids
+}
+
+struct Lexer { at: u64, line: u64, toks: Vec<bcode.code.Tok>, modes: Vec<Mode>, open: Vec<u32>, jsx: bool, ctl: Vec<bool> }
+
+fn push(mut x: Lexer, kind: u8, c: u8, at: u64, line: u64) {
+    x.toks.push(bcode.code.Tok { kind, c, at: at.to_u32(), to: x.at.to_u32(), line: line.to_u32(), last: x.line.to_u32(), mate: bcode.code.NONE })
+}
+
+fn is_ident(c: u8) -> bool { bcode.util.is_word(c) || c == '$' }
+
+const BEFORE_VALUE: [str; 17] = ["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else",
+    "await", "yield", "default", "extends", "export"]
+
+/// Whether a value may start after the last token (so `/` begins a regular expression and `<` a tag).
+fn wants_value(src: [u8], x: Lexer) -> bool {
+    let n = x.toks.len()
+    if n == 0 { return true }
+    let t = x.toks[n - 1]
+    if t.kind == bcode.code.NAME {
+        if n > 1 && x.toks[n - 2].is_op('.') { return false }
+        for w in BEFORE_VALUE { if t.is(src, w) { return true } }
+        return false
+    }
+    if t.kind != bcode.code.OP { return false }
+    if t.is_op(')') {
+        // `if (x) /re/` : the round brackets of a statement head.
+        if t.mate == bcode.code.NONE || t.mate == 0 { return false }
+        let h = x.toks[t.mate.to_u64() - 1]
+        return h.is(src, "if") || h.is(src, "while") || h.is(src, "for") || h.is(src, "with")
+    }
+    if t.is_op(']') { return false }
+    if t.is_op('}') { return t.mate != bcode.code.NONE && !(x.toks[t.mate.to_u64()].last == 0) }
+    if t.op_is(src, "++") || t.op_is(src, "--") { return false }
+    true
+}
+
+/// Whether the brace about to open belongs to an object value, by the token before it.
+fn opens_object(src: [u8], x: Lexer) -> bool {
+    let n = x.toks.len()
+    if n == 0 { return false }
+    let t = x.toks[n - 1]
+    if t.kind == bcode.code.NAME {
+        for w in ["return", "typeof", "in", "of", "new", "throw", "case", "await", "yield", "default", "extends"] { if t.is(src, w) { return true } }
+        return false
+    }
+    if t.kind != bcode.code.OP { return false }
+    if t.is_op(':') {
+        // `case x: {` and a label open a block, `a: {` and `b ? c : {` an object.
+        let k = n - 1
+        if k > 1 && x.toks[k - 1].kind == bcode.code.NAME {
+            let q = x.toks[k - 2]
+            if q.is_op(';') || q.is_op('}') || q.is_op(')') || (q.is_op('{') && q.last != 0) { return false }
+        }
+        while k > 0 {
+            let p = x.toks[k - 1]
+            if p.is(src, "default") && k > 1 && (x.toks[k - 2].is_op(',') || x.toks[k - 2].is_op('{') && x.toks[k - 2].last == 0) { return true }
+            if p.is(src, "case") || p.is(src, "default") { return false }
+            if p.is_op(')') || p.is_op(']') || p.is_op('}') {
+                if p.mate == bcode.code.NONE { return true }
+                k = p.mate.to_u64()
+                continue
+            }
+            if p.is_op(';') || p.is_op('{') || p.is_op('(') || p.is_op('[') || p.is_op(',') || p.is_op('?') { return true }
+            k -= 1
+        }
+        return true
+    }
+    // `a={{ .. }}` in a tag and `${{ .. }}`: a value stands in these braces.
+    if t.is_op('{') { return n > 1 && (x.toks[n - 2].kind == bcode.code.JSX || x.toks[n - 2].kind == bcode.code.END) }
+    !(t.is_op(')') || t.is_op(']') || t.is_op('}') || t.is_op(';') || t.op_is(src, "=>") || t.is_op('>'))
+}
+
+fn open_bracket(mut x: Lexer, c: u8, line: u64) {
+    let at = x.at
+    x.at += 1
+    push(mut x, bcode.code.OP, c, at, line)
+    x.open.push((x.toks.len() - 1).to_u32())
+}
+
+fn close_bracket(mut x: Lexer, c: u8) {
+    let at = x.at
+    let line = x.line
+    x.at += 1
+    push(mut x, bcode.code.OP, c, at, line)
+    let me = (x.toks.len() - 1).to_u32()
+    let want: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
+    // A stray closer is passed over; a missing one is dropped with what it would have closed.
+    let k = x.open.len()
+    while k > 0 && x.toks[x.open[k - 1].to_u64()].c != want { k -= 1 }
+    if k == 0 { return }
+    if k < x.open.len() && want != '{' { return }
+    let o = x.open[k - 1]
+    x.open.truncate(k - 1)
+    x.toks[o.to_u64()].mate = me
+    x.toks[me.to_u64()].mate = o
+}
+
+fn quoted(src: [u8], mut x: Lexer, q: u8, multi: bool) {
+    let n = src.len()
+    x.at += 1
+    while x.at < n {
+        let c = src[x.at]
+        if c == '\\' && !multi {
+            if x.at + 1 < n && src[x.at + 1] == '\n' { x.line += 1 }
+            x.at += 2
+            continue
+        }
+        if c == '\n' { if !multi { return }; x.line += 1 }
+        x.at += 1
+        if c == q { return }
+    }
+    if x.at > n { x.at = n }
+}
+
+/// The end of a regular expression literal that starts at `i`, or `i` when it is a division.
+fn regex_end(src: [u8], i: u64) -> u64 {
+    let n = src.len()
+    let k = i + 1
+    let class = false
+    while k < n {
+        let c = src[k]
+        if c == '\n' { return i }
+        if c == '\\' { k += 2; continue }
+        if class { if c == ']' { class = false } }
+        else if c == '[' { class = true }
+        else if c == '/' {
+            k += 1
+            while k < n && is_ident(src[k]) { k += 1 }
+            return k
+        }
+        k += 1
+    }
+    i
+}
+
+/// `<T,>(..)`, `<T extends X>(..)` and `<T>(x: ..)` start a generic signature in TSX, not a tag.
+fn generic_head(src: [u8], i: u64) -> bool {
+    let n = src.len()
+    let k = i + 1
+    if k < n && src[k] == '>' { return false }
+    let from = k
+    while k < n && is_ident(src[k]) { k += 1 }
+    let to = k
+    while k < n && src[k] == ' ' { k += 1 }
+    if k < n && src[k] == ',' { return true }
+    if bcode.util.at(src, k, "extends") && k + 7 < n && !is_ident(src[k + 7]) && src[k + 7] != '=' { return true }
+    if k + 1 < n && src[k] == '>' && src[k + 1] == '(' {
+        let close = std.bytes.Bytes.new()
+        close.push_str("</")
+        close.push_bytes(src[from..to])
+        let hit = std.bytes.find(src, k, n, close)
+        return hit == n
+    }
+    false
+}
+
+fn template(src: [u8], mut x: Lexer) {
+    // From x.at up to `${` or the closing back quote.
+    let at = x.at
+    let line = x.line
+    let n = src.len()
+    while x.at < n {
+        let c = src[x.at]
+        if c == '\\' { if x.at + 1 < n && src[x.at + 1] == '\n' { x.line += 1 }; x.at += 2; continue }
+        if c == '\n' { x.line += 1 }
+        if c == '`' {
+            x.at += 1
+            push(mut x, bcode.code.END, 0, at, line)
+            x.modes.truncate(x.modes.len() - 1)
+            return
+        }
+        if c == '$' && x.at + 1 < n && src[x.at + 1] == '{' {
+            push(mut x, bcode.code.END, 0, at, line)
+            x.at += 1
+            let l = x.line
+            open_bracket(mut x, '{', l)
+            x.modes.push(.Code { open: (x.toks.len() - 1).to_u32() })
+            return
+        }
+        x.at += 1
+    }
+    x.at = n
+    push(mut x, bcode.code.END, 0, at, line)
+}
+
+fn kids(src: [u8], mut x: Lexer) {
+    let n = src.len()
+    let at = x.at
+    let line = x.line
+    while x.at < n && src[x.at] != '<' && src[x.at] != '{' {
+        if src[x.at] == '\n' { x.line += 1 }
+        x.at += 1
+    }
+    if x.at > at { push(mut x, bcode.code.JSX, 0, at, line) }
+    if x.at >= n { return }
+    let l = x.line
+    if src[x.at] == '{' {
+        open_bracket(mut x, '{', l)
+        x.modes.push(.Code { open: (x.toks.len() - 1).to_u32() })
+        return
+    }
+    let from = x.at
+    let close = x.at + 1 < n && src[x.at + 1] == '/'
+    x.at += if close { 2 } else { 1 }
+    push(mut x, bcode.code.JSX, '<', from, l)
+    if close { x.modes.truncate(x.modes.len() - 1) }
+    x.modes.push(.Tag { close })
+}
+
+fn tag(src: [u8], mut x: Lexer, close: bool) {
+    let n = src.len()
+    let c = src[x.at]
+    let at = x.at
+    let line = x.line
+    if c == '\n' { x.line += 1; x.at += 1; return }
+    if bcode.util.is_space(c) { x.at += 1; return }
+    if c == '"' || c == '\'' { quoted(src, mut x, c, true); push(mut x, bcode.code.STR, 0, at, line); return }
+    if c == '{' {
+        open_bracket(mut x, '{', line)
+        x.modes.push(.Code { open: (x.toks.len() - 1).to_u32() })
+        return
+    }
+    if bcode.util.at(src, x.at, "//") { while x.at < n && src[x.at] != '\n' { x.at += 1 }; return }
+    if bcode.util.at(src, x.at, "/*") {
+        x.at += 2
+        while x.at < n && !bcode.util.at(src, x.at, "*/") { if src[x.at] == '\n' { x.line += 1 }; x.at += 1 }
+        x.at = if x.at + 2 < n { x.at + 2 } else { n }
+        return
+    }
+    if c == '/' && x.at + 1 < n && src[x.at + 1] == '>' {
+        x.at += 2
+        x.modes.truncate(x.modes.len() - 1)
+        push(mut x, bcode.code.JSX, '>', at, line)
+        return
+    }
+    if c == '>' {
+        x.at += 1
+        x.modes.truncate(x.modes.len() - 1)
+        push(mut x, bcode.code.JSX, '>', at, line)
+        if !close { x.modes.push(.Kids) }
+        return
+    }
+    if c == '<' {
+        // Type arguments of a component: <List<Item> rows={..}>
+        let depth: u64 = 0
+        while x.at < n {
+            if src[x.at] == '<' { depth += 1 }
+            if src[x.at] == '\n' { x.line += 1 }
+            if src[x.at] == '>' { depth -= 1; if depth == 0 { x.at += 1; break } }
+            x.at += 1
+        }
+        return
+    }
+    if is_ident(c) {
+        while x.at < n && (is_ident(src[x.at]) || src[x.at] == '-') { x.at += 1 }
+        push(mut x, bcode.code.NAME, 1, at, line)
+        return
+    }
+    x.at += 1
+    push(mut x, bcode.code.JSX, c, at, line)
+}
+
+const OPS3: [str; 9] = ["===", "!==", "...", "**=", "<<=", "&&=", "||=", "??=", ">>>"]
+const OPS2: [str; 20] = ["=>", "?.", "==", "!=", "<=", "&&", "||", "??", "++", "--", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<"]
+
+pub fn lex(src: [u8], jsx: bool) -> Vec<bcode.code.Tok> {
+    let x = Lexer { at: 0, line: 1, toks: Vec.with_capacity(src.len() / 5 + 8), modes: [Mode.Code { open: bcode.code.NONE }], open: [], jsx, ctl: [] }
+    let n = src.len()
+    if bcode.util.at(src, 0, "#!") { while x.at < n && src[x.at] != '\n' { x.at += 1 } }
+    while x.at < n {
+        if x.modes.len() == 0 { x.modes.push(Mode.Code { open: bcode.code.NONE }) }
+        let mode = x.modes[x.modes.len() - 1]
+        match mode {
+            .Tpl => { template(src, mut x); continue }
+            .Kids => { kids(src, mut x); continue }
+            .Tag { close } => { tag(src, mut x, close); continue }
+            .Code { open: _ } => ()
+        }
+        let c = src[x.at]
+        if c == '\n' { x.line += 1; x.at += 1; continue }
+        if bcode.util.is_space(c) { x.at += 1; continue }
+        let at = x.at
+        let line = x.line
+        if c == '/' && at + 1 < n {
+            if src[at + 1] == '/' { while x.at < n && src[x.at] != '\n' { x.at += 1 }; continue }
+            if src[at + 1] == '*' {
+                x.at += 2
+                while x.at < n && !bcode.util.at(src, x.at, "*/") { if src[x.at] == '\n' { x.line += 1 }; x.at += 1 }
+                x.at = if x.at + 2 < n { x.at + 2 } else { n }
+                continue
+            }
+            if wants_value(src, x) {
+                let to = regex_end(src, at)
+                if to > at { x.at = to; push(mut x, bcode.code.REGEX, 0, at, line); continue }
+            }
+        }
+        if c == '"' || c == '\'' { quoted(src, mut x, c, false); push(mut x, bcode.code.STR, 0, at, line); continue }
+        if c == '`' { x.at += 1; x.modes.push(.Tpl); template(src, mut x); continue }
+        if bcode.util.is_digit(c) || (c == '.' && at + 1 < n && bcode.util.is_digit(src[at + 1])) {
+            while x.at < n && (is_ident(src[x.at]) || src[x.at] == '.' ||
+                ((src[x.at] == '+' || src[x.at] == '-') && (src[x.at - 1] == 'e' || src[x.at - 1] == 'E') && !(src[at] == '0' && (src[at + 1] == 'x' || src[at + 1] == 'X')))) { x.at += 1 }
+            push(mut x, bcode.code.NUM, 0, at, line)
+            continue
+        }
+        if is_ident(c) || (c == '#' && at + 1 < n && is_ident(src[at + 1])) || (c == '\\' && at + 1 < n && src[at + 1] == 'u') {
+            x.at += 1
+            while x.at < n && (is_ident(src[x.at]) || src[x.at] == '\\') { x.at += 1 }
+            push(mut x, bcode.code.NAME, 0, at, line)
+            continue
+        }
+        if c == '<' && x.jsx && at + 1 < n && (src[at + 1] == '>' || (is_ident(src[at + 1]) && !bcode.util.is_digit(src[at + 1]))) && wants_value(src, x) && !generic_head(src, at) {
+            x.at += 1
+            push(mut x, bcode.code.JSX, '<', at, line)
+            x.modes.push(.Tag { close: false })
+            continue
+        }
+        if c == '(' || c == '[' { open_bracket(mut x, c, line); continue }
+        if c == '{' {
+            let object = opens_object(src, x)
+            open_bracket(mut x, c, line)
+            // `last` of an opening brace is 0 when it opens an object value.
+            let me = x.toks.len() - 1
+            if object { x.toks[me].last = 0 }
+            x.modes.push(.Code { open: me.to_u32() })
+            continue
+        }
+        if c == ')' || c == ']' { close_bracket(mut x, c); continue }
+        if c == '}' {
+            close_bracket(mut x, c)
+            if x.modes.len() > 1 { x.modes.truncate(x.modes.len() - 1) }
+            continue
+        }
+        let size: u64 = 1
+        for o in OPS3 { if bcode.util.at(src, at, o) { size = 3; break } }
+        if size == 1 { for o in OPS2 { if bcode.util.at(src, at, o) { size = 2; break } } }
+        if size == 3 && c == '>' { size = 1 }
+        if size == 2 && c == '?' && src[at + 1] == '.' && at + 2 < n && bcode.util.is_digit(src[at + 2]) { size = 1 }
+        x.at += size
+        push(mut x, bcode.code.OP, c, at, line)
+    }
+    x.toks
+}
+
+// ---- reading declarations ------------------------------------------------------------------------------------
+
+pub fn after_mate(t: [bcode.code.Tok], i: u64) -> u64 { if t[i].mate == bcode.code.NONE { t.len() } else { t[i].mate.to_u64() + 1 } }
+
+/// Past `<..>` at `i`, or `i` when none starts there.
+pub fn past_angles(src: [u8], t: [bcode.code.Tok], i: u64) -> u64 {
+    if i >= t.len() || !(t[i].is_op('<') || t[i].op_is(src, "<<")) { return i }
+    let depth: u64 = 0
+    let k = i
+    while k < t.len() {
+        if t[k].is_op('<') { depth += 1 }
+        else if t[k].op_is(src, "<<") { depth += 2 }
+        else if t[k].is_op('>') { depth -= 1; if depth == 0 { return k + 1 } }
+        else if t[k].is_op('(') || t[k].is_op('[') || t[k].is_op('{') { k = after_mate(t, k); continue }
+        else if t[k].is_op(';') || t[k].is_op(')') || t[k].is_op('}') || t[k].is_op(']') || t[k].op_is(src, "&&") || t[k].op_is(src, "||") { return i }
+        k += 1
+    }
+    i
+}
+
+pub fn joins_type(src: [u8], t: bcode.code.Tok) -> bool {
+    if t.kind == bcode.code.OP { return !(t.is_op(')') || t.is_op(']') || t.is_op('}') || t.is_op('>') || t.is_op(';')) }
+    for w in ["extends", "is"] { if t.is(src, w) { return true } }
+    prefixes(src, t)
+}
+
+/// A word that asks for a type after it; after a whole type it begins something else.
+fn prefixes(src: [u8], t: bcode.code.Tok) -> bool {
+    for w in ["keyof", "typeof", "infer", "asserts", "readonly", "unique", "new", "in", "abstract", "as"] { if t.is(src, w) { return true } }
+    false
+}
+
+/// Whether the round brackets at `k` hold parameters, as TypeScript itself decides it.
+pub fn looks_like_params(src: [u8], t: [bcode.code.Tok], k: u64) -> bool {
+    let to = after_mate(t, k)
+    if k + 1 >= t.len() { return false }
+    if to == k + 2 || t[k + 1].op_is(src, "...") { return true }
+    let j = if t[k + 1].is_op('{') || t[k + 1].is_op('[') { after_mate(t, k + 1) } else { k + 2 }
+    if t[k + 1].kind != bcode.code.NAME && j == k + 2 { return false }
+    j < t.len() && (t[j].is_op(':') || t[j].is_op(',') || t[j].is_op('?') || t[j].is_op('=') || t[j].is_op(')') && to < t.len() && t[to].op_is(src, "=>"))
+}
+
+/// Past the type that starts at `i`: up to a token at the same depth that cannot belong to it.
+pub fn past_type(src: [u8], t: [bcode.code.Tok], i: u64, in_head: bool) -> u64 {
+    let k = i
+    let fresh = true    // a value of the type is still wanted
+    let params = false
+    let cond: u64 = 0
+    let colons: u64 = 0
+    while k < t.len() {
+        if t[k].is_op('(') || t[k].is_op('[') {
+            if !fresh && k > i && t[k].line > t[k - 1].last { return k }
+            params = fresh && t[k].is_op('(') && looks_like_params(src, t, k)
+            k = after_mate(t, k)
+            fresh = false
+            continue
+        }
+        if t[k].is_op('{') {
+            if !fresh { return k }
+            k = after_mate(t, k)
+            fresh = false
+            continue
+        }
+        if t[k].is_op('<') || t[k].op_is(src, "<<") {
+            let to = past_angles(src, t, k)
+            if to == k { return k }
+            k = to
+            // `<T>(x: T) => U` is one function type.
+            fresh = fresh && to < t.len() && t[to].is_op('(')
+            continue
+        }
+        if t[k].kind == bcode.code.OP {
+            if t[k].op_is(src, "=>") {
+                // Only round brackets that hold parameters make a function type; else the arrow is the value's own.
+                if !params || k == i || !t[k - 1].is_op(')') { return k }
+                fresh = true
+                params = false
+                k += 1
+                continue
+            }
+            if t[k].is_op('|') || t[k].is_op('&') || t[k].is_op('.') || t[k].op_is(src, "...") || t[k].is_op('-') { fresh = true; k += 1; continue }
+            // `A extends B ? C : D`
+            if t[k].is_op('?') && (cond > 0 || !in_head) { cond -= if cond > 0 { 1u64 } else { 0u64 }; colons += 1; fresh = true; k += 1; continue }
+            if t[k].is_op(':') && (colons > 0 || !in_head) { colons -= if colons > 0 { 1u64 } else { 0u64 }; fresh = true; k += 1; continue }
+            return k
+        }
+        if t[k].kind == bcode.code.END {
+            // A template literal type, with its ${..} parts.
+            fresh = false
+            k = if k + 1 < t.len() && t[k + 1].is_op('{') && src[t[k].to.to_u64()] == '$' { after_mate(t, k + 1) } else { k + 1 }
+            continue
+        }
+        // A name, number or string: it starts a value, or joins the one before it.
+        if t[k].is(src, "extends") { cond += 1 }
+        if !fresh && !(t[k].is(src, "extends") || t[k].is(src, "is")) { return k }
+        if joins_type(src, t[k]) { fresh = true; k += 1; continue }
+        fresh = false
+        k += 1
+    }
+    k
+}
+
+/// Whether a statement may start at token `i`.
+pub fn statement_start(src: [u8], t: [bcode.code.Tok], i: u64) -> bool {
+    if i == 0 { return true }
+    let p = t[i - 1]
+    if p.is_op(';') || p.is_op('}') || p.is_op(')') || (p.is_op('{') && p.last != 0) { return true }
+    if p.kind == bcode.code.OP {
+        if p.is_op(':') { return i >= 2 && (t[i - 2].kind == bcode.code.NAME || t[i - 2].kind == bcode.code.STR || t[i - 2].kind == bcode.code.NUM) && t[i].line > p.line }
+        return (p.is_op(']') || p.is_op('>') || p.is_op('!') || p.op_is(src, "++") || p.op_is(src, "--")) && t[i].line > p.last
+    }
+    if p.kind == bcode.code.NAME {
+        if p.is(src, "async") { return statement_start(src, t, i - 1) }
+        for w in ["export", "default", "declare", "else", "do", "abstract"] { if p.is(src, w) { return true } }
+        // `void` may be the type that ended the line before; a bare `return` ends its statement there.
+        for w in BEFORE_VALUE { if p.is(src, w) && !((w == "void" || w == "return") && t[i].line > p.last) { return false } }
+    }
+    t[i].line > p.last
+}
+
+/// Index of the last token of the statement or value that starts at `i` (ASI included).
+pub fn value_end(src: [u8], t: [bcode.code.Tok], i: u64, stop_comma: bool) -> u64 {
+    // The type parameters of an arrow function hold commas of their own.
+    let k = past_angles(src, t, if i + 1 < t.len() && t[i].is(src, "async") { i + 1 } else { i })
+    while k < t.len() {
+        if t[k].is_op('(') || t[k].is_op('[') || t[k].is_op('{') { k = after_mate(t, k) }
+        else if t[k].is_op(';') || t[k].is_op(')') || t[k].is_op(']') || t[k].is_op('}') || (stop_comma && t[k].is_op(',')) { return if k > i { k - 1 } else { i } }
+        else { k += 1 }
+        if k >= t.len() { break }
+        let p = t[k - 1]
+        let q = t[k]
+        if q.line <= p.last && !(p.is_op('}') && p.mate == bcode.code.NONE) { continue }
+        // A new line ends the statement unless one side asks for more.
+        if p.kind == bcode.code.OP && !(p.is_op(')') || p.is_op(']') || p.is_op('}') || p.is_op('!') || p.op_is(src, "++") || p.op_is(src, "--")) { continue }
+        if p.kind == bcode.code.NAME {
+            let more = false
+            for w in BEFORE_VALUE { if p.is(src, w) { more = true } }
+            for w in ["as", "satisfies", "async", "keyof", "is"] { if p.is(src, w) { more = true } }
+            if more { continue }
+        }
+        if q.kind == bcode.code.OP && !(q.is_op('{') || q.is_op('}') || q.is_op('@') || q.op_is(src, "++") || q.op_is(src, "--") || q.is_op('!') || q.is_op('~')) { continue }
+        if q.kind == bcode.code.JSX && (p.kind == bcode.code.JSX || p.is_op('}') || p.kind == bcode.code.NAME && p.c == 1 || p.kind == bcode.code.STR) { continue }
+        if q.kind == bcode.code.NAME && q.c == 1 { continue }
+        if q.kind == bcode.code.END { continue }
+        if q.is(src, "instanceof") || q.is(src, "in") || q.is(src, "as") || q.is(src, "satisfies") || q.is(src, "extends") { continue }
+        return k - 1
+    }
+    t.len() - 1
+}
+
+/// When a function value starts at `i`: the index after its arrow head or its body, else 0.
+pub fn function_value(src: [u8], t: [bcode.code.Tok], i: u64) -> bool {
+    let k = i
+    if k < t.len() && t[k].is(src, "async") && k + 1 < t.len() && !t[k + 1].op_is(src, "=>") { k += 1 }
+    if k >= t.len() { return false }
+    if t[k].is(src, "function") {
+        while k < t.len() && !t[k].is_op('(') { k += 1 }
+        if k >= t.len() { return false }
+        k = after_mate(t, k)
+        if k < t.len() && t[k].is_op(':') { k = past_type(src, t, k + 1, true) }
+        if k >= t.len() || !t[k].is_op('{') { return false }
+        k = after_mate(t, k)
+        if k >= t.len() { return true }
+        // Called or read at once, it is no function value any more.
+        return !(t[k].is_op('(') || t[k].is_op('[') || t[k].is_op('.') || t[k].op_is(src, "?.") || t[k].kind == bcode.code.END)
+    }
+    k = past_angles(src, t, k)
+    if k >= t.len() { return false }
+    if t[k].kind == bcode.code.NAME { return k + 1 < t.len() && t[k + 1].op_is(src, "=>") }
+    if !t[k].is_op('(') { return false }
+    k = after_mate(t, k)
+    if k < t.len() && t[k].is_op(':') { k = past_type(src, t, k + 1, true) }
+    if k < t.len() && t[k].op_is(src, "=>") { return true }
+    false
+}
+
+/// The text between quotes; an unclosed string may end inside a character.
+fn unquoted(raw: [u8]) -> str { if raw.len() >= 2 { bcode.util.text(raw[1..raw.len() - 1]) } else { bcode.util.text(raw) } }
+
+const NOT_METHODS: [str; 19] = ["if", "for", "while", "switch", "catch", "return", "function", "with", "else", "do", "try", "new", "await",
+    "typeof", "throw", "yield", "case", "delete", "void"]
+pub const MODIFIERS: [str; 12] = ["static", "async", "get", "set", "public", "private", "protected", "readonly", "override", "abstract", "declare", "accessor"]
+const MACROS: [str; 7] = ["defineProps", "defineEmits", "defineExpose", "defineModel", "computed", "ref", "watch"]
+const TEST_TAILS: [str; 5] = ["only", "skip", "todo", "concurrent", "sequential"]
+
+fn sym(kind: str, name: str, start: u64, end: u64) -> bcode.code.Sym { bcode.code.Sym { kind: kind.clone(), name: name.clone(), start, end, parent: "" } }
+
+/// Whether a decorator (@name, @a.b or @name(..)) of a class member ends right before token `i`.
+pub fn decorated(t: [bcode.code.Tok], i: u64, classy: bool) -> bool {
+    let j = i
+    if !classy { return false }
+    if t[j - 1].is_op(')') && t[j - 1].mate != bcode.code.NONE { j = t[j - 1].mate.to_u64() }
+    if j == 0 || t[j - 1].kind != bcode.code.NAME { return false }
+    j -= 1
+    while j >= 2 && t[j - 1].is_op('.') && t[j - 2].kind == bcode.code.NAME { j -= 2 }
+    j > 0 && t[j - 1].is_op('@')
+}
+
+/// A method with a body whose name (or first modifier) is token `i`; `.None` for anything else.
+fn method_at(src: [u8], t: [bcode.code.Tok], i: u64, in_class: Vec<bool>, brace: u32) -> Option<bcode.code.Sym> {
+    let classy = brace != bcode.code.NONE && in_class[brace.to_u64()]
+    if i == 0 || brace == bcode.code.NONE || !t[brace.to_u64()].is_op('{') { return .None }
+    let p = t[i - 1]
+    let edge = decorated(t, i, classy) || p.is_op('{') || p.is_op(',') || p.is_op('}') || p.is_op(';') || (classy && (t[i].line > p.last || p.is_op(')')))
+    if !edge { return .None }
+    let k = i
+    let words: u64 = 0
+    while k + 1 < t.len() {
+        if t[k].is_op('*') { k += 1; continue }
+        if t[k].kind != bcode.code.NAME { break }
+        let mod = false
+        for w in MODIFIERS { if t[k].is(src, w) { mod = true } }
+        let q = t[k + 1]
+        if !mod || q.is_op('(') || q.is_op('<') || q.is_op('?') || q.is_op(':') || q.is_op('=') || q.is_op(',') || q.is_op('}') || q.is_op(';') { break }
+        words += 1
+        k += 1
+    }
+    if k >= t.len() { return .None }
+    let name: str = ""
+    if t[k].is_op('[') {
+        let to = after_mate(t, k)
+        if to >= t.len() { return .None }
+        name = bcode.util.text(src[t[k].at.to_u64()..t[to - 1].to.to_u64()])
+        k = to
+    } else if t[k].kind == bcode.code.NAME || t[k].kind == bcode.code.STR || t[k].kind == bcode.code.NUM {
+        name = t[k].text(src)
+        if t[k].kind == bcode.code.NAME && words == 0 { for w in NOT_METHODS { if t[k].is(src, w) && !classy && !p.is_op(',') && !(p.is_op('{') && p.last == 0) { return .None } } }
+        k += 1
+    } else { return .None }
+    if k < t.len() && t[k].is_op('?') { k += 1 }
+    k = past_angles(src, t, k)
+    if k >= t.len() || !t[k].is_op('(') { return .None }
+    k = after_mate(t, k)
+    if k < t.len() && t[k].is_op(':') { k = past_type(src, t, k + 1, true) }
+    if k >= t.len() || !t[k].is_op('{') { return .None }
+    // `foo() {` in a class must be a method; elsewhere the brace has to be on the line of the head.
+    if !classy && t[k].line > t[k - 1].last { return .None }
+    let to = after_mate(t, k)
+    .Some(sym("method", name, t[i].line.to_u64(), t[to - 1].ends()))
+}
+
+/// The name of `const x = ref(..)`: the text of the line before the call.
+fn binding(src: [u8], at: u64) -> str {
+    let from = at
+    while from > 0 && src[from - 1] != '\n' && src[from - 1] != ';' && at - from < 256 { from -= 1 }
+    let w = src[from..at]
+    let i: u64 = 0
+    while i < w.len() && bcode.util.is_space(w[i]) { i += 1 }
+    if bcode.util.at(w, i, "export ") { i += 7; while i < w.len() && bcode.util.is_space(w[i]) { i += 1 } }
+    let known = false
+    for k in ["const ", "let ", "var "] { if !known && bcode.util.at(w, i, k) { i += k.len(); known = true } }
+    if !known { return "" }
+    while i < w.len() && bcode.util.is_space(w[i]) { i += 1 }
+    let a = i
+    while i < w.len() && is_ident(w[i]) { i += 1 }
+    if i == a { return "" }
+    let name = bcode.util.text(w[a..i])
+    while i < w.len() && bcode.util.is_space(w[i]) { i += 1 }
+    if i < w.len() && w[i] == ':' { while i < w.len() && w[i] != '=' { i += 1 } }
+    if i >= w.len() || w[i] != '=' { return "" }
+    i += 1
+    while i < w.len() && bcode.util.is_space(w[i]) { i += 1 }
+    if bcode.util.at(w, i, "withDefaults(") { i += 13; while i < w.len() && bcode.util.is_space(w[i]) { i += 1 } }
+    if i == w.len() { name } else { "" }
+}
+
+fn call_at(src: [u8], t: [bcode.code.Tok], i: u64) -> Option<bcode.code.Sym> {
+    let tests = t[i].is(src, "describe") || t[i].is(src, "it") || t[i].is(src, "test")
+    let macro_ = false
+    if !tests { for w in MACROS { if t[i].is(src, w) { macro_ = true } } }
+    if !tests && !macro_ { return .None }
+    if i > 0 {
+        let p = t[i - 1]
+        if p.is_op('.') || p.op_is(src, "?.") || p.is(src, "function") || p.is(src, "new") || (p.is_op('*') && i > 1 && t[i - 2].is(src, "function")) { return .None }
+    }
+    let k = i + 1
+    while tests && k + 1 < t.len() && t[k].is_op('.') {
+        let known = false
+        for w in TEST_TAILS { if t[k + 1].is(src, w) { known = true } }
+        if !known { return .None }
+        k += 2
+    }
+    k = past_angles(src, t, k)
+    if k >= t.len() || !t[k].is_op('(') { return .None }
+    let close = after_mate(t, k)
+    let end = t[close - 1].ends()
+    let start = t[i].line.to_u64()
+    if macro_ {
+        let name = binding(src, t[i].at.to_u64())
+        let kind = t[i].text(src)
+        return .Some(sym(kind, if name.len() > 0 { name } else { kind }, start, end))
+    }
+    if k + 1 >= t.len() || !(t[k + 1].kind == bcode.code.STR || t[k + 1].kind == bcode.code.END) { return .None }
+    let title: str = ""
+    if t[k + 1].kind == bcode.code.STR { title = unquoted(t[k + 1].view(src)) }
+    else {
+        // A template title, with its ${..} as written.
+        let from = t[k + 1].at.to_u64()
+        let e = k + 1
+        while e < t.len() && !(t[e].kind == bcode.code.END && t[e].to > t[e].at && src[t[e].to.to_u64() - 1] == '`') { e = if t[e].is_op('{') { after_mate(t, e) } else { e + 1 } }
+        if e >= t.len() { return .None }
+        title = bcode.util.text(src[from..t[e].to.to_u64() - 1])
+    }
+    .Some(sym(t[i].text(src), title, start, end))
+}
+
+/// The body brace of a class, interface, enum or namespace head at `i`, or the token count.
+pub fn body_brace(src: [u8], t: [bcode.code.Tok], i: u64) -> u64 {
+    let k = i
+    while k < t.len() {
+        if t[k].is_op('{') { return k }
+        if t[k].is_op('(') || t[k].is_op('[') { k = after_mate(t, k); continue }
+        if t[k].is_op('<') { let to = past_angles(src, t, k); if to > k { k = to; continue } }
+        if t[k].is_op(';') || t[k].is_op('}') || t[k].is_op(')') { return t.len() }
+        k += 1
+    }
+    k
+}
+
+/// The first line of a class with its decorators.
+fn class_start(src: [u8], t: [bcode.code.Tok], i: u64) -> u64 {
+    let line = t[i].line.to_u64()
+    let k = i
+    if k > 0 && t[k - 1].is(src, "abstract") { k -= 1; line = t[k].line.to_u64() }
+    if k > 0 && (t[k - 1].is(src, "export") || t[k - 1].is(src, "default") || t[k - 1].is(src, "declare")) { return line }
+    loop {
+        // One decorator back: @name, @a.b or @name(..)
+        let j = k
+        if j == 0 { break }
+        if t[j - 1].is_op(')') && t[j - 1].mate != bcode.code.NONE { j = t[j - 1].mate.to_u64() }
+        if j == 0 || t[j - 1].kind != bcode.code.NAME { break }
+        j -= 1
+        while j >= 2 && t[j - 1].is_op('.') && t[j - 2].kind == bcode.code.NAME { j -= 2 }
+        if j == 0 || !t[j - 1].is_op('@') { break }
+        k = j - 1
+        line = t[k].line.to_u64()
+    }
+    line
+}
+
+/// Import and export sources, dynamic imports and require calls.
+pub fn imports(src: [u8], t: [bcode.code.Tok]) -> Vec<bcode.code.Import> {
+    let out: Vec<bcode.code.Import> = []
+    for i in 0..t.len() {
+        if t[i].kind != bcode.code.NAME || t[i].c == 1 { continue }
+        if i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?.")) { continue }
+        let line = t[i].line.to_u64()
+        let is_import = t[i].is(src, "import")
+        if (is_import || t[i].is(src, "require")) && i + 2 < t.len() && t[i + 1].is_op('(') && t[i + 2].kind == bcode.code.STR {
+            out.push(bcode.code.Import { line, spec: unquoted(t[i + 2].view(src)), names: [] })
+            continue
+        }
+        if is_import && i + 1 < t.len() && t[i + 1].kind == bcode.code.STR {
+            out.push(bcode.code.Import { line, spec: unquoted(t[i + 1].view(src)), names: [] })
+            continue
+        }
+        if !is_import && !t[i].is(src, "export") { continue }
+        let names: Vec<str> = []
+        let k = i + 1
+        if k < t.len() && t[k].is(src, "type") && k + 1 < t.len() && !t[k + 1].is(src, "from") { k += 1 }
+        let ok = is_import || (k < t.len() && (t[k].is_op('{') || t[k].is_op('*')))
+        while ok && k < t.len() {
+            if t[k].is_op('{') {
+                let to = after_mate(t, k)
+                let j = k + 1
+                while j + 1 < to {
+                    if t[j].is(src, "type") && t[j + 1].kind == bcode.code.NAME && !t[j + 1].is(src, "as") { j += 1 }
+                    if t[j].kind == bcode.code.NAME || t[j].kind == bcode.code.STR { names.push(t[j].text(src)) }
+                    while j + 1 < to && !t[j].is_op(',') { j += 1 }
+                    j += 1
+                }
+                k = to
+                continue
+            }
+            if t[k].is(src, "from") && k + 1 < t.len() && t[k + 1].kind == bcode.code.STR {
+                out.push(bcode.code.Import { line, spec: unquoted(t[k + 1].view(src)), names: names.clone() })
+                break
+            }
+            if t[k].is_op('*') { names.push("*"); k += 1; if k + 1 < t.len() && t[k].is(src, "as") { k += 2 }; continue }
+            if t[k].kind == bcode.code.NAME && is_import && names.len() == 0 { names.push("default"); k += 1; continue }
+            if t[k].is_op(',') { k += 1; continue }
+            break
+        }
+    }
+    out
+}
+
+fn parents(mut syms: Vec<bcode.code.Sym>) {
+    let boxes: Vec<u64> = []
+    for i in 0..syms.len() { if syms[i].kind == "class" || syms[i].kind == "interface" { boxes.push(i) } }
+    for i in 0..syms.len() {
+        let best: Option<u64> = .None
+        for b in boxes {
+            if b == i { continue }
+            if syms[b].start <= syms[i].start && syms[i].end <= syms[b].end {
+                if best is .Some(o) { if syms[b].start >= syms[o].start { best = .Some(b) } } else { best = .Some(b) }
+            }
+        }
+        if best is .Some(b) { let name = syms[b].name.clone(); syms[i].parent = name }
+    }
+}
+
+pub fn symbols(src: [u8], t: [bcode.code.Tok], script: bool) -> Vec<bcode.code.Sym> {
+    let out: Vec<bcode.code.Sym> = []
+    let n = t.len()
+    let in_class: Vec<bool> = Vec.filled(n + 1, false)
+    let seen: Set<str> = Set.new()
+    let around: Vec<u32> = []
+    for i in 0..n {
+        while around.len() > 0 && t[around[around.len() - 1].to_u64()].mate.to_u64() < i { around.truncate(around.len() - 1) }
+        let brace = if around.len() > 0 { around[around.len() - 1] } else { bcode.code.NONE }
+        if t[i].is_op('{') || t[i].is_op('(') || t[i].is_op('[') { if t[i].mate != bcode.code.NONE { around.push(i.to_u32()) } }
+        let found: Option<bcode.code.Sym> = .None
+        if t[i].kind == bcode.code.NAME && t[i].c == 0 && !(i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?."))) {
+            let next_name = i + 1 < n && t[i + 1].kind == bcode.code.NAME
+            if t[i].is(src, "function") {
+                let k = i + 1
+                if k < n && t[k].is_op('*') { k += 1 }
+                if k + 1 < n && t[k].kind == bcode.code.NAME && statement_start(src, t, i) {
+                    let j = past_angles(src, t, k + 1)
+                    if j < n && t[j].is_op('(') {
+                        j = after_mate(t, j)
+                        if j < n && t[j].is_op(':') { j = past_type(src, t, j + 1, true) }
+                        if j < n && t[j].is_op('{') {
+                            let start = if i > 0 && t[i - 1].is(src, "async") { t[i - 1].line } else { t[i].line }
+                            found = .Some(sym("function", t[k].text(src), start.to_u64(), t[after_mate(t, j) - 1].ends()))
+                        }
+                    }
+                }
+            } else if t[i].is(src, "class") && i + 1 < n && !t[i + 1].is_op(':') && !t[i + 1].is_op('(') && !t[i + 1].is_op('=') {
+                let b = body_brace(src, t, i + 1)
+                if b < n {
+                    in_class[b] = true
+                    if next_name && !t[i + 1].is(src, "extends") && statement_start(src, t, i) || next_name && i > 0 && t[i - 1].kind == bcode.code.NAME && t[i - 1].is(src, "abstract") {
+                        found = .Some(sym("class", t[i + 1].text(src), class_start(src, t, i), t[after_mate(t, b) - 1].ends()))
+                    }
+                }
+            } else if !script && next_name && statement_start(src, t, i) && (t[i].is(src, "interface") || t[i].is(src, "enum")) && t[i + 1].line == t[i].line {
+                let b = body_brace(src, t, i + 2)
+                if b < n {
+                    let start = if i > 0 && t[i].is(src, "enum") && t[i - 1].is(src, "const") { t[i - 1].line } else { t[i].line }
+                    found = .Some(sym(t[i].text(src), t[i + 1].text(src), start.to_u64(), t[after_mate(t, b) - 1].ends()))
+                }
+            } else if !script && next_name && i + 2 < n && t[i].is(src, "type") && statement_start(src, t, i) && (t[i + 2].is_op('=') || t[i + 2].is_op('<')) {
+                let e = past_angles(src, t, i + 2)
+                if e < n && t[e].is_op('=') {
+                    let to = past_type(src, t, e + 1, false)
+                    let last = if to < n && t[to].is_op(';') { to } else { to - 1 }
+                    found = .Some(sym("type", t[i + 1].text(src), t[i].line.to_u64(), t[last].ends()))
+                }
+            } else if (t[i].is(src, "const") || t[i].is(src, "let") || t[i].is(src, "var")) && i + 1 < n && !t[i + 1].is(src, "enum") &&
+                (i > 0 && t[i - 1].is(src, "export") || brace == bcode.code.NONE && statement_start(src, t, i)) {
+                let k = i + 1
+                let hit = false
+                let last = i
+                let first = t[k].kind == bcode.code.NAME
+                while k < n {
+                    // name or pattern, type, value
+                    k = if t[k].is_op('{') || t[k].is_op('[') { after_mate(t, k) } else { k + 1 }
+                    if k < n && t[k].is_op('!') { k += 1 }
+                    if k < n && t[k].is_op(':') { k = past_type(src, t, k + 1, true) }
+                    if k < n && t[k].is_op('=') {
+                        if function_value(src, t, k + 1) { hit = true }
+                        last = value_end(src, t, k + 1, true)
+                        k = last + 1
+                    } else { last = k - 1 }
+                    if k < n && t[k].is_op(',') { k += 1 } else { break }
+                }
+                if k < n && t[k].is_op(';') { last = k }
+                if !hit && first && i > 0 && t[i - 1].is(src, "export") {
+                    found = .Some(sym("export", t[i + 1].text(src), t[i].line.to_u64(), t[last].ends()))
+                }
+                if hit { found = .Some(sym("const", if first { t[i + 1].text(src) } else { "<anonymous>" }, t[i].line.to_u64(), t[last].ends())) }
+            }
+            if found is .None { found = call_at(src, t, i) }
+        }
+        let method = false
+        if (found is .None || t[i].kind != bcode.code.NAME) || !(found is .None) {
+            if t[i].kind == bcode.code.NAME && t[i].c == 0 || t[i].kind == bcode.code.STR || t[i].kind == bcode.code.NUM || t[i].is_op('[') || t[i].is_op('*') {
+                let m = method_at(src, t, i, in_class, brace)
+                if m is .Some(_) { found = m; method = true }
+            }
+        }
+        if found is .Some(s) {
+            let call = !method && (s.kind == "describe" || s.kind == "it" || s.kind == "test" || is_macro(s.kind))
+            // Keep one declaration of a kind per line, and every call.
+            if call || seen.insert("${s.kind} ${s.start}") { out.push(s.clone()) }
+        }
+    }
+    out.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+    parents(mut out)
+    out
+}
+
+fn is_macro(kind: str) -> bool {
+    for w in MACROS { if kind == w { return true } }
+    false
+}
+
+pub fn outline(src: [u8], language: str) -> bcode.code.Parsed {
+    let t = lex(src, language != "typescript")
+    bcode.code.Parsed { language: language.clone(), engine: "blood-tokens", note: "", total: bcode.code.line_count(src),
+        syms: symbols(src, t, language == "javascript"), imports: imports(src, t) }
+}
+
+priv fn show(p: bcode.code.Parsed) -> str {
+    let out: str = ""
+    for s in p.syms { out.push("${s.kind} ${if s.parent.len() > 0 { "${s.parent}." } else { "" }}${s.name} ${s.start}-${s.end};") }
+    out
+}
+
+test "declarations" {
+    let src = "import a, { b as c, type D } from './x'\nexport function f<T>(a = {b: 1}): {x: number} {\n  return a / 2 / 3\n}\nexport const g = async (x: number): Promise<void> => {\n  if (x) { h() }\n}\nabstract class K<T> extends B<{q: 1}> implements I {\n  x = 5\n  static async m(a) {\n    return `a$${`}`}b`\n  }\n  get v(): string { return '}' }\n  abstract z(): void\n}\ntype U =\n  | 'a'\n  | { m(): void }\ninterface P { n(): void }\nexport enum E { A, B }\nconst plain = 5\nconst o = { run() { return 1 }, 'x-y'(a) { }, k: 1 }\n"
+    let p = outline(src, "typescript")
+    assert show(p) == "function f 2-4;const g 5-7;class K 8-15;method K.m 10-12;method K.v 13-13;type U 16-18;interface P 19-19;enum E 20-20;method run 22-22;"
+    assert p.imports.len() == 1 && p.imports[0].spec == "./x" && p.imports[0].names.len() == 3
+}
+
+test "tests, macros and jsx" {
+    let src = "describe('top', () => {\n  it.only(\"it's\", async () => {\n    expect(/[/'\"]/.test(s)).toBe(1)\n  })\n  test(`a $${b} c`, () => {})\n})\nconst n = ref<number>(0)\nconst App = () => <div className=\"a\">it's {xs.map(x => <b key={x}>{x}</b>)} fine</div>\nfunction After() { return (\n  <>\n    <Foo<Bar> onClick={() => { go() }} />\n  </>)\n}\nfoo.ref(1)\n"
+    assert show(outline(src, "tsx")) == "describe top 1-6;it it's 2-4;test a $${b} c 5-5;ref n 7-7;const App 8-8;function After 9-13;"
+}
+
+test "modules" {
+    let p = outline("export * from './a'\nexport { x, y as z } from './b'\nconst q = require('./c')\nconst d = () => import('./d')\nimport './e'\nimport * as ns from 'f'\nexport const w = 1\nexport { w2 }\n", "javascript")
+    assert show(p).contains("export w 7-7;")
+    let out: str = ""
+    for i in p.imports { out.push("${i.line}:${i.spec}(${i.names.len()}) ") }
+    assert out == "1:./a(1) 2:./b(2) 3:./c(0) 4:./d(0) 5:./e(0) 6:f(1) "
+}
+
+test "broken source" {
+    // Found by fuzzing: an unclosed template title, and an unclosed string that ends in a wide character.
+    for src in ["test(`", "test(``, 1)", "test(`$${", "import '\u{e9}", "it('\u{e9}\n)", "class", "const x = <T", "type A<", "a:{", "function f(", "class A { @x("] {
+        let p = outline(src, "typescript")
+        assert p.total >= 1
+    }
+}
+
+test "an open brace at the end" {
+    for s in outline("function go(): T {\n  return {", "typescript").syms { assert s.start == 1 && s.end >= 1 }
+}

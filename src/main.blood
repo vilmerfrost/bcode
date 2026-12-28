@@ -1,0 +1,89 @@
+namespace bcode
+
+const HELP: str = r#"bcode 2.0.0
+  read PATH [--start N --end N | --slices 1..3,8..10] [--ref REV]
+  search PATTERN [--regex] [--glob GLOB] [--max-matches N] [--ref REV]
+  glob PATTERN
+  outline PATH [--ref REV]
+  pack --task QUERY [--budget N] [--ref REV]
+  git status|log|refs|show|diff|diff-stat|changed-files|merge-base|merge-tree [REV...] [-- PATH...]
+  mcp
+  torture-check --all
+Options: --repo DIR --json --config FILE --max-tokens N
+"#
+
+struct Options { repo: str = ".", config: str = "", q: Query }
+
+fn options(args: Vec<str>) -> Options fails { bgit.GitError } {
+    let o = Options { q: Query { op: args[0].clone(), json: false } }
+    let i: u64 = 1
+    let paths = false
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if paths { o.q.paths.push(a.clone()); continue }
+        if a == "--" { paths = true; continue }
+        if a == "--json" { o.q.json = true; continue }
+        if a == "--regex" { o.q.regex = true; continue }
+        if a == "--cached" || a == "--staged" { o.q.staged = true; continue }
+        if a == "--all" && o.q.op == "torture-check" { continue }
+        if !a.starts_with("--") && a != "-n" {
+            if o.q.arg == "" { o.q.arg = a.clone() }
+            else if o.q.op == "git" { o.q.args.push(a.clone()) }
+            else { fail bgit.bad_args("unexpected argument") }
+            continue
+        }
+        if i >= args.len() { fail bgit.bad_args("missing value or unknown flag") }
+        let value = args[i]
+        i += 1
+        if a == "--repo" { o.repo = value.clone() }
+        else if a == "--config" { o.config = value.clone() }
+        else if a == "--task" { o.q.arg = value.clone() }
+        else if a == "--glob" { o.q.glob = value.clone() }
+        else if a == "--ref" { o.q.rev = value.clone() }
+        else if a == "--start" { o.q.start = number(value)? }
+        else if a == "--end" { o.q.end = number(value)? }
+        else if a == "--slices" { o.q.slices = value.clone() }
+        else if a == "--max-matches" || a == "-n" || a == "--limit" { o.q.limit = number(value)? }
+        else if a == "--max-tokens" || a == "--budget" { o.q.budget = number(value)? }
+        else { fail bgit.bad_args("unknown flag") }
+    }
+    move o
+}
+
+fn disabled_exit(op: str) -> u8 { if op == "torture-check" { 78 } else { 0 } }
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "--version" { std.sys.Stdio.write_out(HELP)?; return 0 }
+    let o = options(args)?
+    let off = (std.os.env("BCODE_OFF") ?? "") == "1"
+    if off {
+        if o.q.op == "mcp" { serve(Policy { root: "" }, true)? }
+        else if o.q.json { std.sys.Stdio.write_out("{\"disabled\":true}\n")? }
+        let status = disabled_exit(o.q.op)
+        if status != 0 { std.sys.Stdio.eprintln("BCODE_OFF=1 disabled torture-check") }
+        return status
+    }
+    if o.q.op == "torture-check" { return torture()? }
+    let p = policy(o.repo, o.config)?
+    if o.q.op == "mcp" { serve(p, false)?; return 0 }
+    let body = execute(p, o.q)?
+    std.sys.Stdio.write_out(body)?
+    if !body.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try { run(args)? } catch {
+            bgit.GitError { code, message } => {
+                if args.contains("--json") {
+                    try { std.sys.Stdio.write_out("{\"error\":${quoted(code.slug())}}\n")? } catch { std.sys.IoError { .. } => return 3 }
+                } else { std.sys.Stdio.eprintln("${code.slug()}: $message") }
+                2
+            },
+            std.sys.IoError { .. } => 3
+        }
+    }
+}

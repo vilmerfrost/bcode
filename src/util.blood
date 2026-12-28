@@ -1,0 +1,76 @@
+namespace bcode.util
+
+pub fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+pub fn trim(b: [u8]) -> [u8] from { b } {
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && is_space(b[lo]) { lo += 1 }
+    while hi > lo && is_space(b[hi - 1]) { hi -= 1 }
+    b[lo..hi]
+}
+
+/// Whether `b` holds `lit` at `at`.
+pub fn at(b: [u8], i: u64, lit: str) -> bool {
+    if i + lit.len() > b.len() { return false }
+    for k in 0..lit.len() { if b[i + k] != std.text.byte(lit, k) { return false } }
+    true
+}
+
+/// `str` of a byte range that the caller knows is UTF-8.
+pub fn text(b: [u8]) -> str { std.bytes.to_str(b) ?? std.text.from_utf8_lossy(b) }
+
+/// The last component of a path.
+pub fn base(p: str) -> view str from { p } {
+    let i = p.len()
+    while i > 0 && std.text.byte(p, i - 1) != '/' { i -= 1 }
+    p[i..]
+}
+
+/// The folder of a path, "" at the top.
+pub fn dir(p: str) -> view str from { p } {
+    let i = p.len()
+    while i > 0 && std.text.byte(p, i - 1) != '/' { i -= 1 }
+    if i == 0 { p[0..0] } else { p[0..i - 1] }
+}
+
+/// The lower-case extension with its dot, "" without one. A leading dot starts a name, not an extension.
+pub fn ext(p: str) -> str {
+    let b = base(p)
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if std.text.byte(b, i) == '.' {
+            let lead: u64 = 0
+            while lead < b.len() && std.text.byte(b, lead) == '.' { lead += 1 }
+            if i < lead { return "" }
+            let tail = b[i..].clone()
+            return lower(tail)
+        }
+    }
+    ""
+}
+
+pub fn join(a: str, b: str) -> str {
+    if a.len() == 0 { b.clone() }
+    else if b.len() == 0 { a.clone() }
+    else if a.ends_with("/") { "$a$b" }
+    else { "$a/$b" }
+}
+
+/// Whether `path` is `folder` or lies below it. "" is the top of a checkout: every path lies in it.
+pub fn inside(path: str, folder: str) -> bool {
+    if folder.len() == 0 { return true }
+    if folder == "/" { return path.starts_with("/") }
+    path.starts_with(folder) && (path.len() == folder.len() || std.text.byte(path, folder.len()) == '/')
+}

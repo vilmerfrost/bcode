@@ -1,0 +1,146 @@
+namespace bcode.code
+
+// What the parsers share: tokens, symbols and imports.
+
+pub const NAME: u8 = 1
+pub const NUM: u8 = 2
+pub const STR: u8 = 3
+pub const OP: u8 = 4
+/// Python: the end of a logical line. Script: a piece of a template string.
+pub const END: u8 = 5
+/// Python: the start of a logical line; `mate` holds its indent.
+pub const LINE: u8 = 6
+pub const REGEX: u8 = 7
+pub const JSX: u8 = 8
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: u8
+    /// First byte of an operator.
+    pub c: u8
+    pub at: u32
+    pub to: u32
+    pub line: u32
+    pub last: u32
+    /// Index of the matching bracket, NONE without one.
+    pub mate: u32
+}
+
+pub const NONE: u32 = 0xffffffff
+
+pub struct Sym { pub kind: str, pub name: str, pub start: u64, pub end: u64, pub parent: str }
+
+pub struct Import { pub line: u64, pub spec: str, pub names: Vec<str> }
+
+pub struct Parsed {
+    pub language: str
+    pub engine: str
+    pub note: str
+    pub total: u64
+    pub syms: Vec<Sym>
+    pub imports: Vec<Import>
+}
+
+pub fn Tok.is_op(t: Tok, c: u8) -> bool { t.kind == OP && t.c == c && t.to - t.at == 1 }
+
+pub fn Tok.is(t: Tok, src: [u8], word: str) -> bool {
+    t.kind == NAME && (t.to - t.at).to_u64() == word.len() && bcode.util.at(src, t.at.to_u64(), word)
+}
+
+pub fn Tok.op_is(t: Tok, src: [u8], op: str) -> bool {
+    t.kind == OP && (t.to - t.at).to_u64() == op.len() && bcode.util.at(src, t.at.to_u64(), op)
+}
+
+/// The line its last byte is on. `last` is 0 for the brace of an object.
+pub fn Tok.ends(t: Tok) -> u64 { if t.last < t.line { t.line.to_u64() } else { t.last.to_u64() } }
+
+pub fn Tok.text(t: Tok, src: [u8]) -> str { bcode.util.text(src[t.at.to_u64()..t.to.to_u64()]) }
+
+pub fn Tok.view(t: Tok, src: [u8]) -> [u8] from { src } { src[t.at.to_u64()..t.to.to_u64()] }
+
+/// Lines as code_outline counts them: a last newline starts no line.
+pub fn line_count(text: [u8]) -> u64 {
+    if text.len() == 0 { return 0 }
+    let n = text.count_byte('\n')
+    if text[text.len() - 1] == '\n' { n } else { n + 1 }
+}
+
+/// The text that the parsers read: no byte order mark, a lone CR is a blank.
+pub fn clean(raw: [u8]) -> std.bytes.Bytes {
+    let from: u64 = if bcode.util.at(raw, 0, "\u{FEFF}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let body = raw[from..]
+    if body.is_valid_utf8() { out.push_bytes(body) } else { out.push_str(std.text.from_utf8_lossy(body)) }
+    for i in 0..out.len() {
+        if out.byte(i) == '\r' && (i + 1 >= out.len() || out.byte(i + 1) != '\n') { out.set(i, ' ') }
+    }
+    out
+}
+
+// ---- how the index keeps them -----------------------------------------------------------------------------------
+
+fn put_num(mut out: std.bytes.Bytes, n: u64) {
+    let v = n
+    while v >= 0x80 { out.push_byte(((v & 0x7f) | 0x80).to_u8()); v = v >> 7 }
+    out.push_byte(v.to_u8())
+}
+
+fn put_text(mut out: std.bytes.Bytes, s: str) { put_num(mut out, s.len()); out.push_str(s) }
+
+@derive(Copy)
+struct Reader { at: u64, bad: bool }
+
+fn num(b: [u8], mut r: Reader) -> u64 {
+    let v: u64 = 0
+    for turn in 0u64..9 {
+        if r.at >= b.len() { break }
+        let c = b[r.at]
+        r.at += 1
+        v = v | ((c & 0x7f).to_u64() << (7 * turn))
+        if c < 0x80 { return v }
+    }
+    r.bad = true
+    0
+}
+
+fn txt(b: [u8], mut r: Reader) -> str {
+    let n = num(b, mut r)
+    if r.bad || n > b.len() - r.at { r.bad = true; return "" }
+    r.at += n
+    bcode.util.text(b[r.at - n..r.at])
+}
+
+pub fn pack_syms(syms: Vec<Sym>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_num(mut out, syms.len())
+    for s in syms {
+        put_text(mut out, s.kind); put_text(mut out, s.name); put_text(mut out, s.parent)
+        put_num(mut out, s.start); put_num(mut out, s.end)
+    }
+    out
+}
+
+/// `.None` for damaged bytes.
+pub fn unpack_syms(b: [u8]) -> Option<Vec<Sym>> {
+    let r = Reader { at: 0, bad: false }
+    let out: Vec<Sym> = []
+    for _ in 0..num(b, mut r) {
+        let kind = txt(b, mut r)
+        let name = txt(b, mut r)
+        let parent = txt(b, mut r)
+        let start = num(b, mut r)
+        let end = num(b, mut r)
+        if r.bad { return .None }
+        out.push(Sym { kind, name, start, end, parent })
+    }
+    if r.bad { .None } else { .Some(out) }
+}
+
+test "packed code" {
+    let syms: Vec<Sym> = [Sym { kind: "class", name: "A\n\u{e9}", start: 1, end: 300, parent: "" }, Sym { kind: "method", name: "go", start: 2, end: 70000, parent: "A" }]
+    let b = pack_syms(syms)
+    let back = unpack_syms(b) ?? []
+    assert back.len() == 2 && back[0].name == "A\n\u{e9}" && back[1].end == 70000 && back[1].parent == "A"
+    for n in 0..b.len() { assert unpack_syms(b.view_of()[..n]) is .None }
+    assert unpack_syms(b"\xff\xff\xff\xff\xff\xff\xff\xff\x7f") is .None
+}

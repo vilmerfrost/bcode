@@ -1,0 +1,153 @@
+namespace bcode
+
+struct Query {
+    op: str
+    arg: str = ""
+    rev: str = ""
+    glob: str = ""
+    regex: bool = false
+    limit: u64 = 100
+    budget: u64 = 0
+    start: u64 = 1
+    end: u64 = std.u64.MAX
+    slices: str = ""
+    args: Vec<str> = []
+    paths: Vec<str> = []
+    staged: bool = false
+    json: bool = true
+}
+
+fn ceiling(p: Policy, q: Query) -> u64 {
+    if q.budget == 0 { p.budget } else { std.num.min(p.budget, q.budget) }
+}
+
+fn repository(p: Policy) -> bgit.Repo needs { std.sys.Fs } fails { bgit.GitError } {
+    let dir = "${p.root}/.git"
+    let st = try { std.sys.Fs.lstat(dir)? } catch { _ => fail bgit.refused("missing Git directory") }
+    if !(st.kind is .Dir) { fail bgit.refused("external Git directory") }
+    let place = bgit.repo.find(p.root)?
+    if place.top != p.root || place.common != dir || place.gitdir != dir { fail bgit.refused("external Git metadata") }
+    let packs = "$dir/objects/pack"
+    if std.sys.Fs.exists(packs) ?? false {
+        let st_pack = std.sys.Fs.lstat(packs) ?? fail bgit.refused("pack directory unavailable")
+        if !(st_pack.kind is .Dir) { fail bgit.refused("linked pack directory") }
+        let entries = std.sys.Fs.list(packs) ?? fail bgit.refused("pack list unavailable")
+        for entry in entries { if entry.kind is .Symlink { fail bgit.refused("linked pack") } }
+    }
+    bgit.open(p.root, bgit.Options { fence: .Some(fence(p)) })?
+}
+
+fn history(p: Policy, mut r: bgit.Repo, rev: str, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    require_path(p, path)?
+    let f = r.show_file(rev, path)?
+    if f.mode == bgit.tree.LINK { fail bgit.refused("symbolic link") }
+    as_text(f.data)?
+}
+
+fn source(p: Policy, path: str, rev: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if rev == "" { return working(p, path)? }
+    let r = repository(p)?
+    defer bgit.close(move r)
+    history(p, mut r, rev, path)?
+}
+
+struct Layer { prefix: str, rules: bcode.ignore.Rules, parent: u64 }
+struct Folder { prefix: str, parent: u64 }
+
+fn ignored(layers: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
+    let i = last
+    while i > 0 {
+        let l = layers[i - 1]
+        match l.rules.check(path[l.prefix.len()..], dir) {
+            .Ignore => return true,
+            .Keep => return false,
+            .None => i = l.parent,
+        }
+    }
+    false
+}
+
+fn matcher(pattern: str) -> bcode.glob.Glob fails { bgit.GitError } {
+    let pat = if pattern == "" { "**/*" } else if pattern.contains("/") { pattern } else { "**/$pattern" }
+    if pat.len() > 1024 { fail bgit.bad_args("glob too long") }
+    try { bcode.glob.compile(pat, false)? } catch { _ => fail bgit.bad_args("invalid glob") }
+}
+
+fn checkout_files(p: Policy, glob: bcode.glob.Glob) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let dirs: Vec<Folder> = [Folder { prefix: "", parent: 0 }]
+    let layers: Vec<Layer> = []
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < dirs.len() {
+        let prefix = dirs[i].prefix.clone()
+        let parent = dirs[i].parent
+        i += 1
+        let dir = "${p.root}/$prefix"
+        let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        let rules = working(p, "${prefix}.gitignore") ?? ""
+        if rules != "" {
+            layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent })
+            parent = layers.len()
+        }
+        for item in list {
+            let folder = item.kind is .Dir
+            if !folder && !(item.kind is .File) { continue }
+            let path = "$prefix${item.name}"
+            if !allowed(p, path) || ignored(layers, parent, path, folder) { continue }
+            if folder {
+                let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
+                if c.stat.kind is .Dir { dirs.push(Folder { prefix: "$path/", parent }) }
+            } else if glob.matches(path) {
+                let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
+                if c.stat.kind is .File { files.push(path.clone()) }
+            }
+        }
+        if dirs.len() + files.len() > 500000 { fail bgit.refused("too many entries") }
+    }
+    files.sort()
+    move files
+}
+
+struct Tree { prefix: str, oid: bgit.util.Oid, parent: u64 = 0 }
+
+fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: bcode.glob.Glob) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let oid = r.resolve(rev)?
+    let db = bgit.odb.store(r.place.root, r.place.common)
+    defer bgit.odb.close(move db)
+    let _ = db.scan()?
+    let graph = bgit.graph.graph()
+    defer bgit.graph.close(move graph)
+    let layers: Vec<Layer> = []
+    let dirs: Vec<Tree> = [Tree { prefix: "", oid: graph.tree(mut db, oid)? }]
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < dirs.len() {
+        let prefix = dirs[i].prefix.clone()
+        let data: Vec<u8> = []
+        bgit.tree.read(mut db, dirs[i].oid, mut data)?
+        let parent = dirs[i].parent
+        let ignore = history(p, mut r, rev, "${prefix}.gitignore") ?? ""
+        if ignore != "" {
+            layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(ignore, false), parent })
+            parent = layers.len()
+        }
+        i += 1
+        let at: u64 = 0
+        while at < data.len() {
+            let item = bgit.tree.item(data, at)?
+            at = item.next
+            let name = std.bytes.to_str(data[item.from..item.to]) ?? continue
+            let path = "$prefix$name"
+            if name.contains("/") || !allowed(p, path) { continue }
+            if ignored(layers, parent, path, item.ent.mode == bgit.tree.DIR) { continue }
+            if item.ent.mode == bgit.tree.DIR {
+                dirs.push(Tree { prefix: "$path/", oid: item.ent.oid, parent })
+            } else if (item.ent.mode == bgit.tree.FILE || item.ent.mode == bgit.tree.EXEC) && glob.matches(path) {
+                files.push(path.clone())
+            }
+            if dirs.len() + files.len() > 500000 || path.len() > 4096 { fail bgit.refused("tree too large") }
+        }
+    }
+    files.sort()
+    move files
+}
