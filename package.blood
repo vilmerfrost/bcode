@@ -6,7 +6,7 @@ Package {
     caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [
         Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "d68aa356c6dd15878ef615f0445c8527837a307b" }, caps: [.Fs] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
         Dep { name: "regex", source: .Blood }
     ]
-    grants: [Grant { via: ["bgit", "bsafe"], caps: [.Fs] }]
 }
