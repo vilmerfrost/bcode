@@ -8,7 +8,7 @@ Exit 0 means success, 1 means a failed torture check, 2 means invalid input or a
 
 Search borrows one line at a time and continues counting after the display limit. Line numbers, CRLF handling and regex fuel stay the same.
 
-`search --files-only` (MCP `files_only`) returns one path per matching file. Search JSON always reports `count` shown, `total` found and `truncated`. Only the regex work limit makes `total_is_partial` true. Long lines show a UTF-8 window around the first hit. A display limit never ends the scan. Use one `--glob` to narrow the files. Search path lists, repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args`. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack prioritizes definitions and references over generic test words.
+`search --files-only` (MCP `files_only`) returns one path per matching file. Search JSON always reports `count` shown, `total` found and `truncated`. Only the regex work limit makes `total_is_partial` true. Long lines show a UTF-8 window around the first hit. A display limit never ends the scan. Use one `--glob` to narrow the files. Search path lists, repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
 
 Read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.26 throughout, with 0% Python and no Git subprocesses.
 
@@ -42,7 +42,7 @@ Search returns matching lines, up to 100 by default. Globs without a slash match
 
 Outlines cover Blood, Python, TypeScript, JavaScript, Vue, Shell, C headers and source, SQL and Bicep. Python outlines include classes, functions and async functions under conditional branches, exception handlers and context managers. They skip function-local declarations. These are lexical outlines. Complex macros and unusual multiline declarations can be missed.
 
-Pack ranks substring frequencies with BM25 length normalization and boosts paths changed in the last four commits or the working tree. An exact phrase or a matching declaration raises the file score. Matching symbol names take priority when selecting a slice. Other matches use nearby lines. Without Git history, text ranking still works.
+Pack ranks substring frequencies with BM25 length normalization and boosts paths changed in the last four commits or the working tree. An exact phrase, a matching declaration or a whole filename word raises the file score. Rare task words and compound identifiers count more. Test files are scaled down. Matching symbol names take priority when selecting a slice. Other matches use nearby lines. Without Git history, text ranking still works.
 
 `--max-tokens` lowers the policy ceiling. Pack also accepts `--budget`. A token is charged for each UTF-8 byte of content, a conservative upper bound for byte-based tokenizers. For result lists, the charge includes serialized rows and separators. JSON metadata and the MCP envelope are outside the budget. A clipped Git response contains a text prefix. Use `--json` for explicit truncation flags.
 
@@ -87,7 +87,7 @@ Send one JSON-RPC 2.0 object per line on stdin, up to 1 MiB. Responses go to std
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_read","arguments":{"path":"src/main.blood","end_line":3}}}
 ```
 
-Tool arguments must match the advertised schema. Unknown or duplicate keys, wrong JSON types and malformed slice objects return a `bad_args` tool error. Integer arguments must be positive.
+Tool arguments must match the advertised schema. Unknown or duplicate keys, wrong JSON types and malformed slice objects return a `bad_args: ` tool error that names the problem. Integer arguments must be positive.
 
 With `BCODE_OFF=1`, `torture-check` exits 78 and reports that the checks did not run. Other CLI commands exit successfully without reading the repository and give `{"disabled":true}` in JSON mode. MCP advertises zero tools and returns a disabled tool error for direct calls. No alternate interpreter starts.
 

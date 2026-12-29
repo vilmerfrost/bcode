@@ -1,6 +1,6 @@
 namespace bcode
 
-struct Doc { declaration: bool, phrase: bool, path: str, size: u64, tf: Vec<u64>, line: u64, score: f64 = 0.0 }
+struct Doc { declared: Vec<bool>, titled: Vec<bool>, phrase: bool, path: str, size: u64, tf: Vec<u64>, line: u64, score: f64 = 0.0 }
 struct Corpus { phrase: str, terms: Vec<str>, docs: Vec<Doc> = [], df: Vec<u64>, bytes: u64 = 0, count: u64 = 0 }
 
 fn corpus(task: str) -> Corpus {
@@ -25,6 +25,20 @@ fn corpus(task: str) -> Corpus {
     if !focused.is_empty() { terms = move focused }
     let df = Vec.filled(terms.len(), 0u64)
     Corpus { phrase: s.trim().clone(), terms, df }
+}
+
+fn part_edge(c: u8) -> bool { c == '_' || !bcode.util.is_word(c) }
+
+// A whole word of a filename, so `btest` matches `btest_form.py` but not `subtests.py`.
+fn has_part(file: str, term: str) -> bool {
+    let at: u64 = 0
+    while at < file.len() {
+        let hit = file.find_from(term, at) ?? return false
+        let end = hit + term.len()
+        if (hit == 0 || part_edge(file.byte(hit - 1))) && (end == file.len() || part_edge(file.byte(end))) { return true }
+        at = end
+    }
+    false
 }
 
 fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs } {
@@ -53,28 +67,48 @@ fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs 
     if phrase < s.len() { first = phrase }
     let line: u64 = 1
     if first < s.len() { for i in 0..first { if s.byte(i) == '\n' { line += 1 } } }
-    let declaration = for sym in symbols(p, language(path), data) {
-        if c.terms.contains(bcode.util.lower(sym.name)) { break true }
-    } else { false }
-    c.docs.push(Doc { declaration, phrase: phrase < s.len(), path: path.clone(), size: s.len(), tf, line })
+    let declared = Vec.filled(c.terms.len(), false)
+    for sym in symbols(p, language(path), data) {
+        let name = bcode.util.lower(sym.name)
+        for i in 0..c.terms.len() { if name == c.terms[i] { declared[i] = true } }
+    }
+    let file = lower_path[(lower_path.rfind("/") ?? 0)..lower_path.len()].clone()
+    let titled = [has_part(file, term) for term in c.terms]
+    c.docs.push(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), tf, line })
 }
 
 fn rank(mut c: Corpus, recent: Map<str, u64>) {
     let avg = (c.bytes + 1).to_f64() / (c.count + 1).to_f64()
+    let weight: Vec<f64> = []
+    let top = 0.000001
+    for df in c.df {
+        let idf = std.f64.ln((c.count.to_f64() + 1.0) / (df.to_f64() + 0.5))
+        weight.push(idf)
+        top = std.num.max(top, idf)
+    }
     for doc in mut c.docs {
         let score = 0.0
         for i in 0..doc.tf.len() {
             let f = doc.tf[i].to_f64()
-            let idf = std.f64.ln((c.count.to_f64() + 1.0) / (c.df[i].to_f64() + 0.5))
-            score += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * doc.size.to_f64() / avg))
+            score += weight[i] * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * doc.size.to_f64() / avg))
         }
         if doc.phrase { score += 3.0 }
         let path = bcode.util.lower(doc.path)
         let test_file = path.starts_with("test") || path.contains("/test") || path.contains("_test.") || path.contains("_tests.") || path.contains(".test.") || path.contains(".spec.")
         let recency = std.num.min(recent.get(doc.path) ?? 0, 10u64)
         doc.score = score * (1.0 + 0.06 * recency.to_f64())
-        if doc.declaration { doc.score += 12.0 }
-        if test_file && !doc.declaration { doc.score *= 0.7 }
+        // A rare task word says more than a common one. A helper that happens to
+        // be called `command` must not outrank the module the task names.
+        let named = 0.0
+        let titled = 0.0
+        for i in 0..weight.len() {
+            // One plain word is weak evidence. A compound identifier is a direct reference.
+            let reward: f64 = if c.terms[i].contains("_") || weight.len() == 1 { 12.0 } else { 5.0 }
+            if doc.declared[i] { named = std.num.max(named, reward * weight[i] / top) }
+            if doc.titled[i] { titled += 6.0 * weight[i] / top }
+        }
+        doc.score += named + titled
+        if test_file { doc.score *= 0.7 }
     }
     c.docs.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.path.cmp(b.path) } }
 }
@@ -89,6 +123,20 @@ test "implementation and relevant references precede generic helpers" {
         index_doc(p, mut c, "items_test.blood", "test \"lookup\" { resolve_item() }")
         rank(mut c, Map.new())
         assert c.docs.len() == 3 && c.docs[0].path == "items.blood" && c.docs[1].path == "main.blood"
+    }
+}
+
+test "a rare filename word outranks a helper named after a common word" {
+    provide { std.sys.Host } {
+        let p = Policy { root: "." }
+        let c = corpus("map widget command to receipt")
+        index_doc(p, mut c, "tests/test_install.py", "def command(self): return receipt\n")
+        index_doc(p, mut c, "tools/run.py", "def receipt(): return command\n")
+        index_doc(p, mut c, "lib/widget_form.py", "def canonical(argv): return command\n")
+        index_doc(p, mut c, "docs/guide.md", "The command writes a receipt.\n")
+        rank(mut c, Map.new())
+        assert c.docs[0].path == "lib/widget_form.py"
+        assert has_part("/btest_form.py", "btest") && !has_part("/subtests.py", "tests") && has_part("/a-b.test.ts", "test")
     }
 }
 

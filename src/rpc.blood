@@ -37,18 +37,19 @@ fn validate_fields(v: std.json.Value, names: Vec<str>) fails { bgit.GitError } {
         let seen: Set<str> = Set.new()
         for i in 0..keys.len() {
             let key = keys.get(i)
-            if !names.contains(key) || !seen.insert(key.clone()) { fail bgit.bad_args("unknown or duplicate argument") }
+            if !names.contains(key) { fail bgit.bad_args("unknown argument ${clip(key, 64)}. Allowed: ${std.text.join(names, ", ")}") }
+            if !seen.insert(key.clone()) { fail bgit.bad_args("repeated argument $key") }
             let x = values.get(i)
             let kind = field_kind(key)
             // Typed decoders below check array elements and integer bounds.
             if kind == "string" && x.is_str() || kind == "boolean" && x.is_bool() ||
                 kind == "integer" && x.is_number() || kind == "array" && x.is_array() ||
                 kind == "slices" && (x.is_str() || x.is_array()) { continue }
-            fail bgit.bad_args("wrong argument type")
+            fail bgit.bad_args("wrong type for $key, expected $kind")
         }
         if seen.contains(names[0]) { return }
     }
-    fail bgit.bad_args("expected arguments with required field")
+    fail bgit.bad_args("missing required argument ${names[0]}")
 }
 
 fn field(v: std.json.Value, key: str) -> str {
@@ -139,7 +140,11 @@ fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
     else if method == "tools/call" {
         let error = off
         let body = if off { "bcode disabled" } else {
-            try { call(p, params)? } catch { bgit.GitError { code, .. } => { error = true; code.slug() } }
+            try { call(p, params)? } catch { bgit.GitError { code, message } => {
+                error = true
+                // Usage messages only repeat the caller's own arguments. Other failures keep the bare code.
+                if code is .BadArgs { "${code.slug()}: $message" } else { code.slug() }
+            } }
         }
         result = "{\"isError\":$error,\"content\":[{\"type\":\"text\",\"text\":${quoted(body)}}]}"
     } else { return rpc_error(id, -32601, "Method not found") }

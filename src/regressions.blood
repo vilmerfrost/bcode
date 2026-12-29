@@ -50,7 +50,7 @@ fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { bgit
 
 fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs } {
     let response = rpc_tool(p, name, args)
-    response.contains("\"isError\":true") && response.contains("\"text\":\"bad_args\"")
+    response.contains("\"isError\":true") && response.contains("\"text\":\"bad_args: ")
 }
 
 fn arguments_check(p: Policy) -> bool needs { std.sys.Fs } {
@@ -104,6 +104,16 @@ test "only explicit config grants an outside MCP root" {
         let dir = std.r#test.TempDir.with_prefix("bcode-roots-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert roots_check(canonical(dir.path())?)?
+    }
+}
+
+test "MCP usage errors name the argument and the allowed ones" {
+    provide { std.sys.Host } {
+        let p = Policy { root: "." }
+        let paths = rpc_tool(p, "code_search", r#"{"pattern":"a","paths":["src"]}"#)
+        assert paths.contains("unknown argument paths. Allowed: pattern, glob")
+        assert rpc_tool(p, "code_search", r#"{"pattern":"a","regex":"true"}"#).contains("wrong type for regex, expected boolean")
+        assert rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("\"isError\":true") && !rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("../x")
     }
 }
 
