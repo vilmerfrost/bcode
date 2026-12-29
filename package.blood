@@ -1,6 +1,7 @@
 Package {
     name: "bcode"
-    version: "2.0.0"
+    version: "2.5.0"
+    toolchain: "0.0.26"
     entry: "bcode.main"
     src: "src"
     caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]

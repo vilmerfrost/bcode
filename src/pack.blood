@@ -14,18 +14,28 @@ fn corpus(task: str) -> Corpus {
         let term = s[start..i].clone()
         if !terms.contains(term) { terms.push(term) }
     }
+    // Generic task verbs otherwise promote unrelated test and fixture helpers.
+    let focused: Vec<str> = []
+    for term in terms {
+        let generic = for word in ["a","an","the","and","or","to","in","for","of","with","fix","add","update","find","test","tests","testing","function","file","implementation"] {
+            if term == word { break true }
+        } else { false }
+        if !generic { focused.push(term.clone()) }
+    }
+    if !focused.is_empty() { terms = move focused }
     let df = Vec.filled(terms.len(), 0u64)
     Corpus { phrase: s.trim().clone(), terms, df }
 }
 
 fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs } {
     let s = bcode.util.lower(data)
-    let tf: Vec<u64> = []
+    let tf = Vec.with_capacity<u64>(c.terms.len())
+    let lower_path = bcode.util.lower(path)
     let first = s.len()
     let found = false
     for i in 0..c.terms.len() {
         let term = c.terms[i]
-        let freq: u64 = if bcode.util.lower(path).contains(term) { 4 } else { 0 }
+        let freq: u64 = if lower_path.contains(term) { 4 } else { 0 }
         let at: u64 = 0
         while at < s.len() && freq < 128 {
             let hit = s.find_from(term, at) ?? break
@@ -59,10 +69,27 @@ fn rank(mut c: Corpus, recent: Map<str, u64>) {
             score += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * doc.size.to_f64() / avg))
         }
         if doc.phrase { score += 3.0 }
-        if doc.declaration { score += 5.0 }
-        doc.score = score * (1.0 + 0.06 * (recent.get(doc.path) ?? 0).to_f64())
+        let path = bcode.util.lower(doc.path)
+        let test_file = path.starts_with("test") || path.contains("/test") || path.contains("_test.") || path.contains("_tests.") || path.contains(".test.") || path.contains(".spec.")
+        let recency = std.num.min(recent.get(doc.path) ?? 0, 10u64)
+        doc.score = score * (1.0 + 0.06 * recency.to_f64())
+        if doc.declaration { doc.score += 12.0 }
+        if test_file && !doc.declaration { doc.score *= 0.7 }
     }
     c.docs.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.path.cmp(b.path) } }
+}
+
+test "implementation and relevant references precede generic helpers" {
+    provide { std.sys.Host } {
+        let p = Policy { root: "." }
+        let c = corpus("fix resolve_item and add tests")
+        index_doc(p, mut c, "test_helpers.blood", "fn tests() { add() }")
+        index_doc(p, mut c, "main.blood", "fn main() { resolve_item() }")
+        index_doc(p, mut c, "items.blood", "fn resolve_item() {}")
+        index_doc(p, mut c, "items_test.blood", "test \"lookup\" { resolve_item() }")
+        rank(mut c, Map.new())
+        assert c.docs.len() == 3 && c.docs[0].path == "items.blood" && c.docs[1].path == "main.blood"
+    }
 }
 
 fn excerpt(p: Policy, d: Doc, terms: Vec<str>, data: str, cap: u64) -> str needs { std.sys.Fs } {
@@ -124,13 +151,13 @@ fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fail
         defer bgit.close(move r)
         q.rev = r.resolve(q.rev)?.hex()
         for path in revision_files(p, mut r, q.rev, glob)? {
-            if scan.rows.cut { break }
+            if scan.rows.exhausted { break }
             let data = history(p, mut r, q.rev, path) ?? continue
             collect(p, q, path, data, mut scan, cap)
         }
     } else {
         for path in checkout_files(p, glob)? {
-            if scan.rows.cut { break }
+            if scan.rows.exhausted { break }
             if q.op == "glob" {
                 let row = if q.json { quoted(path) } else { path.clone() }
                 if !scan.rows.add(move row, cap) { break }

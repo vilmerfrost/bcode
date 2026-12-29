@@ -6,6 +6,7 @@ struct Query {
     rev: str = ""
     glob: str = ""
     regex: bool = false
+    files_only: bool = false
     limit: u64 = 100
     budget: u64 = 0
     start: u64 = 1

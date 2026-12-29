@@ -1,10 +1,20 @@
-# bcode v2
+# bcode v2.5.0
 
-Read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.25 throughout, with 0% Python and no Git subprocesses.
+## Quick start for agents
+
+Start with `bcode search main --repo . --json`. Use `bcode --version` to check the installed build and `bcode search --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+
+Exit 0 means success, 1 means a failed torture check, 2 means invalid input or a repository error, and 3 means I/O failure. With `BCODE_OFF=1`, ordinary reads return a disabled result and torture checks exit 78.
+
+Search borrows one line at a time and continues counting after the display limit. Line numbers, CRLF handling and regex fuel stay the same.
+
+`search --files-only` (MCP `files_only`) returns one path per matching file. Search JSON always reports `count` shown, `total` found and `truncated`. Only the regex work limit makes `total_is_partial` true. Long lines show a UTF-8 window around the first hit. A display limit never ends the scan. Use one `--glob` to narrow the files. Search path lists, repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args`. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack prioritizes definitions and references over generic test words.
+
+Read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.26 throughout, with 0% Python and no Git subprocesses.
 
 ## Build
 
-Install Blood 0.0.25. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`d68aa356c6dd15878ef615f0445c8527837a307b`) and its transitive [`bsafe`](https://github.com/vilmerfrost/bsafe) (`bd21c96f58007b7b8d8dda26775241bd849f531b`) dependency directly from GitHub, with only `.Fs` capability granted:
+Install Blood 0.0.26. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`d68aa356c6dd15878ef615f0445c8527837a307b`) and its transitive [`bsafe`](https://github.com/vilmerfrost/bsafe) (`bd21c96f58007b7b8d8dda26775241bd849f531b`) dependency directly from GitHub, with only `.Fs` capability granted:
 
 ```sh
 blood build --release -o ./bcode
@@ -28,7 +38,7 @@ blood build --release -o ./bcode
 
 The repository defaults to the current directory. Use paths relative to its root. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. The JSON `slices` array covers only the lines returned. A partial line counts if at least one full character fits. Line endings are normalized to LF. Files over 2 MiB, invalid UTF-8 and NUL bytes are refused for text operations. A scan skips unreadable files.
 
-Search returns matching lines, up to 100 by default. Globs without a slash match basenames at any depth. Search, glob and pack honor nested `.gitignore` rules including negation. Historical scans use the commit's own ignore files. The native regex matcher uses DFA or PikeVM execution and a bounded compiler. Patterns are limited to 512 bytes. Search stops after 64 million units of work, charged per line as (pattern bytes + 1) × (line bytes + 1). Excessive expressions can be refused.
+Search returns matching lines, up to 100 by default. Globs without a slash match basenames at any depth. Search, glob and pack honor nested `.gitignore` rules including negation. Historical scans use the commit's own ignore files. The native regex matcher uses DFA or PikeVM execution and a bounded compiler. Patterns are limited to 512 bytes. Regex search stops after 64 million units of work, charged per line as (pattern bytes + 1) × (line bytes + 1). Excessive expressions can be refused.
 
 Outlines cover Blood, Python, TypeScript, JavaScript, Vue, Shell, C headers and source, SQL and Bicep. Python outlines include classes, functions and async functions under conditional branches, exception handlers and context managers. They skip function-local declarations. These are lexical outlines. Complex macros and unusual multiline declarations can be missed.
 
@@ -95,3 +105,14 @@ bsynth scan --repo . --json
 `make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 20/20 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, disabled checks and conditional Python declarations. The discovery response must fit in 2200 bytes including the newline. Fixtures construct Git objects and the index in process.
 
 [MIT license](LICENSE)
+
+## Release measurements
+
+Search 32 JavaScript files for a literal on line 12,001 of each file, with JSON output. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 2.0.0 to 2.5.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
+
+| Host | Wall time (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| macOS arm64 | 20.601 → 14.446 | 5840 → 4208 |
+| Linux x86_64 | 25.861 → 15.820 | 6272 → 4864 |
+
+Blood allocation profiling reported 394.5K allocations before and 10.4K after. Timings depend on host load.

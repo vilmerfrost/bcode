@@ -46,6 +46,19 @@ fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
 }
 
 fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "changed-files"
+    if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat or changed-files") }
+    if (q.arg == "status" && (!q.args.is_empty() || q.rev != "")) ||
+        (q.arg == "refs" && (q.args.len() > 1 || q.rev != "")) ||
+        (q.arg == "log" && q.args.len() > 1) || (q.arg == "show" && (q.args.len() > 2 || q.args.len() == 2 && q.args[0].contains(":"))) {
+        fail bgit.bad_args("unexpected revision arguments for git ${q.arg}")
+    }
+    if q.rev != "" && !q.args.is_empty() { fail bgit.bad_args("use --ref REV or revision arguments, never both") }
+    if q.staged && (q.rev != "" || !q.args.is_empty()) { fail bgit.bad_args("--staged takes no revisions") }
+    if !q.paths.is_empty() && (q.arg == "refs" || q.arg == "merge-base" || q.arg == "merge-tree" ||
+        q.arg == "show" && (q.paths.len() != 1 || q.args.len() > 1 || q.rev.contains(":") || (!q.args.is_empty() && q.args[0].contains(":")))) {
+        fail bgit.bad_args("unsupported or ambiguous paths for git ${q.arg}")
+    }
     for path in q.paths { require_path(p, path)? }
     let r = repository(p)?
     defer bgit.close(move r)
@@ -122,7 +135,7 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
     let cap = ceiling(p, q)
     if result.len() <= cap { return result }
     let body = clip(result, cap)
-    if !q.json { return "$body\n[truncated]" }
+    if !q.json { return "$body\n[truncated: Git output exceeds $cap bytes. Narrow the revision or paths, or adjust --max-tokens N.]" }
     let meta = if counted { "\"withheld_count\":$withheld," } else { "" }
     if q.arg == "status" { meta.push("\"clean\":$clean,") }
     "{${meta}\"truncated\":true,\"content\":${quoted(body)},\"tokens\":${body.len()}}"
