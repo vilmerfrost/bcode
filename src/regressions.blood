@@ -1,6 +1,6 @@
 namespace bcode
 
-fn withheld_check(root: str) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+fn withheld_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     fenced_checkout(root)?
     let p = Policy { root: root.clone() }
     let status = Query { op: "git", arg: "status" }
@@ -26,7 +26,7 @@ fn withheld_check(root: str) -> bool needs { std.sys.Fs } fails { bgit.GitError,
     both.contains("\"withheld_count\":2") && both.contains("\"entries\":[]") && !both.contains("x.pem")
 }
 
-fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError, std.sys.IoError } {
+fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let root = "$base/project"
     let outside = "$base/outside"
     std.sys.Fs.make_dir_all("$root/sub")?
@@ -48,12 +48,12 @@ fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { bgit
     rpc_tool(policy(root, "")?, "code_read", "{\"path\":\"visible\",\"root\":${quoted("$root/sub")}}").contains("inside")
 }
 
-fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs } {
+fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let response = rpc_tool(p, name, args)
     response.contains("\"isError\":true") && response.contains("\"text\":\"bad_args: ")
 }
 
-fn arguments_check(p: Policy) -> bool needs { std.sys.Fs } {
+fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
                    r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
                    r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#]
@@ -92,7 +92,7 @@ fn python_check() -> bool {
 }
 
 test "fenced tracked changes are counted without naming them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-fenced-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert withheld_check(canonical(dir.path())?)?
@@ -100,7 +100,7 @@ test "fenced tracked changes are counted without naming them" {
 }
 
 test "only explicit config grants an outside MCP root" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-roots-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert roots_check(canonical(dir.path())?)?
@@ -108,7 +108,7 @@ test "only explicit config grants an outside MCP root" {
 }
 
 test "MCP usage errors name the argument and the allowed ones" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
         let paths = rpc_tool(p, "code_search", r#"{"pattern":"a","paths":["src"]}"#)
         assert paths.contains("unknown argument paths. Allowed: pattern, glob")
@@ -118,7 +118,22 @@ test "MCP usage errors name the argument and the allowed ones" {
 }
 
 test "MCP rejects malformed and unknown arguments" {
-    provide { std.sys.Host } { assert arguments_check(Policy { root: "." }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert arguments_check(Policy { root: "." }) }
+}
+
+test "MCP tools/list fits within 2200-byte headroom budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = Policy { root: "." }
+        let list = respond(p, LIST_REQUEST, false)
+        assert valid_json(list)
+        assert list.len() <= 2200
+        assert list.len() + 1 <= DISCOVERY_LIMIT
+        for name in TOOLS { assert list.contains("\"$name\"") }
+        for arg in ["slices", "ignore_case", "before_context", "after_context", "max_entries", "max_tokens"] {
+            assert list.contains("\"$arg\"")
+        }
+        assert arguments_check(p)
+    }
 }
 
 test "clipped slices describe only emitted lines" { assert slices_check()? }
@@ -127,7 +142,7 @@ test "conditional Python declarations keep their enclosing scope" { assert pytho
 
 // A linked worktree answers Git requests, also with a fenced name among its tracked files. The fence still
 // holds for the content, and a .git file that the repository does not confirm opens nothing.
-fn linked_check(base: str) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+fn linked_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     linked_fixture(base)?
     let p = Policy { root: "$base/side" }
     let status = Query { op: "git", arg: "status" }
@@ -156,7 +171,7 @@ fn linked_check(base: str) -> bool needs { std.sys.Fs } fails { bgit.GitError, s
 }
 
 // A sliced read of a file past the scan limit, here 3 MiB, and the ceiling of 32 MiB.
-fn large_read_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+fn large_read_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let text = std.bytes.Bytes.new()
     let lines: u64 = 0
     while text.len() < 3145728 {
@@ -182,7 +197,7 @@ fn large_read_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitErro
 }
 
 test "linked worktree with a tracked fenced name" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-linked-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert linked_check(canonical(dir.path())?)?
@@ -190,7 +205,7 @@ test "linked worktree with a tracked fenced name" {
 }
 
 test "sliced reads of large files stay bounded" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-large-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert large_read_check(Policy { root: canonical(dir.path())? })?

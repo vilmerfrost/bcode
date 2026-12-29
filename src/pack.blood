@@ -219,7 +219,7 @@ fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fail
     scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
 }
 
-fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let cap = ceiling(p, q)
     if q.op == "tree" { return tree_answer(p, q, cap)? }
     if q.arg == "" { fail bgit.bad_args("missing argument") }

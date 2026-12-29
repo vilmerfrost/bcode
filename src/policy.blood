@@ -28,6 +28,139 @@ fn context_number(s: str) -> u64 fails { bgit.GitError } {
 
 fn fence(p: Policy) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: p.deny.clone() } }
 
+struct FastFence {
+    fp: bsafe.fence.FencePolicy
+    deny_exact: Vec<str>
+    complex_deny: bool
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if bcode.util.low(a.byte(i)) != bcode.util.low(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn starts_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bcode.util.low(s.byte(i)) != bcode.util.low(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+fn ends_ascii_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if bcode.util.low(s.byte(off + i)) != bcode.util.low(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+fn has_ascii_ci(s: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if s.len() < needle.len() { return false }
+    let limit = s.len() - needle.len()
+    let first = bcode.util.low(needle.byte(0))
+    for i in 0..=limit {
+        if bcode.util.low(s.byte(i)) != first { continue }
+        let ok = for j in 1..needle.len() {
+            if bcode.util.low(s.byte(i + j)) != bcode.util.low(needle.byte(j)) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+fn fast_fence(p: Policy) -> FastFence {
+    let deny_exact: Vec<str> = []
+    let complex_deny = false
+    for pat in p.deny {
+        let complex = for i in 0..pat.len() {
+            let c = pat.byte(i)
+            if c == '*' || c == '?' || c == '/' || c == '\\' || c >= 128 { break true }
+        } else { false }
+        if complex { complex_deny = true }
+        else {
+            let low = bcode.util.lower(pat)
+            if !deny_exact.contains(low) { deny_exact.push(move low) }
+        }
+    }
+    FastFence { fp: fence(p), deny_exact, complex_deny }
+}
+
+/// Folders that are allowed themselves but hold fenced children in `bsafe.fence`.
+fn is_watch_dir(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) >= 128 { return true } }
+    eq_ascii_ci(name, ".kube") || eq_ascii_ci(name, ".docker") || eq_ascii_ci(name, ".config") || eq_ascii_ci(name, "gh")
+}
+
+fn start_watch(start: str) -> bool {
+    if start == "" { return false }
+    for part in start.split("/") { if is_watch_dir(part) { return true } }
+    false
+}
+
+const FENCE_HARD_EXTS: [str; 30] = [
+    ".env", ".secret", ".secrets", ".tfvars",
+    ".pem", ".key", ".p12", ".pfx", ".pkcs12", ".p8", ".pk8", ".jks", ".jceks", ".bks", ".keystore", ".keytab",
+    ".kdbx", ".ppk", ".gpg", ".asc", ".pgp", ".agekey",
+    ".bak", ".backup", ".old", ".orig", ".save", ".copy", ".tmp", ".swp",
+]
+
+const FENCE_CRED_EXTS: [str; 15] = [
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".txt", ".properties",
+    ".csv", ".plist", ".db", ".sqlite", ".sqlite3",
+]
+
+/// Fast single-segment check inside an already-allowed folder. Exact parity with `allowed(p, path)`:
+/// any suspicious name, dotfile, non-ASCII byte, watch folder or glob deny falls back to `bsafe.fence`.
+priv fn fast_allowed(ff: FastFence, name: str, path: str, watch: bool) -> bool {
+    let n = name.len()
+    if n == 0 || name == "." || name == ".." { return false }
+    if watch || ff.complex_deny { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+    let first = name.byte(0)
+    let last = name.byte(n - 1)
+    let dot = n
+    let fallback = first == '.' || last == '.' || last == ' '
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0 { return false }
+        if b >= 128 || b == ':' || b == '~' { fallback = true }
+        if b == '.' { dot = i }
+    }
+    if fallback { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+    for d in ff.deny_exact { if eq_ascii_ci(name, d) { return false } }
+    let low0 = bcode.util.low(first)
+    if (low0 == 'i' && starts_ascii_ci(name, "id_")) ||
+       (low0 == 's' && starts_ascii_ci(name, "secret")) ||
+       (low0 == 't' && starts_ascii_ci(name, "terraform.tfstate")) ||
+       (low0 == '_' && eq_ascii_ci(name, "_netrc")) ||
+       (low0 == 'k' && eq_ascii_ci(name, "kubeconfig")) ||
+       (low0 == 'l' && eq_ascii_ci(name, "local.settings.json")) ||
+       (low0 == 'c' && eq_ascii_ci(name, "credentials")) {
+        return bsafe.fence.check_path(ff.fp, path).is_allowed()
+    }
+    if dot < n {
+        let ext = name[dot..]
+        for bad in FENCE_HARD_EXTS {
+            if eq_ascii_ci(ext, bad) { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+        }
+        for cred in FENCE_CRED_EXTS {
+            if eq_ascii_ci(ext, cred) {
+                if has_ascii_ci(name, "credentials") ||
+                   (eq_ascii_ci(ext, ".json") && (has_ascii_ci(name, "service-account") || has_ascii_ci(name, "service_account") || ends_ascii_ci(name, ".tfvars.json"))) {
+                    return bsafe.fence.check_path(ff.fp, path).is_allowed()
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
 fn allowed(p: Policy, path: str) -> bool {
     if path == "" || path.contains("\\") || path.starts_with("/") { return false }
     for part in path.split("/") { if part == ".." || part == "." || part == "" { return false } }
@@ -102,7 +235,8 @@ fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fa
     let p = Policy { root: canonical(repo)? }
     let file = if config == "" { "bcode.toml" } else { config }
     let raw = config_text(p.root, file, config == "")?
-    p.deny.push(bcode.util.base(file).to_owned())
+    let cfg_name = bcode.util.base(file).to_owned()
+    if !p.deny.contains(cfg_name) { p.deny.push(move cfg_name) }
     let seen: Set<str> = Set.new()
     for line in raw.lines() {
         let s = policy_line(line)
@@ -136,4 +270,64 @@ fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fa
     }
     if seen.contains("allowed_roots") && !p.roots.contains(p.root) { fail bgit.refused("repository outside allowed roots") }
     move p
+}
+
+test "fast_allowed matches bsafe fence on all secret and nested variants" {
+    let base = Policy { root: "." }
+    let ff = fast_fence(base)
+    let cases = [
+        ("main.blood", "src/main.blood", false),
+        ("config.json", "src/config.json", false),
+        ("notes.txt", "docs/notes.txt", false),
+        ("app.yaml", "deploy/app.yaml", false),
+        ("bcode.toml", "bcode.toml", false),
+        ("BCODE.TOML", "sub/BCODE.TOML", false),
+        (".git", ".git", false),
+        (".blood", ".blood", false),
+        (".gitignore", ".gitignore", false),
+        (".env", "deep/.env", false),
+        (".env.local", "deep/.env.local", false),
+        ("Prod.Env", "deep/Prod.Env", false),
+        ("CLIENT.PEM", "deep/CLIENT.PEM", false),
+        ("client.pem.bak", "deep/client.pem.bak", false),
+        ("client.pem.", "deep/client.pem.", false),
+        ("client.pem::$$DATA", "deep/client.pem::$$DATA", false),
+        ("a.key", "deep/a.key", false),
+        ("b.p12", "deep/b.p12", false),
+        ("c.pfx", "deep/c.pfx", false),
+        ("id_rsa", "deep/id_rsa", false),
+        ("id_ed25519", "deep/id_ed25519", false),
+        ("id_ed25519.pub", "deep/id_ed25519.pub", false),
+        ("secrets.toml", "deep/secrets.toml", false),
+        ("secret.yaml", "deep/secret.yaml", false),
+        ("credentials", "deep/credentials", false),
+        ("credentials.json", "deep/credentials.json", false),
+        ("my_Credentials.JSON", "deep/my_Credentials.JSON", false),
+        ("my-service-account.json", "deep/my-service-account.json", false),
+        ("gcp_service_account.json", "deep/gcp_service_account.json", false),
+        ("prod.tfvars", "deep/prod.tfvars", false),
+        ("prod.tfvars.json", "deep/prod.tfvars.json", false),
+        ("terraform.tfstate", "deep/terraform.tfstate", false),
+        ("terraform.tfstate.backup", "deep/terraform.tfstate.backup", false),
+        ("_netrc", "deep/_netrc", false),
+        ("kubeconfig", "deep/kubeconfig", false),
+        ("local.settings.json", "deep/local.settings.json", false),
+        (".ssh", ".ssh", false),
+        ("config", ".kube/config", true),
+        ("config.json", ".docker/config.json", true),
+        ("hosts.yml", ".config/gh/hosts.yml", true),
+        ("safe.txt", ".kube/safe.txt", true),
+        ("straße.pem", "deep/straße.pem", false),
+        ("key~", "deep/key~", false),
+        ("notes.tmp", "deep/notes.tmp", false),
+    ]
+    for item in cases {
+        assert fast_allowed(ff, item.0, item.1, item.2) == allowed(base, item.1)
+    }
+    let custom = Policy { root: ".", deny: [".git", "bcode.toml", ".blood", "*.private", "restricted/**"] }
+    let cff = fast_fence(custom)
+    assert cff.complex_deny
+    assert !fast_allowed(cff, "data.private", "sub/data.private", false)
+    assert !fast_allowed(cff, "ok.blood", "restricted/ok.blood", false)
+    assert fast_allowed(cff, "ok.blood", "src/ok.blood", false)
 }

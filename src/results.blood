@@ -289,7 +289,7 @@ test "a long Unicode match never hides later lines or files" {
 }
 
 test "outline signatures and unsupported filters" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
         let out = outline_answer(p, Query { op: "outline", arg: "x.blood" }, "pub fn add(n: u64) -> u64 { n + 1 }\nstruct Pair { x: str }", 4096)
         assert out.contains("\"signature\":\"pub fn add(n: u64) -> u64\"") && out.contains("struct Pair")

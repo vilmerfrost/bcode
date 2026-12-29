@@ -31,9 +31,21 @@ fn heavy(name: str) -> bool {
     false
 }
 
+/// Zero-allocation binary extension check matching `bcode.util.ext` semantics.
 fn binary_name(path: str) -> bool {
-    let ext = bcode.util.ext(path)
-    for b in BINARY { if ext == b { return true } }
+    let b = bcode.util.base(path)
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b.byte(i) == '.' {
+            let lead: u64 = 0
+            while lead < b.len() && b.byte(lead) == '.' { lead += 1 }
+            if i < lead { return false }
+            let ext = b[i..]
+            for bin in BINARY { if eq_ascii_ci(ext, bin) { return true } }
+            return false
+        }
+    }
     false
 }
 
@@ -58,68 +70,513 @@ fn outer_layers(p: Policy, start: str) -> Vec<Layer> needs { std.sys.Fs } {
     move layers
 }
 
-fn survey(p: Policy, q: Query, start: str, glob: bcode.glob.Glob) -> Survey needs { std.sys.Fs } fails { bgit.GitError } {
-    let layers = if q.all { [] } else { outer_layers(p, start) }
-    let above: Vec<u64> = [layers.len()]
-    let s = Survey { nodes: [Node { path: start.clone(), dir: true }] }
+/// Ignore lookup across borrowed base layers plus local layers added inside a parallel subtree.
+fn ignored_split(base: Vec<Layer>, extra: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
+    let i = last
+    let base_n = base.len()
+    while i > 0 {
+        let idx = i - 1
+        let l = if idx < base_n { base[idx] } else { extra[idx - base_n] }
+        match l.rules.check(path[l.prefix.len()..], dir) {
+            .Ignore => return true,
+            .Keep => return false,
+            .None => i = l.parent,
+        }
+    }
+    false
+}
+
+struct ScannedEntry {
+    path: str
+    dir: bool
+    collapsed: bool
+    ignored: bool
+    watch: bool
+    bytes: u64 = 0
+}
+
+struct DirScan {
+    unavail_root: bool = false
+    new_layer: Option<Layer> = .None
+    entries: Vec<ScannedEntry> = []
+    files: u64 = 0
+    bytes: u64 = 0
+    collapsed: u64 = 0
+}
+
+priv fn root_join(root: str) -> str { if root == "/" { "/" } else { "$root/" } }
+
+priv fn scan_visible_dir(p: Policy, ff: FastFence, q: Query, glob: bcode.glob.Glob, has_glob: bool,
+    dir_path: str, watch: bool, layers: Vec<Layer>, layer_in: u64, is_root: bool) -> DirScan needs { std.sys.Fs } {
+    let root_base = root_join(p.root)
+    let root_skip = root_base.len()
+    let prefix = if dir_path == "" { "" } else { "$dir_path/" }
+    let full_prefix = "$root_base$prefix"
+    let list = try { std.sys.Fs.list(full_prefix)? } catch { std.sys.IoError { .. } => {
+        return DirScan { unavail_root: is_root }
+    } }
+    // Folders first, then names in byte order.
+    list.sort_by { a, b =>
+        let x = a.kind is .Dir
+        if x != (b.kind is .Dir) { if x { .Less } else { .Greater } } else { a.name.cmp(b.name) }
+    }
+    let extra: Vec<Layer> = []
+    let layer = layer_in
+    let out = DirScan {}
+    if !q.all {
+        let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+        let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
+        if rules != "" {
+            let parsed = Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer }
+            extra.push(parsed.clone())
+            out.new_layer = .Some(move parsed)
+            layer = layers.len() + 1
+        }
+    }
+    for item in list {
+        let folder = item.kind is .Dir
+        if !folder && !(item.kind is .File) { continue }
+        let full = "$full_prefix${item.name}"
+        let path = full[root_skip..]
+        if !fast_allowed(ff, item.name, path, watch) { continue }
+        let hidden = !q.all && layer > 0 && ignored_split(layers, extra, layer, path, folder)
+        if folder {
+            let collapsed = hidden || (!q.all && heavy(item.name))
+            if collapsed { out.collapsed += 1 }
+            let child_watch = watch || is_watch_dir(item.name)
+            out.entries.push(ScannedEntry { path: path.clone(), dir: true, collapsed, ignored: hidden, watch: child_watch })
+        } else if !hidden && (!has_glob || glob.matches(path)) {
+            let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+            // Hard links are refused by every reader, so the map does not offer them.
+            if !(st.kind is .File) || st.nlink > 1 { continue }
+            out.files += 1
+            if st.len <= MAX_FILE && !binary_name(item.name) { out.bytes += st.len }
+            out.entries.push(ScannedEntry { path: path.clone(), dir: false, collapsed: false, ignored: false, watch: false, bytes: st.len })
+        }
+    }
+    move out
+}
+
+struct SubDir { path: str, parent: u64, watch: bool, layer: u64, files: u64 = 0 }
+
+@derive(Copy)
+struct SubtreeStats { files: u64 = 0, dirs: u64 = 0, collapsed: u64 = 0, bytes: u64 = 0, too_many: bool = false }
+
+/// Fast walk for everything strictly below `q.depth`: no sorting, no file Nodes, stat-only token estimate.
+priv fn count_subtree(p: Policy, ff: FastFence, q: Query, glob: bcode.glob.Glob, has_glob: bool,
+    start_path: str, start_watch: bool, base: Vec<Layer>, extra_in: Vec<Layer>, base_layer: u64) -> SubtreeStats needs { std.sys.Fs } {
+    let root_base = root_join(p.root)
+    let root_skip = root_base.len()
+    let extra = extra_in.clone()
+    let subs: Vec<SubDir> = [SubDir { path: start_path.clone(), parent: 0, watch: start_watch, layer: base_layer }]
+    let res = SubtreeStats {}
+    let total_files: u64 = 0
     let i: u64 = 0
-    while i < s.nodes.len() {
+    while i < subs.len() {
         let at = i
         i += 1
-        if !s.nodes[at].dir || s.nodes[at].collapsed { continue }
-        let prefix = if s.nodes[at].path == "" { "" } else { "${s.nodes[at].path}/" }
-        let depth = s.nodes[at].depth + 1
-        let layer = above[at]
-        let list = try { std.sys.Fs.list("${p.root}/$prefix")? } catch { std.sys.IoError { .. } => {
-            if at == 0 { fail bgit.refused("unavailable path") }
-            continue
-        } }
-        // Folders first, then names in byte order.
-        list.sort_by { a, b =>
-            let x = a.kind is .Dir
-            if x != (b.kind is .Dir) { if x { .Less } else { .Greater } } else { a.name.cmp(b.name) }
-        }
+        let prefix = if subs[at].path == "" { "" } else { "${subs[at].path}/" }
+        let full_prefix = "$root_base$prefix"
+        let watch = subs[at].watch
+        let layer = subs[at].layer
+        let list = try { std.sys.Fs.list(full_prefix)? } catch { std.sys.IoError { .. } => continue }
         if !q.all {
             let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
             let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
             if rules != "" {
-                layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
-                layer = layers.len()
+                extra.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
+                layer = base.len() + extra.len()
             }
         }
-        let first = s.nodes.len()
+        let dir_files: u64 = 0
         for item in list {
             let folder = item.kind is .Dir
             if !folder && !(item.kind is .File) { continue }
-            let path = "$prefix${item.name}"
-            if !allowed(p, path) { continue }
-            let hidden = !q.all && ignored(layers, layer, path, folder)
+            let full = "$full_prefix${item.name}"
+            let path = full[root_skip..]
+            if !fast_allowed(ff, item.name, path, watch) { continue }
+            let hidden = !q.all && layer > 0 && ignored_split(base, extra, layer, path, folder)
             if folder {
-                let collapsed = hidden || (!q.all && heavy(item.name))
-                if collapsed { s.collapsed += 1 }
-                else {
-                    let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
-                    if !(c.stat.kind is .Dir) { continue }
-                }
-                s.nodes.push(Node { path, parent: at, depth, dir: true, collapsed, ignored: hidden })
-                above.push(layer)
-            } else if !hidden && glob.matches(path) {
-                let st = try { std.sys.Fs.lstat("${p.root}/$path")? } catch { std.sys.IoError { .. } => continue }
-                // Hard links are refused by every reader, so the map does not offer them.
+                if hidden || (!q.all && heavy(item.name)) { res.collapsed += 1; continue }
+                subs.push(SubDir { path: path.clone(), parent: at, watch: watch || is_watch_dir(item.name), layer })
+            } else if !hidden && (!has_glob || glob.matches(path)) {
+                let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
                 if !(st.kind is .File) || st.nlink > 1 { continue }
-                s.files += 1
-                s.nodes[at].files += 1
-                if st.len <= MAX_FILE && !binary_name(path) { s.bytes += st.len }
-                if depth <= q.depth {
-                    s.nodes.push(Node { path, parent: at, depth, bytes: st.len })
-                    above.push(layer)
+                dir_files += 1
+                total_files += 1
+                if st.len <= MAX_FILE && !binary_name(item.name) { res.bytes += st.len }
+            }
+        }
+        subs[at].files = dir_files
+        if subs.len() + total_files > 500000 { res.too_many = true; return res }
+    }
+    let k = subs.len()
+    while k > 1 {
+        k -= 1
+        let n = subs[k].files
+        subs[subs[k].parent].files += n
+        if !has_glob || n > 0 { res.dirs += 1 }
+    }
+    res.files = subs[0].files
+    res
+}
+
+priv fn make_chunks(n: u64, max_chunks: u64) -> Vec<(u64, u64)> {
+    let chunks: Vec<(u64, u64)> = []
+    if n == 0 { return chunks }
+    let count = std.num.min(n, std.num.max(max_chunks, 1u64))
+    let lo: u64 = 0
+    for c in 0..count {
+        let hi = ((c + 1) * n) / count
+        if hi > lo { chunks.push((lo, hi)); lo = hi }
+    }
+    move chunks
+}
+
+struct ChildTask { parent_idx: u64, path: str, watch: bool, layer: u64 }
+
+/// Walk all non-collapsed directories at `depth == q.depth` in parallel.
+/// If only 1–3 frontier dirs exist (e.g. a single `src/`), expand one level first so all cores stay busy.
+priv fn count_frontier_par(p: Policy, ff: FastFence, q: Query, glob: bcode.glob.Glob, has_glob: bool,
+    mut s: Survey, mut layers: Vec<Layer>, above: Vec<u64>, watches: Vec<bool>, frontier: Vec<u64>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
+{
+    let extra_dirs: u64 = 0
+    if frontier.len() == 0 { return 0 }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let root_base = root_join(p.root)
+    let root_skip = root_base.len()
+    if frontier.len() < 4 {
+        let tasks: Vec<ChildTask> = []
+        for at in frontier {
+            let prefix = if s.nodes[at].path == "" { "" } else { "${s.nodes[at].path}/" }
+            let full_prefix = "$root_base$prefix"
+            let watch = watches[at]
+            let layer = above[at]
+            let list = try { std.sys.Fs.list(full_prefix)? } catch { std.sys.IoError { .. } => continue }
+            if !q.all {
+                let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+                let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
+                if rules != "" {
+                    layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
+                    layer = layers.len()
+                }
+            }
+            for item in list {
+                let folder = item.kind is .Dir
+                if !folder && !(item.kind is .File) { continue }
+                let full = "$full_prefix${item.name}"
+                let path = full[root_skip..]
+                if !fast_allowed(ff, item.name, path, watch) { continue }
+                let hidden = !q.all && layer > 0 && ignored(layers, layer, path, folder)
+                if folder {
+                    if hidden || (!q.all && heavy(item.name)) { s.collapsed += 1; continue }
+                    tasks.push(ChildTask { parent_idx: at, path: path.clone(), watch: watch || is_watch_dir(item.name), layer })
+                } else if !hidden && (!has_glob || glob.matches(path)) {
+                    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    if !(st.kind is .File) || st.nlink > 1 { continue }
+                    s.files += 1
+                    s.nodes[at].files += 1
+                    if st.len <= MAX_FILE && !binary_name(item.name) { s.bytes += st.len }
                 }
             }
         }
-        s.nodes[at].first = first
-        s.nodes[at].kids = s.nodes.len() - first
-        if s.nodes.len() + s.files > 500000 { fail bgit.refused("too many entries") }
+        if tasks.is_empty() { return 0 }
+        let stats: Vec<SubtreeStats> = if tasks.len() >= 2 {
+            let chunks = make_chunks(tasks.len(), workers)
+            let grouped = std.tasks.par_map(chunks) { span =>
+                let part: Vec<SubtreeStats> = []
+                for idx in span.0..span.1 {
+                    let t = tasks[idx]
+                    part.push(count_subtree(p, ff, q, glob, has_glob, t.path, t.watch, layers, [], t.layer))
+                }
+                move part
+            }
+            let flat: Vec<SubtreeStats> = []
+            for part in move grouped { for st in move part { flat.push(st) } }
+            move flat
+        } else {
+            let t = tasks[0]
+            [count_subtree(p, ff, q, glob, has_glob, t.path, t.watch, layers, [], t.layer)]
+        }
+        for idx in 0..tasks.len() {
+            let st = stats[idx]
+            if st.too_many { fail bgit.refused("too many entries") }
+            s.files += st.files
+            s.nodes[tasks[idx].parent_idx].files += st.files
+            s.dirs += st.dirs
+            if !has_glob || st.files > 0 { s.dirs += 1 }
+            s.collapsed += st.collapsed
+            s.bytes += st.bytes
+            extra_dirs += st.dirs + 1
+        }
+        return extra_dirs
     }
+    let chunks = make_chunks(frontier.len(), workers)
+    let grouped = std.tasks.par_map(chunks) { span =>
+        let part: Vec<SubtreeStats> = []
+        for idx in span.0..span.1 {
+            let at = frontier[idx]
+            part.push(count_subtree(p, ff, q, glob, has_glob, s.nodes[at].path, watches[at], layers, [], above[at]))
+        }
+        move part
+    }
+    let pos: u64 = 0
+    for part in move grouped {
+        for st in move part {
+            if st.too_many { fail bgit.refused("too many entries") }
+            let at = frontier[pos]
+            pos += 1
+            s.files += st.files
+            s.nodes[at].files += st.files
+            s.dirs += st.dirs
+            s.collapsed += st.collapsed
+            s.bytes += st.bytes
+            extra_dirs += st.dirs
+        }
+    }
+    extra_dirs
+}
+
+struct SubNode {
+    path: str
+    local_parent: u64 = 0
+    depth: u64 = 0
+    dir: bool = false
+    collapsed: bool = false
+    ignored: bool = false
+    files: u64 = 0
+    bytes: u64 = 0
+}
+
+struct SubtreeFull {
+    nodes: Vec<SubNode> = []
+    /// Per-level start indices into `nodes` for depths `2..=q.depth` (index `d - 2`).
+    level_from: Vec<u64> = []
+    level_to: Vec<u64> = []
+    root_files: u64 = 0
+    files: u64 = 0
+    dirs: u64 = 0
+    collapsed: u64 = 0
+    bytes: u64 = 0
+    extra_dirs: u64 = 0
+    too_many: bool = false
+}
+
+/// Walk one depth-1 subtree completely (visible levels up to `q.depth` + deep stat-only count below `q.depth`)
+/// inside a single worker task with zero inter-level synchronization barriers.
+priv fn walk_subtree(p: Policy, ff: FastFence, q: Query, glob: bcode.glob.Glob, has_glob: bool,
+    start_path: str, start_watch: bool, base: Vec<Layer>, base_layer: u64) -> SubtreeFull needs { std.sys.Fs } {
+    let root_base = root_join(p.root)
+    let root_skip = root_base.len()
+    let extra: Vec<Layer> = []
+    let out = SubtreeFull {}
+    out.nodes.push(SubNode { path: start_path.clone(), depth: 1, dir: true })
+    let above: Vec<u64> = [base_layer]
+    let watches: Vec<bool> = [start_watch]
+    let frontier: Vec<u64> = [0]
+    let cur_depth: u64 = 1
+    while cur_depth < q.depth && !frontier.is_empty() {
+        let level_start = out.nodes.len()
+        let next_frontier: Vec<u64> = []
+        let child_depth = cur_depth + 1
+        for at in frontier {
+            let prefix = if out.nodes[at].path == "" { "" } else { "${out.nodes[at].path}/" }
+            let full_prefix = "$root_base$prefix"
+            let watch = watches[at]
+            let layer = above[at]
+            let list = try { std.sys.Fs.list(full_prefix)? } catch { std.sys.IoError { .. } => continue }
+            list.sort_by { a, b =>
+                let x = a.kind is .Dir
+                if x != (b.kind is .Dir) { if x { .Less } else { .Greater } } else { a.name.cmp(b.name) }
+            }
+            if !q.all {
+                let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+                let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
+                if rules != "" {
+                    extra.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
+                    layer = base.len() + extra.len()
+                }
+            }
+            for item in list {
+                let folder = item.kind is .Dir
+                if !folder && !(item.kind is .File) { continue }
+                let full = "$full_prefix${item.name}"
+                let path = full[root_skip..]
+                if !fast_allowed(ff, item.name, path, watch) { continue }
+                let hidden = !q.all && layer > 0 && ignored_split(base, extra, layer, path, folder)
+                if folder {
+                    let collapsed = hidden || (!q.all && heavy(item.name))
+                    if collapsed { out.collapsed += 1 }
+                    let idx = out.nodes.len()
+                    out.nodes.push(SubNode { path: path.clone(), local_parent: at, depth: child_depth, dir: true, collapsed, ignored: hidden })
+                    above.push(layer)
+                    watches.push(watch || is_watch_dir(item.name))
+                    if !collapsed { next_frontier.push(idx) }
+                } else if !hidden && (!has_glob || glob.matches(path)) {
+                    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    if !(st.kind is .File) || st.nlink > 1 { continue }
+                    out.files += 1
+                    out.nodes[at].files += 1
+                    if st.len <= MAX_FILE && !binary_name(item.name) { out.bytes += st.len }
+                    out.nodes.push(SubNode { path: path.clone(), local_parent: at, depth: child_depth, bytes: st.len })
+                    above.push(layer)
+                    watches.push(false)
+                }
+            }
+            if out.nodes.len() + out.files > 500000 { out.too_many = true; return move out }
+        }
+        out.level_from.push(level_start)
+        out.level_to.push(out.nodes.len())
+        frontier = move next_frontier
+        cur_depth += 1
+    }
+    // Deep levels strictly below `q.depth`: fast zero-Node walk right in this worker.
+    for at in frontier {
+        let st = count_subtree(p, ff, q, glob, has_glob, out.nodes[at].path, watches[at], base, extra, above[at])
+        if st.too_many { out.too_many = true; return move out }
+        out.files += st.files
+        out.nodes[at].files += st.files
+        out.dirs += st.dirs
+        out.collapsed += st.collapsed
+        out.bytes += st.bytes
+        out.extra_dirs += st.dirs
+    }
+    // Roll up files and count non-collapsed subdirs at depths 2..=q.depth.
+    let k = out.nodes.len()
+    while k > 1 {
+        k -= 1
+        if !out.nodes[k].dir || out.nodes[k].collapsed { continue }
+        let n = out.nodes[k].files
+        out.nodes[out.nodes[k].local_parent].files += n
+        if !has_glob || n > 0 { out.dirs += 1 }
+    }
+    out.root_files = out.nodes[0].files
+    move out
+}
+
+fn survey(p: Policy, q: Query, start: str, glob: bcode.glob.Glob) -> Survey needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let ff = fast_fence(p)
+    let has_glob = q.glob != ""
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let layers = if q.all { [] } else { outer_layers(p, start) }
+    let above: Vec<u64> = [layers.len()]
+    let watches: Vec<bool> = [start_watch(start)]
+    let s = Survey { nodes: [Node { path: start.clone(), dir: true }] }
+    let frontier: Vec<u64> = [0]
+    let cur_depth: u64 = 0
+    let extra_dirs: u64 = 0
+    let single_pass_merged = false
+    while cur_depth < q.depth && !frontier.is_empty() {
+        // Fast path: once we have >= 4 depth-1 dirs and deeper levels to walk, run one single par_map
+        // across entire subtrees instead of synchronizing threads at every depth level.
+        if cur_depth == 1 && q.depth > 1 && frontier.len() >= 4 {
+            let chunks = make_chunks(frontier.len(), workers)
+            let grouped = std.tasks.par_map(chunks) { span =>
+                let part: Vec<SubtreeFull> = []
+                for idx in span.0..span.1 {
+                    let at = frontier[idx]
+                    part.push(walk_subtree(p, ff, q, glob, has_glob, s.nodes[at].path, watches[at], layers, above[at]))
+                }
+                move part
+            }
+            let subs: Vec<SubtreeFull> = []
+            for part in move grouped { for item in move part { subs.push(move item) } }
+            let id_maps: Vec<Vec<u64>> = []
+            for idx in 0..subs.len() {
+                if subs[idx].too_many { fail bgit.refused("too many entries") }
+                let at = frontier[idx]
+                s.nodes[at].files += subs[idx].root_files
+                s.files += subs[idx].files
+                s.dirs += subs[idx].dirs
+                s.collapsed += subs[idx].collapsed
+                s.bytes += subs[idx].bytes
+                extra_dirs += subs[idx].extra_dirs
+                let map = Vec.filled(subs[idx].nodes.len(), 0u64)
+                map[0] = at
+                id_maps.push(move map)
+            }
+            // Merge mini-trees into `s.nodes` level by level so global BFS order and parent child-ranges stay exact.
+            let max_levels = q.depth - 1
+            for lv in 0..max_levels {
+                for si in 0..subs.len() {
+                    if lv >= subs[si].level_from.len() { continue }
+                    let lo = subs[si].level_from[lv]
+                    let hi = subs[si].level_to[lv]
+                    for li in lo..hi {
+                        let sn = subs[si].nodes[li]
+                        let gparent = id_maps[si][sn.local_parent]
+                        let gidx = s.nodes.len()
+                        if s.nodes[gparent].kids == 0 { s.nodes[gparent].first = gidx }
+                        s.nodes[gparent].kids += 1
+                        id_maps[si][li] = gidx
+                        s.nodes.push(Node { path: sn.path.clone(), parent: gparent, depth: sn.depth, dir: sn.dir, collapsed: sn.collapsed, ignored: sn.ignored, files: sn.files, bytes: sn.bytes })
+                    }
+                }
+                if s.nodes.len() + s.files + extra_dirs > 500000 { fail bgit.refused("too many entries") }
+            }
+            single_pass_merged = true
+            break
+        }
+        let scans: Vec<DirScan> = if frontier.len() >= 2 {
+            let chunks = make_chunks(frontier.len(), workers)
+            let grouped = std.tasks.par_map(chunks) { span =>
+                let part: Vec<DirScan> = []
+                for idx in span.0..span.1 {
+                    let at = frontier[idx]
+                    part.push(scan_visible_dir(p, ff, q, glob, has_glob, s.nodes[at].path, watches[at], layers, above[at], at == 0))
+                }
+                move part
+            }
+            let flat: Vec<DirScan> = []
+            for part in move grouped { for item in move part { flat.push(move item) } }
+            move flat
+        } else {
+            let at = frontier[0]
+            [scan_visible_dir(p, ff, q, glob, has_glob, s.nodes[at].path, watches[at], layers, above[at], at == 0)]
+        }
+        let next_frontier: Vec<u64> = []
+        let child_depth = cur_depth + 1
+        let f_idx: u64 = 0
+        for scan in move scans {
+            let at = frontier[f_idx]
+            f_idx += 1
+            if scan.unavail_root { fail bgit.refused("unavailable path") }
+            let layer = above[at]
+            if scan.new_layer is .Some(l) {
+                layers.push(move l)
+                layer = layers.len()
+            }
+            s.files += scan.files
+            s.nodes[at].files += scan.files
+            s.bytes += scan.bytes
+            s.collapsed += scan.collapsed
+            let first = s.nodes.len()
+            for ent in move scan.entries {
+                let idx = s.nodes.len()
+                s.nodes.push(Node { path: move ent.path, parent: at, depth: child_depth, dir: ent.dir, collapsed: ent.collapsed, ignored: ent.ignored, bytes: ent.bytes })
+                above.push(layer)
+                watches.push(ent.watch)
+                if ent.dir && !ent.collapsed { next_frontier.push(idx) }
+            }
+            s.nodes[at].first = first
+            s.nodes[at].kids = s.nodes.len() - first
+            if s.nodes.len() + s.files > 500000 { fail bgit.refused("too many entries") }
+        }
+        frontier = move next_frontier
+        cur_depth += 1
+    }
+    if single_pass_merged {
+        // Depth >= 2 dirs were already rolled up and counted inside each worker; finish depth 1 here.
+        for at in frontier {
+            let n = s.nodes[at].files
+            s.nodes[0].files += n
+            if !has_glob || n > 0 { s.dirs += 1 }
+        }
+        return move s
+    }
+    extra_dirs = count_frontier_par(p, ff, q, glob, has_glob, mut s, mut layers, above, watches, frontier)?
+    if s.nodes.len() + s.files + extra_dirs > 500000 { fail bgit.refused("too many entries") }
     // Children come after their folder, so one backward pass adds up every level.
     let k = s.nodes.len()
     while k > 1 {
@@ -127,7 +584,7 @@ fn survey(p: Policy, q: Query, start: str, glob: bcode.glob.Glob) -> Survey need
         if !s.nodes[k].dir || s.nodes[k].collapsed { continue }
         let n = s.nodes[k].files
         s.nodes[s.nodes[k].parent].files += n
-        if q.glob == "" || n > 0 { s.dirs += 1 }
+        if !has_glob || n > 0 { s.dirs += 1 }
     }
     move s
 }
@@ -147,7 +604,7 @@ fn token_text(n: u64) -> str {
     if n < 1000 { "~${counted(n, "token")}" } else if n < 1000000 { "~${rounded(n, 1000)}K tokens" } else { "~${rounded(n, 1000000)}M tokens" }
 }
 
-fn tree_row(p: Policy, n: Node, json: bool) -> str needs { std.sys.Fs } {
+priv fn format_tree_row(n: Node, lines: Option<u64>, json: bool) -> str {
     let name = if json { "{\"path\":${quoted(n.path)}" } else {
         let pad: str = ""
         for _ in 1..n.depth { pad.push("  ") }
@@ -158,11 +615,6 @@ fn tree_row(p: Policy, n: Node, json: bool) -> str needs { std.sys.Fs } {
         return if n.ignored { "$name/ (collapsed, ignored)" } else { "$name/ (collapsed)" }
     }
     if n.dir { return if json { "$name,\"kind\":\"dir\",\"files\":${n.files}}" } else { "$name/ (${counted(n.files, "file")})" } }
-    // Only listed files are opened, through the pinned reader. Content is counted and dropped.
-    let lines: Option<u64> = .None
-    if n.bytes <= MAX_FILE && !binary_name(n.path) {
-        if (try working(p, n.path)) is .Ok(data) { lines = .Some(bcode.code.line_count(data)) }
-    }
     if json {
         let info = if lines is .Some(count) { "\"lines\":$count" } else { "\"lines\":null" }
         return "$name,\"kind\":\"file\",$info,\"bytes\":${n.bytes}}"
@@ -170,27 +622,67 @@ fn tree_row(p: Policy, n: Node, json: bool) -> str needs { std.sys.Fs } {
     if lines is .Some(count) { "$name ${counted(count, "line")}" } else { "$name ${size_text(n.bytes)}" }
 }
 
-fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+priv fn count_file_lines(fp: bsafe.fence.FencePolicy, root: str, n: Node) -> Option<u64> needs { std.sys.Fs } {
+    if n.dir || n.collapsed || n.bytes > MAX_FILE || binary_name(n.path) { return .None }
+    if (try bsafe.pinned.read_file_safe(fp, root, n.path, MAX_FILE)) is .Ok(f) {
+        if f.rel != n.path { return .None }
+        if (try as_text(f.bytes, MAX_FILE)) is .Ok(text) { return .Some(bcode.code.line_count(text)) }
+    }
+    .None
+}
+
+fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let start = tree_start(q.arg)
     if start != "" && !(inspect(p, start)?.stat.kind is .Dir) { fail bgit.bad_args("tree needs a directory. Use bcode read or outline for a file") }
     let s = survey(p, q, start, matcher(q.glob)?)?
+    let fp = fence(p)
     let total: u64 = 0
-    let shown: u64 = 0
-    let used: u64 = 0
-    let why = ""
+    let cands: Vec<u64> = []
+    let file_cands: Vec<u64> = []
+    let min_row: u64 = if q.json { 45 } else { 6 }
+    let max_prefetch = if cap >= 256 { std.num.min(q.max_entries, cap / min_row + 2) } else { 0u64 }
     for i in 1..s.nodes.len() {
         let n = s.nodes[i]
         if n.depth > q.depth || (q.glob != "" && n.dir && n.files == 0) { continue }
         total += 1
-        if why != "" { continue }
-        if shown >= q.max_entries { why = "entry limit"; continue }
-        let row = tree_row(p, n, q.json)
+        if cands.len() < q.max_entries {
+            cands.push(i)
+            if file_cands.len() < max_prefetch && !n.dir && !n.collapsed && n.bytes <= MAX_FILE && !binary_name(n.path) {
+                file_cands.push(i)
+            }
+        }
+    }
+    // Prefetch line counts for displayed text files in parallel via the pinned reader.
+    let pre_lines: Map<u64, Option<u64>> = Map.new()
+    if file_cands.len() >= 8 {
+        let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+        let chunks = make_chunks(file_cands.len(), workers)
+        let grouped = std.tasks.par_map(chunks) { span =>
+            let part: Vec<(u64, Option<u64>)> = []
+            for idx in span.0..span.1 {
+                let node_idx = file_cands[idx]
+                part.push((node_idx, count_file_lines(fp, p.root, s.nodes[node_idx])))
+            }
+            move part
+        }
+        for part in move grouped {
+            for item in move part { pre_lines.insert(item.0, item.1) }
+        }
+    }
+    let shown: u64 = 0
+    let used: u64 = 0
+    let why = ""
+    for i in cands {
+        let n = s.nodes[i]
+        let lines = if pre_lines.lookup(i) is .Some(cached) { cached } else { count_file_lines(fp, p.root, n) }
+        let row = format_tree_row(n, lines, q.json)
         let extra: u64 = if shown > 0 { 1 } else { 0 }
-        if used + row.len() + extra > cap { why = "output budget"; continue }
+        if used + row.len() + extra > cap { why = "output budget"; break }
         used += row.len() + extra
         shown += 1
         s.nodes[i].row = move row
     }
+    if why == "" && total > shown { why = "entry limit" }
     // Print in reading order: every folder is followed by its own entries.
     let rows: Vec<str> = []
     let stack: Vec<u64> = [0]

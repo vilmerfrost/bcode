@@ -36,7 +36,7 @@ logo.bin 4 B"#
 
 fn tree_query(arg: str) -> Query { Query { op: "tree", arg: arg.clone(), json: false } }
 
-fn tree_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+fn tree_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let q = tree_query("")
     if execute(p, q)? != TREE_TEXT || execute(p, q)? != TREE_TEXT { return false }
     q.all = true
@@ -55,7 +55,7 @@ fn tree_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
         denied(p, tree_query("../outside")) && denied(p, tree_query("link")) && denied(p, tree_query("docs/CLIENT.PEM")) && denied(p, tree_query("src/a.blood"))
 }
 
-fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let q = tree_query("")
     q.max_entries = 6
     // Shallow levels win, and totals still describe the whole folder.
@@ -189,7 +189,7 @@ fn line_flag_check() -> bool fails { bgit.GitError } {
         complaint(["search", "-n", "x", "y"]) == "unexpected argument" && complaint(["search", "7", "x"]) == "unexpected argument"
 }
 
-fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs } {
+fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let map = rpc_tool(p, "code_tree", "{\"depth\":1,\"glob\":\"*.blood\"}")
     let hits = rpc_tool(p, "code_search", r#"{"pattern":"FN A","ignore_case":true,"context":1,"before_context":0}"#)
     map.contains("\"isError\":false") && map.contains("src") && !map.contains("a.blood") && rpc_tool(p, "code_tree", "{}").contains("a.blood") &&
@@ -198,7 +198,41 @@ fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs } {
         bad_request(p, "code_tree", r#"{"ref":"HEAD"}"#) && bad_request(p, "code_tree", r#"{"depth":0}"#) && bad_request(p, "code_search", r#"{"pattern":"a","context":21}"#)
 }
 
-fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+fn deep_tree_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/deep_tree"
+    for d in ["a", "b", "c", "d", "e"] {
+        std.sys.Fs.make_dir_all("$root/$d/sub/leaf")?
+        std.sys.write_text("$root/$d/sub/leaf/mod.blood", "fn ok() {}\n")? // 11 bytes each -> 55 bytes total
+    }
+    // Nested .gitignore inside a deep subdir, heavy dir, and secrets in deep & watch dirs.
+    std.sys.write_text("$root/a/sub/.gitignore", "*.skip\n")? // 7 bytes
+    std.sys.write_text("$root/a/sub/leaf/drop.skip", "ignored content that must not count\n")?
+    std.sys.Fs.make_dir_all("$root/b/node_modules/pkg")?
+    std.sys.write_text("$root/b/node_modules/pkg/index.js", "heavy content\n")?
+    std.sys.write_text("$root/c/sub/leaf/.env", "$MARK\n")?
+    std.sys.write_text("$root/d/sub/leaf/CLIENT.PEM", "$MARK\n")?
+    std.sys.write_text("$root/e/sub/leaf/credentials.json", "$MARK\n")?
+    std.sys.Fs.make_dir_all("$root/a/.kube")?
+    std.sys.write_text("$root/a/.kube/config", "$MARK\n")?
+    let p = Policy { root: root.clone() }
+    // Visible bytes: 5 * 11 (mod.blood) + 7 (.gitignore) = 62 bytes -> (62 + 3) / 4 = 16 tokens.
+    // Dirs: 5 top + 5 sub + 5 leaf + 1 .kube = 16 non-collapsed dirs, 1 collapsed (node_modules).
+    for depth in [1u64, 2u64, 4u64] {
+        let q = Query { op: "tree", depth, json: true }
+        let body = execute(p, q)?
+        let v = std.json.Value.parse_bytes(body) ?? return false
+        if integer(v, "files", 0)? != 6 || integer(v, "dirs", 0)? != 16 || integer(v, "collapsed", 0)? != 1 || integer(v, "estimated_tokens", 0)? != 16 {
+            return false
+        }
+        for secret in [MARK, ".env", "CLIENT.PEM", "credentials.json", "drop.skip", "index.js", ".kube/config"] {
+            if body.contains(secret) { return false }
+        }
+    }
+    let list = respond(p, LIST_REQUEST, false)
+    list.len() <= 2200 && valid_json(list)
+}
+
+fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let root = "$base/agent"
     std.sys.Fs.make_dir_all(root)?
     tree_fixture(root)?
@@ -207,11 +241,12 @@ fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs } fails { bgi
     [("tree folding, secrets and links", tree_check(p)?), ("tree limits, depth and glob", tree_limits_check(p)?),
      ("search context at every budget", context_check()?), ("case folding in literals and regexes", fold_check()),
      ("agent flags and named usage errors", flags_check()? && line_flag_check()?), ("MCP tree and search context", agent_rpc_check(p)),
-     ("linked worktree with a fenced name", linked_check("$base/linked")?), ("sliced reads past the scan limit", large_read_check(p)?)]
+     ("linked worktree with a fenced name", linked_check("$base/linked")?), ("sliced reads past the scan limit", large_read_check(p)?),
+     ("deep tree parity, secrets and budget", deep_tree_check(base)?)]
 }
 
 test "agent map, search flags and MCP arguments" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-agent-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = canonical(dir.path())?
@@ -237,7 +272,7 @@ test "search context windows long lines and keeps the hit" {
 }
 
 test "binary, oversized and unusual entries" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-sizes-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let p = Policy { root: canonical(dir.path())? }
@@ -262,4 +297,49 @@ test "context separates files and a literal has no work limit" {
     search_file(q, "a", "hit\nx\n", re, mut rows, 8192, mut fuel)
     search_file(q, "b", "hit\ny\n", re, mut rows, 8192, mut fuel)
     assert rows.items == ["a:1:hit\na-2-x", "--\nb:1:hit\nb-2-y"] && !rows.exhausted && fuel == 1
+}
+
+test "tree hides secrets in deep dirs and keeps stat token estimates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-deep-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert deep_tree_check(canonical(dir.path())?)?
+    }
+}
+
+test "large tree stays fast and deterministic across depths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-large-tree-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())?
+        for d in 0u64..10 {
+            for s in 0u64..10 {
+                let sub = "$root/d$d/s$s"
+                std.sys.Fs.make_dir_all(sub)?
+                for f in 0u64..10 {
+                    std.sys.write_text("$sub/f$f.blood", "fn f() {\n    1\n}\n")?
+                }
+            }
+        }
+        std.sys.write_text("$root/d0/s0/.env", MARK)?
+        std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
+        std.sys.write_text("$root/node_modules/pkg/a.js", "x\n")?
+        let p = Policy { root }
+        for depth in [1u64, 2u64, 4u64] {
+            let q = Query { op: "tree", depth, json: true }
+            let t0 = std.perf.now_ns()
+            let first = execute(p, q)?
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
+            let second = execute(p, q)?
+            assert first == second
+            assert !first.contains(MARK) && !first.contains(".env")
+            let v = std.json.Value.parse_bytes(first) ?? fail std.Malformed { at: 0 }
+            assert integer(v, "files", 0)? == 1000
+            assert integer(v, "dirs", 0)? == 110
+            assert integer(v, "collapsed", 0)? == 1
+            // 1000 files * 17 bytes = 17000 bytes -> 4250 tokens
+            assert integer(v, "estimated_tokens", 0)? == 4250
+            assert elapsed_ms < 5000
+        }
+    }
 }

@@ -25,12 +25,12 @@ fn tool_list() -> str {
         let names = tool_fields(i)
         for key in names {
             let kind = field_kind(key)
-            let spec = if kind == "slices" { r#"{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}]}"# }
+            let spec = if kind == "slices" { r#"{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}]}"# }
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
         }
         let need = if needs_first(i) { ",\"required\":[\"${names[0]}\"]" } else { "" }
-        tools.push("{\"name\":\"${TOOLS[i]}\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(props, ",")}}$need}}")
+        tools.push("{\"name\":\"${TOOLS[i]}\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$need}}")
     }
     "{\"tools\":[${std.text.join(tools, ",")}]}"
 }
@@ -100,7 +100,7 @@ fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
     std.text.join(parts, ",")
 }
 
-fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let name = field(params, "name")
     let ops = ["read", "search", "glob", "outline", "pack", "git", "tree"]
     let v = params.get("arguments") ?? fail bgit.bad_args("missing arguments")
@@ -134,7 +134,7 @@ fn rpc_error(id: str, code: i64, msg: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(msg)}}}"
 }
 
-fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
+fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let info = CallInfo {}
     respond_tracked(p, line, off, mut info)
 }
@@ -143,7 +143,7 @@ fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
 // so validation errors and early JSON-RPC error replies count too.
 priv struct CallInfo { cmd: str = "", code: u8 = 1 }
 
-priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) -> str needs { std.sys.Fs } {
+priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let v = std.json.Value.parse_bytes(line) ?? return rpc_error("null", -32700, "Parse error")
     let method = field(v, "method")
     if field(v, "jsonrpc") != "2.0" || method == "" { return rpc_error("null", -32600, "Invalid Request") }
@@ -184,7 +184,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) ->
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }
 
-fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
+fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, std.tasks.Tasks, btelemetry.TelemetrySys } fails { std.sys.IoError } {
     let line = std.bytes.Bytes.new()
     let overflow = false
     loop {

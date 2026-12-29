@@ -1,7 +1,7 @@
 namespace bcode
 
 test "each native Git action returns structured data" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-git-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let p = Policy { root: canonical(dir.path())? }
@@ -20,7 +20,7 @@ test "each native Git action returns structured data" {
 }
 
 test "all seven tool schemas accept working requests" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-rpc-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let p = Policy { root: canonical(dir.path())? }
@@ -38,7 +38,7 @@ test "all seven tool schemas accept working requests" {
 }
 
 test "nested ignore rules and negation apply to search and glob" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-ignore-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let p = Policy { root: canonical(dir.path())? }
@@ -74,7 +74,7 @@ test "parallel symbol cache publication, invalidation and unavailable directory"
 }
 
 test "pack places an exact declaration ahead of repeated calls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-pack-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let p = Policy { root: canonical(dir.path())? }
