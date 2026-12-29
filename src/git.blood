@@ -95,7 +95,7 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
             require_path(p, path)?
             let f = r.show_file(a[..at], path)?
             if f.mode == bgit.tree.LINK { fail bgit.refused("symbolic link") }
-            if q.json { bgit.render.file_json(f, mut w) } else { w.b.push_str(as_text(f.data)?) }
+            if q.json { bgit.render.file_json(f, mut w) } else { w.b.push_str(as_text(f.data, MAX_FILE)?) }
         } else {
             let s = r.show(a)?
             withheld = s.diff.withheld.len()

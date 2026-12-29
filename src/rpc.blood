@@ -1,20 +1,22 @@
 namespace bcode
 
-const TOOLS: [str; 6] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect"]
+const TOOLS: [str; 7] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect", "code_tree"]
 
-// Discovery and validation use the same fields. The first field is required.
+// Discovery and validation use the same fields. The first field is required, except by code_tree.
 fn tool_fields(i: u64) -> Vec<str> {
-    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only", "pattern", "path ref", "task ref budget", "action args paths staged limit ref"]
+    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern", "path ref", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
     "${fields[i]} root max_tokens".split(" ")
 }
 
 fn field_kind(key: str) -> str {
-    for k in ["start_line", "end_line", "max_matches", "budget", "limit", "max_tokens"] { if key == k { return "integer" } }
-    if key == "files_only" || key == "regex" || key == "staged" { return "boolean" }
+    for k in ["start_line", "end_line", "max_matches", "budget", "limit", "max_tokens", "context", "before_context", "after_context", "depth", "max_entries"] { if key == k { return "integer" } }
+    if key == "files_only" || key == "regex" || key == "staged" || key == "ignore_case" || key == "all" { return "boolean" }
     if key == "args" || key == "paths" { return "array" }
     if key == "slices" { return "slices" }
     "string"
 }
+
+fn needs_first(i: u64) -> bool { TOOLS[i] != "code_tree" }
 
 fn tool_list() -> str {
     let tools: Vec<str> = []
@@ -27,12 +29,13 @@ fn tool_list() -> str {
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
         }
-        tools.push("{\"name\":\"${TOOLS[i]}\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(props, ",")}},\"required\":[\"${names[0]}\"]}}")
+        let need = if needs_first(i) { ",\"required\":[\"${names[0]}\"]" } else { "" }
+        tools.push("{\"name\":\"${TOOLS[i]}\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{${std.text.join(props, ",")}}$need}}")
     }
     "{\"tools\":[${std.text.join(tools, ",")}]}"
 }
 
-fn validate_fields(v: std.json.Value, names: Vec<str>) fails { bgit.GitError } {
+fn validate_fields(v: std.json.Value, names: Vec<str>, need: bool) fails { bgit.GitError } {
     if v is .Object { keys, values } {
         let seen: Set<str> = Set.new()
         for i in 0..keys.len() {
@@ -47,7 +50,7 @@ fn validate_fields(v: std.json.Value, names: Vec<str>) fails { bgit.GitError } {
                 kind == "slices" && (x.is_str() || x.is_array()) { continue }
             fail bgit.bad_args("wrong type for $key, expected $kind")
         }
-        if seen.contains(names[0]) { return }
+        if !need || seen.contains(names[0]) { return }
     }
     fail bgit.bad_args("missing required argument ${names[0]}")
 }
@@ -63,6 +66,11 @@ fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitEr
         if n == 0 { fail bgit.bad_args("expected positive integer") }
         return n
     }
+    fallback
+}
+
+fn context_field(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitError } {
+    if v.get_view(key) is .Some(x) { return context_number(std.json.encode(x))? }
     fallback
 }
 
@@ -83,7 +91,7 @@ fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
     let parts: Vec<str> = []
     for i in 0..value.len() {
         let item = value.at(i) ?? fail bgit.bad_args("missing slice")
-        validate_fields(item, ["start_line", "end_line"])?
+        validate_fields(item, ["start_line", "end_line"], true)?
         if item.len() != 2 { fail bgit.bad_args("incomplete slice") }
         let start = integer(item, "start_line", 0)?
         let end = integer(item, "end_line", 0)?
@@ -94,14 +102,17 @@ fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
 
 fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let name = field(params, "name")
-    let ops = ["read", "search", "glob", "outline", "pack", "git"]
+    let ops = ["read", "search", "glob", "outline", "pack", "git", "tree"]
     let v = params.get("arguments") ?? fail bgit.bad_args("missing arguments")
     for i in 0..TOOLS.len() {
         if name != TOOLS[i] { continue }
         let names = tool_fields(i)
-        validate_fields(v, names)?
+        validate_fields(v, names, needs_first(i))?
+        let around = context_field(v, "context", 0)?
         let q = Query {
             op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), glob: field(v, "glob"), regex: flag(v, "regex"), files_only: flag(v, "files_only"),
+            ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
+            depth: integer(v, "depth", 4)?, max_entries: integer(v, "max_entries", 200)?, all: flag(v, "all"),
             start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, slices: slice_spec(v)?,
             limit: integer(v, "max_matches", integer(v, "limit", 100)?)?,
             budget: std.num.min(integer(v, "max_tokens", p.budget)?, integer(v, "budget", p.budget)?),
@@ -134,7 +145,7 @@ fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
         let requested = field(params, "protocolVersion")
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
-        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.0\"}}"
+        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.1\"}}"
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {

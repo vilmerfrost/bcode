@@ -90,6 +90,7 @@ fn nasty_patterns(p: Policy) -> bool needs { std.sys.Fs } fails { std.sys.IoErro
     std.perf.now_ns() - now < 30000000000
 }
 
+const DISCOVERY_LIMIT: u64 = 2400
 const LIST_REQUEST: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
 
 fn rpc_checks(p: Policy) -> bool needs { std.sys.Fs } {
@@ -97,7 +98,7 @@ fn rpc_checks(p: Policy) -> bool needs { std.sys.Fs } {
     let off = respond(p, LIST_REQUEST, true)
     let answer = rpc_tool(p, "code_read", r#"{"path":"CLIENT.PEM"}"#)
     for name in TOOLS { if !list.contains(name) { return false } }
-    list.len() + 1 <= 2200 && valid_json(list) && off.contains("\"tools\":[]") && answer.contains("\"isError\":true") && !answer.contains(MARK)
+    list.len() + 1 <= DISCOVERY_LIMIT && valid_json(list) && off.contains("\"tools\":[]") && answer.contains("\"isError\":true") && !answer.contains(MARK)
 }
 
 fn report(n: u64, label: str, success: bool) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -153,6 +154,11 @@ fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tas
     total += report(18, "emitted slice ranges", slices_check()?)?
     total += report(19, "disabled torture exit", disabled_exit("torture-check") == 78)?
     total += report(20, "conditional Python definitions", python_check())?
-    std.sys.Stdio.write_out("$total/20 passed, tools/list ${respond(p, LIST_REQUEST, false).len()} bytes\n")?
-    if total == 20 { 0 } else { 1 }
+    let n: u64 = 20
+    for check in agent_torture(base)? {
+        n += 1
+        total += report(n, check.0, check.1)?
+    }
+    std.sys.Stdio.write_out("$total/$n passed, tools/list ${respond(p, LIST_REQUEST, false).len()} bytes\n")?
+    if total == n { 0 } else { 1 }
 }

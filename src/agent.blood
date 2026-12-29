@@ -1,0 +1,265 @@
+namespace bcode
+
+// What agents type from habit: a map of the checkout and ripgrep flags.
+
+// Every entry kind the map has to tell apart, in names that sort differently from their creation order.
+fn tree_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["src/deep/er", "node_modules/pkg", "target", "out/sub", ".git", "empty", "docs"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    std.sys.write_text("$root/.gitignore", "out/\n*.log\n/target\n")?
+    std.sys.write_text("$root/src/b.blood", "fn b() {}\n")?
+    std.sys.write_text("$root/src/a.blood", "fn a() {\n}\n")?
+    std.sys.write_text("$root/src/deep/er/leaf.md", "one\ntwo")?
+    std.sys.write_text("$root/src/trace.log", "noise\n")?
+    std.sys.write_text("$root/node_modules/pkg/index.js", "x\n")?
+    std.sys.write_text("$root/target/app", "x\n")?
+    std.sys.write_text("$root/out/sub/gen.blood", "fn gen() {}\n")?
+    std.sys.write_text("$root/.git/config", MARK)?
+    std.sys.write_text("$root/docs/CLIENT.PEM", MARK)?
+    std.sys.write_text("$root/.env", MARK)?
+    std.sys.Fs.write("$root/logo.bin", [0, 1, 2, 255])?
+}
+
+const TREE_TEXT: str = r#". (5 files, 5 dirs, ~13 tokens, 3 collapsed)
+docs/ (0 files)
+empty/ (0 files)
+node_modules/ (collapsed)
+out/ (collapsed, ignored)
+src/ (3 files)
+  deep/ (1 file)
+    er/ (1 file)
+      leaf.md 2 lines
+  a.blood 2 lines
+  b.blood 1 line
+target/ (collapsed, ignored)
+.gitignore 3 lines
+logo.bin 4 B"#
+
+fn tree_query(arg: str) -> Query { Query { op: "tree", arg: arg.clone(), json: false } }
+
+fn tree_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let q = tree_query("")
+    if execute(p, q)? != TREE_TEXT || execute(p, q)? != TREE_TEXT { return false }
+    q.all = true
+    let all = execute(p, q)?
+    for name in ["index.js 1 line", "gen.blood 1 line", "trace.log 1 line", "app 1 line"] { if !all.contains(name) { return false } }
+    q.json = true
+    let body = execute(p, q)?
+    if !valid_json(body) || !body.contains("{\"path\":\"src/a.blood\",\"kind\":\"file\",\"lines\":2,\"bytes\":11}") { return false }
+    for text in [all, body] {
+        for hidden in [MARK, "CLIENT.PEM", ".env", ".git/", "\".git\"", "config"] { if text.contains(hidden) { return false } }
+    }
+    // Rules above the requested folder still count.
+    if execute(p, tree_query("src"))?.contains("trace.log") { return false }
+    // An ignored folder that is asked for by name is listed.
+    execute(p, tree_query("./out/"))?.contains("gen.blood") && execute(p, tree_query("src/deep"))?.starts_with("src/deep/ (1 file, 1 dir,") &&
+        denied(p, tree_query("../outside")) && denied(p, tree_query("link")) && denied(p, tree_query("docs/CLIENT.PEM")) && denied(p, tree_query("src/a.blood"))
+}
+
+fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let q = tree_query("")
+    q.max_entries = 6
+    // Shallow levels win, and totals still describe the whole folder.
+    let few = execute(p, q)?
+    if !few.starts_with(". (5 files, 5 dirs,") || !few.contains("src/ (3 files)") || few.contains("a.blood") ||
+        !few.contains("[truncated: true, 6 of 13 entries shown (entry limit).") || !few.contains("--depth N") { return false }
+    q.max_entries = 200
+    for cap in 0u64..200 {
+        for json in [false, true] {
+            q.json = json
+            let body = tree_answer(p, q, cap)?
+            if !json {
+                // The heading and the hint are outside the budget. The rows between them are not.
+                let from = (body.find("\n") ?? body.len()) + 1
+                let to = body.find("\n[truncated: true") ?? return false
+                if !body.contains("(output budget)") || (to > from && to - from > cap) { return false }
+                continue
+            }
+            let v = std.json.Value.parse_bytes(body) ?? return false
+            if !flag(v, "truncated") || field(v, "hint") == "" || (integer(v, "tokens", 1) ?? 0) > cap { return false }
+        }
+    }
+    q.json = false
+    q.depth = 1
+    let top = execute(p, q)?
+    if top.contains("a.blood") || top.contains("deep") || !top.contains("src/ (3 files)") || top.contains("truncated") { return false }
+    q.depth = 4
+    q.glob = "*.blood"
+    execute(p, q)? == ". (2 files, 1 dir, ~6 tokens, 3 collapsed)\nsrc/ (2 files)\n  a.blood 2 lines\n  b.blood 1 line"
+}
+
+const SAMPLE: str = "Alpha\r\nbeta\r\nNeedle one\r\nneedle TWO\r\nfive\r\nsix\r\nseven\r\nNEEDLE\r\n"
+
+fn searched(q: Query, cap: u64) -> Rows fails { bgit.GitError } {
+    let rows = Rows {}
+    let fuel: u64 = 64000000
+    search_file(q, "f", SAMPLE, pattern(q)?, mut rows, cap, mut fuel)
+    move rows
+}
+
+fn context_check() -> bool fails { bgit.GitError } {
+    let q = Query { op: "search", arg: "needle", json: false, ignore_case: true, before: 1, after: 1 }
+    let text = searched(q, 8192)?
+    if text.total != 3 || text.cut || text.items != ["f-2-beta\nf:3:Needle one", "f:4:needle TWO\nf-5-five", "--\nf-7-seven\nf:8:NEEDLE"] { return false }
+    q.before = 2
+    q.after = 2
+    // Line 6 is near two matches and is printed once.
+    if searched(q, 8192)?.items != ["f-1-Alpha\nf-2-beta\nf:3:Needle one", "f:4:needle TWO\nf-5-five\nf-6-six", "f-7-seven\nf:8:NEEDLE"] { return false }
+    q.before = 1
+    q.after = 1
+    q.json = true
+    let rows = searched(q, 8192)?
+    if rows.items[0] != r#"{"path":"f","line":3,"text":"Needle one","context_before":[{"line":2,"text":"beta"}],"context_after":[{"line":4,"text":"needle TWO"}]}"# ||
+        !rows.items[2].ends_with(r#""context_after":[]}"#) || !valid_json(rows.result("matches", true)) { return false }
+    // Every budget gives valid rows, and context is given up before a match is.
+    let bare = false
+    for cap in 1u64..500 {
+        for json in [false, true] {
+            q.json = json
+            let part = searched(q, cap)?
+            if part.used > cap || part.total != 3 || (part.items.len() < 3 && !part.cut) { return false }
+            if json && !valid_json(part.result("matches", true)) { return false }
+            if part.cut && part.items.len() > 0 && part.items[0] == "f:3:Needle one" { bare = true }
+        }
+    }
+    q.json = false
+    q.limit = 1
+    let one = searched(q, 8192)?
+    q.before = 0
+    q.after = 0
+    q.limit = 100
+    let off = searched(q, 8192)?
+    bare && one.items == ["f-2-beta\nf:3:Needle one\nf-4-needle TWO"] && one.cut && one.total == 3 && off.items == ["f:3:Needle one", "f:4:needle TWO", "f:8:NEEDLE"]
+}
+
+priv fn found(arg: str, regex: bool, fold: bool, data: str) -> u64 {
+    let q = Query { op: "search", arg: arg.clone(), regex, ignore_case: fold }
+    let re = pattern(q) ?? return 999
+    let rows = Rows {}
+    let fuel: u64 = 64000000
+    search_file(q, "f", data, re, mut rows, 8192, mut fuel)
+    rows.total
+}
+
+fn fold_check() -> bool {
+    // A literal keeps its punctuation under -i. A regex keeps its own meaning, with every branch folded.
+    found("A.B(C)*[^$]|\\", false, true, "a.b(c)*[^$]|\\\nAxB(C)\n") == 1 && found("a.b", false, true, "AxB\n") == 0 &&
+        found("a.b|c+d", true, true, "AXB\nCCD\n") == 2 && found("a.b|c+d", true, false, "AXB\nCCD\n") == 0 &&
+        found("ÉCOLE", false, true, "une école\n") == 1 && found("ÉCOLE", false, false, "une école\n") == 0 && found("x", false, true, "") == 0 &&
+        found("^two$", true, true, "one\nTWO\n") == 1
+}
+
+// The usage error for these arguments, or "" when they are fine.
+fn complaint(args: Vec<str>) -> str {
+    try { let _ = options(args)?; "" } catch { bgit.GitError { message, .. } => message.clone() }
+}
+
+fn flags_check() -> bool fails { bgit.GitError } {
+    for flag in ["--bogus", "-Z", "-i", "-C", "--ref", "--regex", "--max-matches"] {
+        if !complaint(["tree", flag.clone(), "1"]).contains("unknown flag $flag for bcode tree") { return false }
+    }
+    for flag in ["-Z", "--hidden", "--depth", "--all", "-r"] {
+        if !complaint(["search", "x", flag.clone(), "1"]).contains("unknown flag $flag for bcode search") { return false }
+    }
+    for pair in [("--depth", "--depth"), ("--max-entries", "--max-entries"), ("-g", "--glob"), ("--max-tokens", "--budget")] {
+        if complaint(["tree", pair.0.clone(), "2", pair.1.clone(), "3"]) != "repeated flag ${pair.1}" { return false }
+    }
+    for pair in [("-i", "--ignore-case"), ("-l", "--files-only"), ("-l", "--files-with-matches"), ("-F", "--fixed-strings"), ("-n", "--line-number"), ("--all", "--all")] {
+        let op = if pair.0 == "--all" { "tree" } else { "search" }
+        if complaint([op, "x", pair.0.clone(), pair.1.clone()]) != "repeated flag ${pair.1}" { return false }
+    }
+    for pair in [("-C", "--context"), ("-A", "--after-context"), ("-B", "--before-context")] {
+        if complaint(["search", "x", pair.0.clone(), "2", pair.1.clone(), "3"]) != "repeated flag ${pair.1}" { return false }
+        for bad in ["21", "x", "-1"] { if !complaint(["search", "x", pair.0.clone(), bad.clone()]).contains("0 to 20") { return false } }
+        if complaint(["search", "x", pair.0.clone()]) != "missing value for ${pair.0}" { return false }
+    }
+    if complaint(["search", "x", "-F", "--regex"]) == "" || complaint(["read", "x", "-i"]) == "" || complaint(["search", "-n"]) == "" { return false }
+    let both = options(["search", "x", "-C", "3"])?.q
+    if both.before != 3 || both.after != 3 { return false }
+    let q = options(["search", "-n", "-i", "-F", "-l", "-C", "2", "-A", "0", "-g", "*.blood", "x"])?.q
+    q.arg == "x" && q.ignore_case && q.files_only && !q.regex && q.before == 2 && q.after == 0 && q.glob == "*.blood" && q.limit == 100 && options(["tree"])?.q.arg == ""
+}
+
+// -n was a match limit before 2.5.1. Both older spellings still work, and a numeric pattern stays a pattern.
+fn line_flag_check() -> bool fails { bgit.GitError } {
+    let after = options(["search", "x", "-n", "7"])?.q
+    let before = options(["search", "-n", "7", "x"])?.q
+    let plain = options(["search", "-n", "404"])?.q
+    after.arg == "x" && after.limit == 7 && before.arg == "x" && before.limit == 7 && plain.arg == "404" && plain.limit == 100 &&
+        options(["git", "log", "-n", "3"])?.q.limit == 3 && complaint(["search", "x", "-n", "7", "--max-matches", "8"]) == "repeated flag --max-matches" &&
+        complaint(["search", "-n", "x", "y"]) == "unexpected argument" && complaint(["search", "7", "x"]) == "unexpected argument"
+}
+
+fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs } {
+    let map = rpc_tool(p, "code_tree", "{\"depth\":1,\"glob\":\"*.blood\"}")
+    let hits = rpc_tool(p, "code_search", r#"{"pattern":"FN A","ignore_case":true,"context":1,"before_context":0}"#)
+    map.contains("\"isError\":false") && map.contains("src") && !map.contains("a.blood") && rpc_tool(p, "code_tree", "{}").contains("a.blood") &&
+        rpc_tool(p, "code_search", r#"{"pattern":"fn b","context":1}"#).contains("context_after") &&
+        rpc_tool(p, "code_search", r#"{"pattern":"}","context":1,"after_context":0}"#).contains(r#"\"line\":1,\"text\":\"fn a() {"#) && hits.contains(r#"\"context_before\":[]"#) && hits.contains(r#"\"context_after\":[{\"line\":2,\"text\":\"}\"}]"#) &&
+        bad_request(p, "code_tree", r#"{"ref":"HEAD"}"#) && bad_request(p, "code_tree", r#"{"depth":0}"#) && bad_request(p, "code_search", r#"{"pattern":"a","context":21}"#)
+}
+
+fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/agent"
+    std.sys.Fs.make_dir_all(root)?
+    tree_fixture(root)?
+    std.sys.Fs.symlink("$base/outside", "$root/link")?
+    let p = Policy { root }
+    [("tree folding, secrets and links", tree_check(p)?), ("tree limits, depth and glob", tree_limits_check(p)?),
+     ("search context at every budget", context_check()?), ("case folding in literals and regexes", fold_check()),
+     ("agent flags and named usage errors", flags_check()? && line_flag_check()?), ("MCP tree and search context", agent_rpc_check(p)),
+     ("linked worktree with a fenced name", linked_check("$base/linked")?), ("sliced reads past the scan limit", large_read_check(p)?)]
+}
+
+test "agent map, search flags and MCP arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-agent-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        std.sys.Fs.make_dir_all("$base/outside")?
+        let failed = [check.0.clone() for check in agent_torture(base)? if !check.1]
+        for name in failed { std.sys.Stdio.eprintln("FAILED $name") }
+assert failed == []
+    }
+}
+
+test "search context windows long lines and keeps the hit" {
+    let wide: str = ""
+    for _ in 0..2000 { wide.push("é") }
+    let data = "${wide}\n${wide}NEEDLE${wide}\ntail\n"
+    for regex_mode in [false, true] {
+        let q = Query { op: "search", arg: "needle", regex: regex_mode, ignore_case: true, before: 1, after: 1 }
+        let rows = Rows {}
+        let fuel: u64 = 64000000
+        search_file(q, "f", data, pattern(q)?, mut rows, 8192, mut fuel)
+        assert rows.items.len() == 1 && rows.cut && rows.windowed && rows.items[0].contains("NEEDLE") && rows.items[0].contains("{\"line\":3,\"text\":\"tail\"}")
+        assert rows.items[0].len() < 1200 && valid_json(rows.result("matches", true))
+    }
+}
+
+test "binary, oversized and unusual entries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-sizes-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = Policy { root: canonical(dir.path())? }
+        std.sys.Fs.write("${p.root}/big.txt", Vec.filled(2621440, 97u8))?
+        std.sys.write_text("${p.root}/image.png", "not read")?
+        std.sys.write_text("${p.root}/quo\"te\n.txt", "x")?
+        let q = tree_query(".")
+        let text = execute(p, q)?
+        assert text.contains("big.txt 2.5 MB") && text.contains("image.png 8 B") && text.contains("~1 token)")
+        q.json = true
+        let body = execute(p, q)?
+        assert valid_json(body) && body.contains("\"path\":\"big.txt\",\"kind\":\"file\",\"lines\":null")
+        assert size_text(1536) == "1.5 KB" && size_text(1024) == "1 KB" && token_text(999) == "~999 tokens" && token_text(1500) == "~1.5K tokens" && token_text(18908000) == "~19M tokens" && rounded(54321, 1000) == "54"
+    }
+}
+
+test "context separates files and a literal has no work limit" {
+    let q = Query { op: "search", arg: "HIT", json: false, ignore_case: true, after: 1 }
+    let rows = Rows {}
+    let fuel: u64 = 1
+    let re = pattern(q)?
+    search_file(q, "a", "hit\nx\n", re, mut rows, 8192, mut fuel)
+    search_file(q, "b", "hit\ny\n", re, mut rows, 8192, mut fuel)
+    assert rows.items == ["a:1:hit\na-2-x", "--\nb:1:hit\nb-2-y"] && !rows.exhausted && fuel == 1
+}

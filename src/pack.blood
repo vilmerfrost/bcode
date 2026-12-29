@@ -174,7 +174,7 @@ fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> s
     let count: u64 = 0
     for d in c.docs {
         if body.len() >= cap { cut = true; break }
-        let data = source(p, d.path, q.rev) ?? continue
+        let data = source(p, d.path, q.rev, MAX_FILE) ?? continue
         let part = excerpt(p, d, c.terms, data, cap - body.len())
         if part.len() > cap - body.len() { cut = true }
         body.push(clip(part, cap - body.len()))
@@ -200,7 +200,7 @@ fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fail
         q.rev = r.resolve(q.rev)?.hex()
         for path in revision_files(p, mut r, q.rev, glob)? {
             if scan.rows.exhausted { break }
-            let data = history(p, mut r, q.rev, path) ?? continue
+            let data = history(p, mut r, q.rev, path, MAX_FILE) ?? continue
             collect(p, q, path, data, mut scan, cap)
         }
     } else {
@@ -220,11 +220,12 @@ fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fail
 }
 
 fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
-    if q.arg == "" { fail bgit.bad_args("missing argument") }
     let cap = ceiling(p, q)
+    if q.op == "tree" { return tree_answer(p, q, cap)? }
+    if q.arg == "" { fail bgit.bad_args("missing argument") }
     if q.op == "git" { return git_answer(p, q)? }
     if q.op == "read" || q.op == "outline" {
-        let data = source(p, q.arg, q.rev)?
+        let data = source(p, q.arg, q.rev, if q.op == "read" { MAX_READ } else { MAX_FILE })?
         if q.op == "read" { return read_answer(q, data, cap)? }
         return outline_answer(p, q, data, cap)
     }

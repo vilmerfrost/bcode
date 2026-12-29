@@ -18,6 +18,14 @@ fn number(s: str) -> u64 fails { bgit.GitError } {
     n
 }
 
+const MAX_CONTEXT: u64 = 20
+
+fn context_number(s: str) -> u64 fails { bgit.GitError } {
+    let n = std.text.parse_u64(s) ?? MAX_CONTEXT + 1
+    if n > MAX_CONTEXT { fail bgit.bad_args("context lines must be a number from 0 to $MAX_CONTEXT") }
+    n
+}
+
 fn fence(p: Policy) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: p.deny.clone() } }
 
 fn allowed(p: Policy, path: str) -> bool {
@@ -37,19 +45,25 @@ fn inspect(p: Policy, path: str) -> bsafe.pinned.Contained needs { std.sys.Fs } 
     move c
 }
 
+// Scans and outlines hold many files, so each one is small. `read` holds one, and its output is bounded.
 const MAX_FILE: u64 = 2097152
+const MAX_READ: u64 = 33554432
 
-fn as_text(data: [u8]) -> str fails { bgit.GitError } {
-    if data.len() > MAX_FILE || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { fail bgit.refused("binary or oversized file") }
+fn as_text(data: [u8], max: u64) -> str fails { bgit.GitError } {
+    if data.len() > max || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { fail bgit.refused("binary or oversized file") }
     std.bytes.to_str(data) ?? fail bgit.refused("invalid UTF-8")
 }
 
-fn working(p: Policy, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+fn working(p: Policy, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } { working_up_to(p, path, MAX_FILE)? }
+
+fn working_up_to(p: Policy, path: str, max: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     require_path(p, path)?
-    let f = try { bsafe.pinned.read_file_safe(fence(p), p.root, path, MAX_FILE)? }
-        catch { _ => fail bgit.refused("unavailable path") }
+    let f = try { bsafe.pinned.read_file_safe(fence(p), p.root, path, max)? } catch {
+        bsafe.pinned.PinnedError.TooLarge { .. } => fail bgit.refused("file over ${max / 1048576} MiB"),
+        _ => fail bgit.refused("unavailable path")
+    }
     if f.rel != path { fail bgit.refused("linked path") }
-    as_text(f.bytes)?
+    as_text(f.bytes, max)?
 }
 
 fn config_text(root: str, file: str, optional: bool) -> str needs { std.sys.Fs } fails { bgit.GitError } {
@@ -67,7 +81,7 @@ fn config_text(root: str, file: str, optional: bool) -> str needs { std.sys.Fs }
     let f = try { bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, folder, leaf, 65536)? }
         catch { _ => fail bgit.refused("cannot read policy") }
     if f.rel != leaf { fail bgit.refused("linked policy") }
-    as_text(f.bytes)?
+    as_text(f.bytes, MAX_FILE)?
 }
 
 // A # starts a comment only outside a double-quoted string.

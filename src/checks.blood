@@ -19,7 +19,7 @@ test "each native Git action returns structured data" {
     }
 }
 
-test "all six tool schemas accept working requests" {
+test "all seven tool schemas accept working requests" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bcode-rpc-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -27,11 +27,11 @@ test "all six tool schemas accept working requests" {
         git_fixture(p.root)?
         std.sys.write_text("${p.root}/mod.blood", OLD)?
         let args = [r#"{"path":"mod.blood","slices":"1..1,3..3"}"#, r#"{"pattern":"old_\\w+","regex":true}"#,
-                    r#"{"pattern":"*.blood"}"#, r#"{"path":"mod.blood","ref":"HEAD"}"#, r#"{"task":"old_value","budget":120}"#, r#"{"action":"log"}"#]
+                    r#"{"pattern":"*.blood"}"#, r#"{"path":"mod.blood","ref":"HEAD"}"#, r#"{"task":"old_value","budget":120}"#, r#"{"action":"log"}"#, r#"{"path":"."}"#]
         for i in 0..TOOLS.len() {
             let answer = rpc_tool(p, TOOLS[i], args[i])
             assert valid_json(answer) && answer.contains("\"isError\":false")
-            assert answer.contains(if i == 2 { "mod.blood" } else if i == 5 { "fixture" } else { "old_value" })
+            assert answer.contains(if i == 2 || i == 6 { "mod.blood" } else if i == 5 { "fixture" } else { "old_value" })
         }
         assert respond(p, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, false) == ""
     }

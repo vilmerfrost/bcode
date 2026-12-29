@@ -56,7 +56,7 @@ fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs } {
 fn arguments_check(p: Policy) -> bool needs { std.sys.Fs } {
     let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
                    r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
-                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#]
+                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#]
     for i in 0..TOOLS.len() {
         if !bad_request(p, TOOLS[i], invalid[i]) { return false }
         let key = tool_fields(i)[0].clone()
@@ -124,3 +124,75 @@ test "MCP rejects malformed and unknown arguments" {
 test "clipped slices describe only emitted lines" { assert slices_check()? }
 test "disabled torture cannot pass" { assert disabled_exit("torture-check") == 78 && disabled_exit("read") == 0 }
 test "conditional Python declarations keep their enclosing scope" { assert python_check() }
+
+// A linked worktree answers Git requests, also with a fenced name among its tracked files. The fence still
+// holds for the content, and a .git file that the repository does not confirm opens nothing.
+fn linked_check(base: str) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+    linked_fixture(base)?
+    let p = Policy { root: "$base/side" }
+    let status = Query { op: "git", arg: "status" }
+    let clean = execute(p, status)?
+    if !clean.contains("\"clean\":true") || !clean.contains("\"withheld_count\":0") { return false }
+    for action in ["log", "refs", "show", "diff", "diff-stat", "changed-files"] {
+        let body = execute(p, Query { op: "git", arg: action.clone() })?
+        if !valid_json(body) || body.contains(MARK) { return false }
+    }
+    std.sys.write_text("$base/side/$FENCED_RULES", "$MARK changed")?
+    std.sys.write_text("$base/side/mod.blood", "fn newer() {}\n")?
+    let dirty = execute(p, status)?
+    let diff = execute(p, Query { op: "git", arg: "diff" })?
+    if !dirty.contains("\"withheld_count\":1") || !dirty.contains("mod.blood") || !diff.contains("newer") || !diff.contains("\"withheld_count\":1") { return false }
+    for body in [dirty, diff] { if body.contains(MARK) || body.contains("secrets.toml") { return false } }
+    if !execute(p, Query { op: "read", arg: "mod.blood", rev: "HEAD" })?.contains("old_value") || !execute(p, Query { op: "search", arg: "old_value", rev: "HEAD" })?.contains("mod.blood") { return false }
+    if !refused_read(p, FENCED_RULES) || !denied(p, Query { op: "read", arg: FENCED_RULES, rev: "HEAD" }) || !denied(p, Query { op: "git", arg: "show", args: ["HEAD:$FENCED_RULES"] }) { return false }
+    // The same pointer from another folder, then a submodule pointer.
+    std.sys.Fs.make_dir_all("$base/thief")?
+    for to in ["$base/main/.git/worktrees/side", "$base/main/.git"] {
+        std.sys.write_text("$base/thief/.git", "gitdir: $to\n")?
+        if !denied(Policy { root: "$base/thief" }, status) { return false }
+    }
+    std.sys.write_text("$base/main/.git/config", "[core]\nworktree = $base/thief\n")?
+    denied(Policy { root: "$base/thief" }, status)
+}
+
+// A sliced read of a file past the scan limit, here 3 MiB, and the ceiling of 32 MiB.
+fn large_read_check(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    let lines: u64 = 0
+    while text.len() < 3145728 {
+        lines += 1
+        text.push_str("- [ ] item $lines keeps enough words to look like a list\n")
+    }
+    let path = "${p.root}/list.md"
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move text))?
+    let q = Query { op: "read", arg: "list.md", start: 1, end: 80 }
+    let head = execute(p, q)?
+    if !head.contains("item 80 keeps") || head.contains("item 81 keeps") || !head.contains("\"total_lines\":$lines,") || !head.contains("\"truncated\":false") { return false }
+    q.slices = "2..2,$lines..$lines"
+    let ends = execute(p, q)?
+    if !ends.contains("item 2 keeps") || !ends.contains("item $lines keeps") { return false }
+    let all = std.json.Value.parse_bytes(execute(p, Query { op: "read", arg: "list.md" })?) ?? return false
+    if !flag(all, "truncated") || field(all, "content").len() > p.budget { return false }
+    // Outlines and scans keep the smaller limit.
+    if !denied(p, Query { op: "outline", arg: "list.md" }) { return false }
+    std.sys.Fs.write(path, Vec.filled(MAX_READ + 1, 97u8))?
+    let huge = denied(p, q)
+    std.sys.Fs.remove(path)?
+    huge
+}
+
+test "linked worktree with a tracked fenced name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-linked-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert linked_check(canonical(dir.path())?)?
+    }
+}
+
+test "sliced reads of large files stay bounded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-large-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert large_read_check(Policy { root: canonical(dir.path())? })?
+    }
+}

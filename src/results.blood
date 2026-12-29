@@ -26,7 +26,7 @@ fn ranges(q: Query) -> Vec<(u64, u64)> fails { bgit.GitError } {
 }
 
 fn read_answer(q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
-    let lines = data.lines()
+    let lines = std.text.lines_views(data)
     let content: str = ""
     let cut = false
     let spans: Vec<str> = []
@@ -121,16 +121,108 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
     "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},${body[1..]}"
 }
 
+const META: str = "\\.+*?()|[]{}^$"
+
+// The regex that matches `s` itself.
+fn literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.find_byte_in(META, 0, META.len(), c) < META.len() { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    bcode.util.text(out)
+}
+
+// A literal that ignores case also runs on the matcher, which folds case by the Unicode rules.
 fn pattern(q: Query) -> Option<regex.Matcher> fails { bgit.GitError } {
-    if !q.regex { return .None }
-    if q.arg.len() > 512 { fail bgit.bad_args("regex too long") }
-    let m = try { regex.Matcher.compile(q.arg, regex.CompileOptions { budget: .Runtime })? }
+    if !q.regex && !q.ignore_case { return .None }
+    if q.arg.len() > 512 { fail bgit.bad_args(if q.regex { "regex too long" } else { "pattern too long for --ignore-case" }) }
+    let text = if q.regex { q.arg.clone() } else { literal(q.arg) }
+    if q.ignore_case { text = "(?i)$text" }
+    let m = try { regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime })? }
         catch { _ => fail bgit.bad_args("unsupported or excessive regex") }
     .Some(move m)
 }
 
+// A UTF-8 window around the byte `hit` of a long line, else the whole line.
+fn shorten(line: view str, hit: u64, window: u64, mut rows: Rows) -> str {
+    if line.len() <= window { return line.to_owned() }
+    rows.cut = true
+    rows.windowed = true
+    let before = std.num.min(200u64, window / 3)
+    let lo = line.floor_char_boundary(if hit > before { hit - before } else { 0 })
+    let hi = line.floor_char_boundary(std.num.min(line.len(), hit + window - before))
+    let left = if lo > 0 { "…" } else { "" }
+    let right = if hi < line.len() { "…" } else { "" }
+    "$left${line[lo..hi]}$right"
+}
+
+// Room for the text of one match after its path, line number and JSON keys.
+fn text_window(path: str, json: bool, room: u64) -> u64 {
+    let overhead = path.len() + (if json { 52u64 } else { 22u64 })
+    if room > overhead { std.num.min(512u64, room - overhead) } else { 16u64 }
+}
+
+@derive(Copy)
+struct Hit { line: u64, at: u64 }
+
+// Lines lo..hi as context, until `room` is used up.
+fn neighbours(lines: [view str], lo: u64, hi: u64, path: str, json: bool, room: u64, mut rows: Rows) -> str {
+    let out: str = ""
+    for n in lo..hi {
+        if out.len() > room { break }
+        let text = shorten(lines[n - 1], 0, 512, mut rows)
+        if out != "" { out.push(if json { "," } else { "\n" }) }
+        out.push(if json { "{\"line\":$n,\"text\":${quoted(text)}}" } else { "$path-$n-$text" })
+    }
+    move out
+}
+
+// One row per match with the lines around it. Text follows ripgrep: `path:12:` marks a match, `path-11-` a
+// line near it, `--` a gap, and no line is printed twice. JSON rows stand on their own. A block that does
+// not fit keeps its match and gives up its context.
+fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, cap: u64) {
+    let lines = std.text.lines_views(data)
+    let printed: u64 = 0
+    for k in 0..hits.len() {
+        let n = hits[k].line
+        for wide in [true, false] {
+            let lo = if !wide { n } else if n > q.before { n - q.before } else { 1u64 }
+            let hi = if wide { std.num.min(n + q.after, lines.len()) } else { n }
+            if !q.json {
+                lo = std.num.max(lo, printed + 1)
+                if k > 0 { lo = std.num.max(lo, hits[k - 1].line + 1) }
+                if k + 1 < hits.len() { hi = std.num.min(hi, hits[k + 1].line - 1) }
+            }
+            let room = cap - rows.used
+            // The context keys take 42 bytes in JSON. A gap line takes three.
+            let extra: u64 = if q.json { 42 } else { 3 }
+            let text = shorten(lines[n - 1], hits[k].at, text_window(path, q.json, if room > extra { room - extra } else { 0 }), mut rows)
+            let above = neighbours(lines, lo, n, path, q.json, room, mut rows)
+            let below = neighbours(lines, n + 1, hi + 1, path, q.json, room, mut rows)
+            let row: str = ""
+            if q.json {
+                row = "{\"path\":${quoted(path)},\"line\":$n,\"text\":${quoted(text)},\"context_before\":[$above],\"context_after\":[$below]}"
+            } else {
+                if !rows.items.is_empty() && (printed == 0 || lo > printed + 1) { row.push("--\n") }
+                if above != "" { row.push("$above\n") }
+                row.push("$path:$n:$text")
+                if below != "" { row.push("\n$below") }
+            }
+            if rows.add(move row, cap) { printed = hi; break }
+            rows.windowed = true
+        }
+    }
+}
+
 fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut rows: Rows, cap: u64, mut fuel: u64) {
-    if re is .None && !data.contains(q.arg) { return }
+    if re is .Some(m) {
+        // A literal costs one linear pass. Only a caller's own regex is charged to the work limit.
+        if !q.regex && m.find_bytes_at(data, 0) is .None { return }
+    } else if !data.contains(q.arg) { return }
+    let around = q.before + q.after > 0
+    let hits: Vec<Hit> = []
     let n: u64 = 0
     // Count beyond the display cap without allocating more rows.
     let at: u64 = 0
@@ -140,14 +232,16 @@ fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut ro
         let line: view str = data[start..end]
         n += 1
         let hit = if re is .Some(m) {
-            let cost = (q.arg.len() + 1) * (line.len() + 1)
-            if cost > fuel { rows.cut = true; rows.exhausted = true; return }
-            fuel -= cost
+            if q.regex {
+                let cost = (q.arg.len() + 1) * (line.len() + 1)
+                if cost > fuel { rows.cut = true; rows.exhausted = true; break }
+                fuel -= cost
+            }
             let span = m.find_bytes_at(line, 0) ?? continue
             span.lo
         } else { line.find(q.arg) ?? continue }
         rows.total += 1
-        if rows.items.len() >= q.limit || rows.used >= cap {
+        if rows.items.len() + hits.len() >= q.limit || rows.used >= cap {
             rows.cut = true
             if q.files_only { return }
             continue
@@ -156,22 +250,12 @@ fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut ro
             let _ = rows.add(if q.json { quoted(path) } else { path.clone() }, cap)
             return
         }
-        let available = cap - rows.used
-        let overhead = path.len() + (if q.json { 52u64 } else { 22u64 })
-        let window = if available > overhead { std.num.min(512u64, available - overhead) } else { 16u64 }
-        let text = if line.len() > window {
-            rows.cut = true
-            rows.windowed = true
-            let before = std.num.min(200u64, window / 3)
-            let lo = line.floor_char_boundary(if hit > before { hit - before } else { 0 })
-            let hi = line.floor_char_boundary(std.num.min(line.len(), hit + window - before))
-            let left = if lo > 0 { "…" } else { "" }
-            let right = if hi < line.len() { "…" } else { "" }
-            "$left${line[lo..hi]}$right"
-        } else { line.to_owned() }
+        if around { hits.push(Hit { line: n, at: hit }); continue }
+        let text = shorten(line, hit, text_window(path, q.json, cap - rows.used), mut rows)
         let row = if q.json { "{\"path\":${quoted(path)},\"line\":$n,\"text\":${quoted(text)}}" } else { "$path:$n:$text" }
         let _ = rows.add(move row, cap)
     }
+    if !hits.is_empty() { context_rows(q, path, data, hits, mut rows, cap) }
 }
 
 test "search borrows CRLF and final lines and honors the cap" {

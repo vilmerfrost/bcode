@@ -1,0 +1,217 @@
+namespace bcode
+
+// A bounded map of the checkout. The walk is breadth first, so a limit always keeps the shallow levels.
+
+const HEAVY: [str; 16] = ["node_modules", "target", "dist", "build", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".tox",
+    ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle", ".terraform"]
+const BINARY: [str; 28] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".pdf", ".zip", ".gz", ".tgz", ".xz", ".zst", ".bz2",
+    ".7z", ".jar", ".wasm", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".mov", ".so", ".dylib", ".dll", ".exe"]
+
+struct Node {
+    path: str
+    parent: u64 = 0
+    depth: u64 = 0
+    dir: bool = false
+    /// A folder that is named but not walked.
+    collapsed: bool = false
+    ignored: bool = false
+    /// Children are neighbours: the walk adds them all at once.
+    first: u64 = 0
+    kids: u64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+    /// Rendered text. Empty when a limit left the entry out.
+    row: str = ""
+}
+
+struct Survey { nodes: Vec<Node>, files: u64 = 0, dirs: u64 = 0, collapsed: u64 = 0, bytes: u64 = 0 }
+
+fn heavy(name: str) -> bool {
+    for h in HEAVY { if name == h { return true } }
+    false
+}
+
+fn binary_name(path: str) -> bool {
+    let ext = bcode.util.ext(path)
+    for b in BINARY { if ext == b { return true } }
+    false
+}
+
+/// "./src/" and "src" name the same folder. The top is "".
+fn tree_start(arg: str) -> str {
+    let s = arg.clone()
+    while s.starts_with("./") { s = s[2..].clone() }
+    while s.len() > 1 && s.ends_with("/") { s = s[..s.len() - 1].clone() }
+    if s == "." { "" } else { move s }
+}
+
+/// The ignore rules of every folder above `start`, outermost first.
+fn outer_layers(p: Policy, start: str) -> Vec<Layer> needs { std.sys.Fs } {
+    let layers: Vec<Layer> = []
+    if start == "" { return layers }
+    let prefix: str = ""
+    for part in start.split("/") {
+        let rules = working(p, "${prefix}.gitignore") ?? ""
+        if rules != "" { layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layers.len() }) }
+        prefix.push("$part/")
+    }
+    move layers
+}
+
+fn survey(p: Policy, q: Query, start: str, glob: bcode.glob.Glob) -> Survey needs { std.sys.Fs } fails { bgit.GitError } {
+    let layers = if q.all { [] } else { outer_layers(p, start) }
+    let above: Vec<u64> = [layers.len()]
+    let s = Survey { nodes: [Node { path: start.clone(), dir: true }] }
+    let i: u64 = 0
+    while i < s.nodes.len() {
+        let at = i
+        i += 1
+        if !s.nodes[at].dir || s.nodes[at].collapsed { continue }
+        let prefix = if s.nodes[at].path == "" { "" } else { "${s.nodes[at].path}/" }
+        let depth = s.nodes[at].depth + 1
+        let layer = above[at]
+        let list = try { std.sys.Fs.list("${p.root}/$prefix")? } catch { std.sys.IoError { .. } => {
+            if at == 0 { fail bgit.refused("unavailable path") }
+            continue
+        } }
+        // Folders first, then names in byte order.
+        list.sort_by { a, b =>
+            let x = a.kind is .Dir
+            if x != (b.kind is .Dir) { if x { .Less } else { .Greater } } else { a.name.cmp(b.name) }
+        }
+        if !q.all {
+            let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+            let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
+            if rules != "" {
+                layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
+                layer = layers.len()
+            }
+        }
+        let first = s.nodes.len()
+        for item in list {
+            let folder = item.kind is .Dir
+            if !folder && !(item.kind is .File) { continue }
+            let path = "$prefix${item.name}"
+            if !allowed(p, path) { continue }
+            let hidden = !q.all && ignored(layers, layer, path, folder)
+            if folder {
+                let collapsed = hidden || (!q.all && heavy(item.name))
+                if collapsed { s.collapsed += 1 }
+                else {
+                    let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
+                    if !(c.stat.kind is .Dir) { continue }
+                }
+                s.nodes.push(Node { path, parent: at, depth, dir: true, collapsed, ignored: hidden })
+                above.push(layer)
+            } else if !hidden && glob.matches(path) {
+                let st = try { std.sys.Fs.lstat("${p.root}/$path")? } catch { std.sys.IoError { .. } => continue }
+                // Hard links are refused by every reader, so the map does not offer them.
+                if !(st.kind is .File) || st.nlink > 1 { continue }
+                s.files += 1
+                s.nodes[at].files += 1
+                if st.len <= MAX_FILE && !binary_name(path) { s.bytes += st.len }
+                if depth <= q.depth {
+                    s.nodes.push(Node { path, parent: at, depth, bytes: st.len })
+                    above.push(layer)
+                }
+            }
+        }
+        s.nodes[at].first = first
+        s.nodes[at].kids = s.nodes.len() - first
+        if s.nodes.len() + s.files > 500000 { fail bgit.refused("too many entries") }
+    }
+    // Children come after their folder, so one backward pass adds up every level.
+    let k = s.nodes.len()
+    while k > 1 {
+        k -= 1
+        if !s.nodes[k].dir || s.nodes[k].collapsed { continue }
+        let n = s.nodes[k].files
+        s.nodes[s.nodes[k].parent].files += n
+        if q.glob == "" || n > 0 { s.dirs += 1 }
+    }
+    move s
+}
+
+fn counted(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+fn rounded(n: u64, unit: u64) -> str {
+    let tenths = (n * 10 + unit / 2) / unit
+    if tenths >= 100 || tenths % 10 == 0 { "${(tenths + 5) / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+fn size_text(n: u64) -> str {
+    if n < 1024 { "$n B" } else if n < 1048576 { "${rounded(n, 1024)} KB" } else { "${rounded(n, 1048576)} MB" }
+}
+
+fn token_text(n: u64) -> str {
+    if n < 1000 { "~${counted(n, "token")}" } else if n < 1000000 { "~${rounded(n, 1000)}K tokens" } else { "~${rounded(n, 1000000)}M tokens" }
+}
+
+fn tree_row(p: Policy, n: Node, json: bool) -> str needs { std.sys.Fs } {
+    let name = if json { "{\"path\":${quoted(n.path)}" } else {
+        let pad: str = ""
+        for _ in 1..n.depth { pad.push("  ") }
+        "$pad${bcode.util.base(n.path)}"
+    }
+    if n.collapsed {
+        if json { return "$name,\"kind\":\"dir\",\"collapsed\":true,\"ignored\":${n.ignored}}" }
+        return if n.ignored { "$name/ (collapsed, ignored)" } else { "$name/ (collapsed)" }
+    }
+    if n.dir { return if json { "$name,\"kind\":\"dir\",\"files\":${n.files}}" } else { "$name/ (${counted(n.files, "file")})" } }
+    // Only listed files are opened, through the pinned reader. Content is counted and dropped.
+    let lines: Option<u64> = .None
+    if n.bytes <= MAX_FILE && !binary_name(n.path) {
+        if (try working(p, n.path)) is .Ok(data) { lines = .Some(bcode.code.line_count(data)) }
+    }
+    if json {
+        let info = if lines is .Some(count) { "\"lines\":$count" } else { "\"lines\":null" }
+        return "$name,\"kind\":\"file\",$info,\"bytes\":${n.bytes}}"
+    }
+    if lines is .Some(count) { "$name ${counted(count, "line")}" } else { "$name ${size_text(n.bytes)}" }
+}
+
+fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let start = tree_start(q.arg)
+    if start != "" && !(inspect(p, start)?.stat.kind is .Dir) { fail bgit.bad_args("tree needs a directory. Use bcode read or outline for a file") }
+    let s = survey(p, q, start, matcher(q.glob)?)?
+    let total: u64 = 0
+    let shown: u64 = 0
+    let used: u64 = 0
+    let why = ""
+    for i in 1..s.nodes.len() {
+        let n = s.nodes[i]
+        if n.depth > q.depth || (q.glob != "" && n.dir && n.files == 0) { continue }
+        total += 1
+        if why != "" { continue }
+        if shown >= q.max_entries { why = "entry limit"; continue }
+        let row = tree_row(p, n, q.json)
+        let extra: u64 = if shown > 0 { 1 } else { 0 }
+        if used + row.len() + extra > cap { why = "output budget"; continue }
+        used += row.len() + extra
+        shown += 1
+        s.nodes[i].row = move row
+    }
+    // Print in reading order: every folder is followed by its own entries.
+    let rows: Vec<str> = []
+    let stack: Vec<u64> = [0]
+    while stack.len() > 0 {
+        let at = stack.pop() ?? break
+        if s.nodes[at].row != "" { rows.push(std.mem.take(mut s.nodes[at].row)) }
+        let k = s.nodes[at].kids
+        while k > 0 {
+            k -= 1
+            if s.nodes[s.nodes[at].first + k].row != "" { stack.push(s.nodes[at].first + k) }
+        }
+    }
+    let tokens = (s.bytes + 3) / 4
+    let label = if start == "" { "." } else { start }
+    let hint = "Narrow with PATH, --depth N or --glob GLOB, or adjust --max-entries N or --max-tokens N."
+    if q.json {
+        let tail = if why == "" { "" } else { ",\"hint\":${quoted(hint)}" }
+        return "{\"path\":${quoted(label)},\"depth\":${q.depth},\"entries\":[${std.text.join(rows, ",")}],\"count\":$shown,\"total\":$total,\"files\":${s.files},\"dirs\":${s.dirs},\"collapsed\":${s.collapsed},\"estimated_tokens\":$tokens,\"tokens\":$used,\"truncated\":${why != ""}$tail}"
+    }
+    let folded = if s.collapsed == 0 { "" } else { ", ${s.collapsed} collapsed" }
+    let head = "$label${if start == "" { "" } else { "/" }} (${counted(s.files, "file")}, ${counted(s.dirs, "dir")}, ${token_text(tokens)}$folded)"
+    let body = if rows.is_empty() { move head } else { "$head\n${std.text.join(rows, "\n")}" }
+    if why == "" { body } else { "$body\n[truncated: true, $shown of $total entries shown ($why). $hint]" }
+}

@@ -40,7 +40,31 @@ fn commit_tree(root: str, tree: [u8]) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.write_text("$root/.git/refs/heads/main", "${commit.hex()}\n")?
 }
 
-// A one-entry Git v2 index lets us modify only a fenced tracked file.
+struct Entry { name: str, oid: bgit.util.Oid, size: u64 }
+
+// A Git v2 index. Entries come in name order. Zero times make status compare content.
+fn index_file(entries: Vec<Entry>) -> Vec<u8> {
+    let index = std.bytes.Bytes.new()
+    index.push_str("DIRC")
+    index.push_u32_be(2)
+    index.push_u32_be(entries.len().to_u32())
+    for e in entries {
+        for _ in 0..6 { index.push_u32_be(0) }
+        index.push_u32_be(bgit.tree.FILE)
+        index.push_u64_be(0)
+        index.push_u32_be(e.size.to_u32())
+        e.oid.push_raw(mut index)
+        index.push_u16_be(e.name.len().to_u16())
+        index.push_str(e.name)
+        index.push_byte(0)
+        while (index.len() - 12) % 8 != 0 { index.push_byte(0) }
+    }
+    let checksum = std.crypto.sha1(index)
+    index.push_bytes(checksum)
+    std.bytes.Bytes.into_vec(move index)
+}
+
+// A one-entry index lets us modify only a fenced tracked file.
 fn fenced_checkout(root: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
     std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
     let name = "CLIENT.PEM"
@@ -49,22 +73,7 @@ fn fenced_checkout(root: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit
     tree.push_str("100644 $name\0")
     oid.push_raw(mut tree)
     commit_tree(root, tree)?
-    let index = std.bytes.Bytes.new()
-    index.push_str("DIRC")
-    index.push_u32_be(2)
-    index.push_u32_be(1)
-    for _ in 0..6 { index.push_u32_be(0) }
-    index.push_u32_be(bgit.tree.FILE)
-    index.push_u64_be(0)
-    index.push_u32_be(MARK.len().to_u32())
-    oid.push_raw(mut index)
-    index.push_u16_be(name.len().to_u16())
-    index.push_str(name)
-    index.push_byte(0)
-    while (index.len() - 12) % 8 != 0 { index.push_byte(0) }
-    let checksum = std.crypto.sha1(index)
-    index.push_bytes(checksum)
-    std.sys.Fs.write("$root/.git/index", std.bytes.Bytes.into_vec(move index))?
+    std.sys.Fs.write("$root/.git/index", index_file([Entry { name: name.clone(), oid, size: MARK.len() }]))?
     std.sys.write_text("$root/$name", MARK)?
 }
 
@@ -125,7 +134,7 @@ fn object_checks(p: Policy, outside: str) -> bool needs { std.sys.Fs } fails { s
 fn old_checks(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError, std.sys.IoError } {
     let path = "${p.root}/mod.blood"
     std.sys.write_text(path, "changed\n")?
-    if source(p, "mod.blood", "HEAD")? != OLD { return false }
+    if source(p, "mod.blood", "HEAD", MAX_FILE)? != OLD { return false }
     std.sys.Fs.remove(path)?
     let search = execute(p, Query { op: "search", arg: "old_value", rev: "HEAD" })?
     let outline = execute(p, Query { op: "outline", arg: "mod.blood", rev: "HEAD" })?
@@ -133,4 +142,33 @@ fn old_checks(p: Policy) -> bool needs { std.sys.Fs } fails { bgit.GitError, std
     let v = std.json.Value.parse_bytes(pack) ?? return false
     let body = field(v, "content")
     search.contains("old_value") && outline.contains("old_value") && body.contains("old_value") && body.len() <= 40 && field(v, "content").len() == integer(v, "tokens", 0)?
+}
+
+fn one_entry(mode: str, name: str, oid: bgit.util.Oid) -> std.bytes.Bytes {
+    let tree = std.bytes.Bytes.new()
+    tree.push_str("$mode $name\0")
+    oid.push_raw(mut tree)
+    move tree
+}
+
+const FENCED_RULES: str = "config/rules/secrets.toml"
+
+// $base/main with a clean linked worktree $base/side. Both track FENCED_RULES and mod.blood.
+fn linked_fixture(base: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.GitError } {
+    let admin = "$base/main/.git/worktrees/side"
+    for dir in ["$base/main/.git/refs/heads", admin.clone(), "$base/side/config/rules"] { std.sys.Fs.make_dir_all(dir)? }
+    let rules = put_object("$base/main", "blob", MARK)?
+    let code = put_object("$base/main", "blob", OLD)?
+    let inner = put_object("$base/main", "tree", one_entry("100644", "secrets.toml", rules))?
+    let config = put_object("$base/main", "tree", one_entry("40000", "rules", inner))?
+    let tree = one_entry("40000", "config", config)
+    tree.push_bytes(one_entry("100644", "mod.blood", code))
+    commit_tree("$base/main", tree)?
+    std.sys.write_text("$admin/HEAD", "ref: refs/heads/main\n")?
+    std.sys.write_text("$admin/commondir", "../..\n")?
+    std.sys.write_text("$admin/gitdir", "$base/side/.git\n")?
+    std.sys.write_text("$base/side/.git", "gitdir: $admin\n")?
+    std.sys.Fs.write("$admin/index", index_file([Entry { name: FENCED_RULES, oid: rules, size: MARK.len() }, Entry { name: "mod.blood", oid: code, size: OLD.len() }]))?
+    std.sys.write_text("$base/side/$FENCED_RULES", MARK)?
+    std.sys.write_text("$base/side/mod.blood", OLD)?
 }
