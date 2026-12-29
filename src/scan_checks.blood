@@ -1,0 +1,202 @@
+namespace bcode
+
+// Cross the 256-file window and check stable path order, totals and refusals.
+fn scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.make_dir_all("$root/.kube")?
+    for i in 100..370 { std.sys.write_text("$root/src/$i", "hit\n")? }
+    std.sys.write_text("$root/ kubeconfig", MARK)?
+    std.sys.write_text("$root/.kube/config", MARK)?
+    std.sys.write_text("$root/src/.gitignore", "skip\n")?
+    std.sys.write_text("$root/src/skip", MARK)?
+    std.sys.Fs.write("$root/binary", [0, 255])?
+    std.sys.Fs.write("$root/latin", [255])?
+    std.sys.Fs.write("$root/large", Vec.filled(MAX_FILE + 1, 97u8))?
+    let paths = execute(p, Query { op: "glob", arg: "*", json: false })?
+    if paths.contains("kubeconfig") || paths.contains(".kube/config") || paths.contains("src/skip") { return false }
+    let q = Query { op: "search", arg: "hit", files_only: true, limit: 3 }
+    let result = execute(p, q)?
+    if !result.contains(r#""matches":["src/100","src/101","src/102"],"count":3,"total":270,"total_is_partial":true,"skipped_files":2"#) || !result.contains("\"truncated\":true") { return false }
+    q.regex = true
+    if execute(p, q)? != result { return false }
+    q.globs = ["/src/**"]
+    q.arg = MARK
+    let clean = execute(p, q)?
+    clean.contains("\"total\":0,\"total_is_partial\":false") && !clean.contains("skipped_files")
+}
+
+fn ref_scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    let file = put_object(root, "blob", OLD)?
+    let sub = one_entry("100644", ".gitignore", put_object(root, "blob", "omit\n")?)
+    sub.push_bytes(one_entry("100644", "a.blood", file))
+    sub.push_bytes(one_entry("100644", "bad", put_object(root, "blob", [255])?))
+    sub.push_bytes(one_entry("100644", "binary", put_object(root, "blob", [0, 255])?))
+    sub.push_bytes(one_entry("100644", "omit", file))
+    sub.push_bytes(one_entry("100644", "x.pem", file))
+    let tree = one_entry("40000", "src", put_object(root, "tree", sub)?)
+    commit_tree(root, tree)?
+    let p = Policy { root: root.clone() }
+    let answer = execute(p, Query { op: "search", arg: "old_value", rev: "HEAD" })?
+    answer.contains("src/a.blood") && answer.contains(r#""total":1,"total_is_partial":true,"skipped_files":1"#) &&
+        execute(p, Query { op: "read", arg: "$root/src/a.blood", rev: "HEAD", json: false })? == OLD &&
+        execute(p, Query { op: "pack", arg: "old_value", rev: "HEAD", json: false })? == "src/a.blood:1..3\n$OLD"
+}
+
+fn shell_glob_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.make_dir_all("$root/vendor/lib")?
+    let script = r#"a() { echo 1; }
+for f in /etc/*; do echo $f; done
+b() { echo ${1##*/}; } # {
+c() { echo ${x//a/b}; }
+d() { echo 2; }
+"#
+    std.sys.write_text("$root/src/a.sh", script)?
+    std.sys.write_text("$root/vendor/lib/v.sh", script)?
+    let syms = parse_symbols("shell", script)
+    if syms.len() != 4 || syms[1].end != 3 || syms[2].end != 4 || syms[3].name != "d" { return false }
+    for g in ["!vendor", "!vendor/", "!lib", "!vendor/lib", "/src/**", "./src/**", "src/"] {
+        let q = Query { op: "search", arg: "echo", globs: [g.clone()], files_only: true, json: false }
+        if execute(p, q)? != "src/a.sh" { return false }
+        if execute(p, Query { op: "glob", arg: g.clone(), json: false })? != "src/a.sh" { return false }
+    }
+    let tree = execute(p, Query { op: "tree", globs: ["!lib"] })?
+    let pack = execute(p, Query { op: "pack", arg: "echo", globs: ["src/"] })?
+    tree.contains("a.sh") && !tree.contains("v.sh") && pack.contains("a.sh") && !pack.contains("v.sh")
+}
+
+fn outline_page_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all(root)?
+    let data: str = ""
+    let nested = "class Foo {\n  a() {}\n  b() {}\n}\n"
+    let page_two = outline_answer(p, Query { op: "outline", arg: "nested.ts", start: 2 }, nested, 140)
+    if !page_two.contains("\"name\":\"a\"") || !page_two.contains("\"next_start_line\":3") { return false }
+    for i in 1..151 { data.push("fn item$i() {}\n") }
+    std.sys.write_text("$root/items.blood", data)?
+    let q = options(["outline", "./items.blood", "--json", "--start", "1"])?.q
+    while q.start <= 150 {
+        let page = execute(p, q)?
+        let v = std.json.Value.parse_bytes(page) ?? return false
+        let n = integer(v, "count", 0)?
+        if n == 0 || !page.contains("\"name\":\"item${q.start}\"") { return false }
+        let rpc = rpc_tool(p, "code_outline", "{\"path\":${quoted("$root/items.blood")},\"start_line\":${q.start}}")
+        if !rpc.contains(quoted(page)) { return false }
+        q.start += n
+        if !flag(v, "truncated") { return q.start == 151 && !page.contains("next_start_line") }
+        if integer(v, "next_start_line", 0)? != q.start || !page.contains("Resume with --start ${q.start}") { return false }
+    }
+    false
+}
+
+fn cli_scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.write_text("$root/src/a.go", "FIRST\n--json -> u64\n")?
+    std.sys.write_text("$root/out.go", "first\n")?
+    let q = options(["search", "-il", "-C2", "-m", "3", "first", "src/", "--glob=*.go"])?.q
+    if q.limit != 3 || q.before != 2 || q.after != 2 || execute(p, q)? != "src/a.go" { return false }
+    for a in ["-e", "--"] {
+        if execute(p, options(["search", a.clone(), "--json"])?.q)? != "src/a.go:2:--json -> u64" { return false }
+        if options(["search", a.clone(), "-> u64"])?.q.arg != "-> u64" { return false }
+    }
+    if !complaint(["search", "--oops"]).contains("-e PATTERN") || complaint(["search", "x", "src", "more"]) != "unexpected argument more" { return false }
+    let hint: str = ""
+    if execute_with_notice(p, options(["search", "none"])?.q, mut hint)? != "" || hint != "0 matches in 2 files" { return false }
+    if execute_with_notice(p, options(["search", "none", "-g*.txt"])?.q, mut hint)? != "" || hint != "0 files matched the glob" { return false }
+    execute(p, options(["read", "$root/src/a.go", "--start", "50"])?.q)? == "[file has 2 lines]\n" &&
+        execute(p, Query { op: "outline", arg: "src/a.go" })?.contains("\"note\":\"no outline for .go, use search or read\"") &&
+        denied(p, Query { op: "read", arg: "${root}x/src/a.go" }) && denied(p, Query { op: "outline", arg: "./../src/a.go" })
+}
+
+fn rpc_defaults_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    git_fixture(root)?
+    std.sys.write_text("$root/mod.blood", OLD)?
+    let tree = respond(p, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_tree"}}"#, false)
+    if !tree.contains("mod.blood") || !tree.contains("\"isError\":false") { return false }
+    if !rpc_tool(p, "code_outline", r#"{"path":"missing"}"#).contains(READ_MISSING) ||
+        !rpc_tool(p, "code_outline", r#"{"path":"./x.pem"}"#).contains(READ_OPAQUE) { return false }
+    if !rpc_tool(p, "code_search", r#"{"pattern":"old_value","glob":null,"context":null,"regex":null,"max_matches":null}"#).contains("mod.blood") { return false }
+    if !rpc_tool(p, "code_read", r#"{"path":"./mod.blood","root":null,"slices":null,"start_line":null}"#).contains("old_value") { return false }
+    let error = rpc_tool(p, "git_inspect", r#"{"action":"bogus"}"#)
+    let list = tool_list()
+    if !list.contains("\"enum\":") || !error.contains("bad_args") { return false }
+    for action in git_actions() { if !list.contains(quoted(action)) || !error.contains(action) { return false } }
+    let log = execute(p, Query { op: "git", arg: "log", json: false })?
+    let body = execute(p, Query { op: "git", arg: "log", budget: log.len() })?
+    let v = std.json.Value.parse_bytes(body) ?? return false
+    field(v, "format") == "text" && flag(v, "truncated") && field(v, "content") == log &&
+        rpc_tool(p, "git_inspect", "{\"action\":\"log\",\"args\":null,\"max_tokens\":${log.len()}}").contains(quoted(body))
+}
+
+test "v255 CLI keeps diagnostics off stdout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-empty-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())?
+        std.sys.write_text("$root/a", "ok")?
+        provide { std.sys.Stdio.Capture } {
+            let bytes = std.sync.Atomic.new(0u64)
+            assert run_counted(["search", "absent", "--repo", root.clone()], bytes) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()? == "0 matches in 1 files\n"
+        }
+        provide { std.sys.Stdio.Capture } {
+            let bytes = std.sync.Atomic.new(0u64)
+            assert run_counted(["search", "-e", "--json", "--bogus"], bytes) == 2
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && err.contains("Usage: bcode search") && err.contains("-e PATTERN") && err.len() < 300
+        }
+    }
+}
+
+test "v255 ordered checkout windows and skipped text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-scan-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert scan_check(canonical(dir.path())?)?
+    }
+}
+
+test "v255 one historical tree with nested ignores" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-ref_scan-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert ref_scan_check(canonical(dir.path())?)?
+    }
+}
+
+test "v255 shell ranges and directory globs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-shell_glob-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert shell_glob_check(canonical(dir.path())?)?
+    }
+}
+
+test "v255 outline continuation in CLI and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-outline_page-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert outline_page_check(canonical(dir.path())?)?
+    }
+}
+
+test "v255 search aliases, paths and empty results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cli_scan-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cli_scan_check(canonical(dir.path())?)?
+    }
+}
+
+test "v255 MCP defaults, actions and Git text fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-rpc_defaults-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert rpc_defaults_check(canonical(dir.path())?)?
+    }
+}

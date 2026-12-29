@@ -58,6 +58,7 @@ fn read_answer(q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
         if cut { break }
     }
     if !q.json {
+        if !cut && body.is_empty() && q.start > 1 && q.start > total { return "[file has $total lines]\n" }
         if cut {
             if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
             body.push("[truncated: read budget reached. Narrow with --start N --end N or adjust --max-tokens N.]\n")
@@ -67,7 +68,7 @@ fn read_answer(q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
     "{\"path\":${quoted(q.arg)},\"total_lines\":$total,\"slices\":[${std.text.join(spans, ",")}],\"content\":${quoted(body)},\"tokens\":${body.len()},\"truncated\":$cut}"
 }
 
-struct Rows { items: Vec<str> = [], used: u64 = 0, cut: bool = false, total: u64 = 0, windowed: bool = false }
+struct Rows { skipped: u64 = 0, items: Vec<str> = [], used: u64 = 0, cut: bool = false, total: u64 = 0, windowed: bool = false }
 
 fn Rows.add(mut rows: Rows, move row: str, cap: u64) -> bool {
     let extra: u64 = if rows.items.len() > 0 { 1 } else { 0 }
@@ -87,7 +88,8 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
         }
         return "$body\n[truncated: ${rows.items.len()} $key shown within the output budget. Use --max-tokens N or narrow the request.]"
     }
-    let total = if key == "matches" { "\"total\":${rows.total},\"total_is_partial\":false," } else { "" }
+    let skipped = if rows.skipped > 0 { "\"skipped_files\":${rows.skipped}," } else { "" }
+    let total = if key == "matches" { "\"total\":${rows.total},\"total_is_partial\":${rows.skipped > 0},$skipped" } else { "" }
     "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":${rows.items.len()},${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}}"
 }
 
@@ -120,16 +122,35 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
     let lang = language(q.arg)
     let rows = Rows {}
     let lines = std.text.lines_views(data)
-    for sym in symbols(p, lang, data) {
+    let next: u64 = 0
+    let entries = symbols(p, lang, data)
+    // An exact continuation must not spend the new page on an enclosing class again.
+    let exact = q.start > 1 && (for sym in entries { if sym.start == q.start { break true } } else { false })
+    for sym in entries {
+        if sym.end < q.start || (exact && sym.start < q.start) { continue }
         let sig = signature(lines, sym)
         let row = if q.json {
             "{\"kind\":${quoted(sym.kind)},\"name\":${quoted(sym.name)},\"parent\":${quoted(sym.parent)},\"start_line\":${sym.start},\"end_line\":${sym.end},\"signature\":${quoted(sig)}}"
         } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}  $sig" }
-        if !rows.add(move row, cap) { break }
+        if !rows.add(move row, cap) { next = sym.start; break }
     }
-    let body = rows.result("symbols", q.json)
-    if !q.json { return body }
-    "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},${body[1..]}"
+    let note: str = ""
+    if lang == "text" {
+        let ext = bcode.util.ext(q.arg)
+        note = if ext == "" { "no outline for this file, use search or read" } else { "no outline for $ext, use search or read" }
+    } else if rows.cut {
+        note = if next > q.start { "Resume with --start $next" } else { "Increase the outline budget or use read at line $next" }
+    }
+    if !q.json {
+        let text = std.text.join(rows.items, "\n")
+        if rows.cut { return "$text\n[truncated: $note]" }
+        if note != "" { return "[$note]" }
+        return text
+    }
+    let body = rows.result("symbols", true)
+    let extra = if note == "" { "" } else { "\"note\":${quoted(note)}," }
+    if next > q.start { extra.push("\"next_start_line\":$next,") }
+    "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},$extra${body[1..]}"
 }
 
 const META: str = "\\.+*?()|[]{}^$"

@@ -129,6 +129,7 @@ fn withheld_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails
             let body = execute(p, q)?
             let v = std.json.Value.parse_bytes(body) ?? return false
             if integer(v, "withheld_count", 0)? != 1 || body.contains("CLIENT.PEM") || body.contains(MARK) { return false }
+            if cap == 10 && (field(v, "format") != "text" || !flag(v, "truncated")) { return false }
             if action == "status" && !body.contains("\"clean\":false") { return false }
         }
         q.json = false

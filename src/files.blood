@@ -5,6 +5,7 @@ struct Query {
     arg: str = ""
     rev: str = ""
     globs: Vec<str> = []
+    scope: str = ""
     regex: bool = false
     files_only: bool = false
     ignore_case: bool = false
@@ -63,7 +64,7 @@ fn source(p: Policy, path: str, rev: str, max: u64) -> str needs { std.sys.Fs } 
 }
 
 struct Layer { prefix: str, rules: bcode.ignore.Rules, parent: u64 }
-struct Folder { prefix: str, parent: u64 }
+struct Folder { prefix: str, parent: u64, watch: bool = false }
 
 fn ignored(layers: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
     let i = last
@@ -78,9 +79,10 @@ fn ignored(layers: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
     false
 }
 
-struct Filters { include: Vec<bcode.glob.Glob> = [], exclude: Vec<bcode.glob.Glob> = [] }
+struct Filters { scope: str = "", include: Vec<bcode.glob.Glob> = [], exclude: Vec<bcode.glob.Glob> = [] }
 
 fn Filters.matches(f: Filters, path: str) -> bool {
+    if f.scope != "" && path != f.scope && !path.starts_with("${f.scope}/") { return false }
     for g in f.exclude { if g.matches(path) { return false } }
     for g in f.include { if g.matches(path) { return true } }
     f.include.is_empty()
@@ -90,19 +92,28 @@ fn filters(patterns: Vec<str>) -> Filters fails { bgit.GitError } {
     let f = Filters {}
     for raw in patterns {
         if raw == "" || raw == "!" { fail bgit.bad_args("empty glob") }
-        if raw.starts_with("!") { f.exclude.push(matcher(raw[1..])?) }
-        else { f.include.push(matcher(raw)?) }
+        let exclude = raw.starts_with("!")
+        let pat = if exclude { raw[1..].clone() } else { raw.clone() }
+        let rooted = pat.contains("/")
+        if pat.starts_with("./") { pat = pat[2..].clone() }
+        else if pat.starts_with("/") { pat = pat[1..].clone() }
+        if !rooted { pat = "**/$pat" }
+        if pat.ends_with("/") { pat.push("**") }
+        if exclude {
+            f.exclude.push(matcher(pat)?)
+            if !pat.ends_with("/**") { f.exclude.push(matcher("$pat/**")?) }
+        } else { f.include.push(matcher(pat)?) }
     }
     move f
 }
 
-fn matcher(pattern: str) -> bcode.glob.Glob fails { bgit.GitError } {
-    let pat = if pattern.contains("/") { pattern } else { "**/$pattern" }
+fn matcher(pat: str) -> bcode.glob.Glob fails { bgit.GitError } {
     if pat.len() > 1024 { fail bgit.bad_args("glob too long") }
     try { bcode.glob.compile(pat, false)? } catch { _ => fail bgit.bad_args("invalid glob") }
 }
 
 fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let ff = fast_fence(p)
     let dirs: Vec<Folder> = [Folder { prefix: "", parent: 0 }]
     let layers: Vec<Layer> = []
     let files: Vec<str> = []
@@ -110,10 +121,12 @@ fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fai
     while i < dirs.len() {
         let prefix = dirs[i].prefix.clone()
         let parent = dirs[i].parent
+        let watch = dirs[i].watch
         i += 1
         let dir = "${p.root}/$prefix"
         let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
-        let rules = working(p, "${prefix}.gitignore") ?? ""
+        let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+        let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
         if rules != "" {
             layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent })
             parent = layers.len()
@@ -122,13 +135,12 @@ fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fai
             let folder = item.kind is .Dir
             if !folder && !(item.kind is .File) { continue }
             let path = "$prefix${item.name}"
-            if !allowed(p, path) || ignored(layers, parent, path, folder) { continue }
+            if !fast_allowed(ff, item.name, path, watch) || ignored(layers, parent, path, folder) { continue }
             if folder {
-                let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
-                if c.stat.kind is .Dir { dirs.push(Folder { prefix: "$path/", parent }) }
+                dirs.push(Folder { prefix: "$path/", parent, watch: watch || is_watch_dir(item.name) })
             } else if glob.matches(path) {
-                let c = try { inspect(p, path)? } catch { bgit.GitError { .. } => continue }
-                if c.stat.kind is .File { files.push(path.clone()) }
+                let st = try { std.sys.Fs.lstat("$dir${item.name}")? } catch { std.sys.IoError { .. } => continue }
+                if st.kind is .File && st.nlink == 1 { files.push(move path) }
             }
         }
         if dirs.len() + files.len() > 500000 { fail bgit.refused("too many entries") }
@@ -139,15 +151,21 @@ fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fai
 
 struct Tree { prefix: str, oid: bgit.util.Oid, parent: u64 = 0 }
 
-fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: Filters) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
-    let oid = r.resolve(rev)?
+fn tree_text(mut r: bgit.Repo, tree: bgit.util.Oid, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(f) = r.file_in(tree, path)? else { fail bgit.refused("missing file") }
+    if f.mode == bgit.tree.LINK { fail bgit.refused("symbolic link") }
+    as_text(f.data, MAX_FILE)?
+}
+
+fn revision_files(p: Policy, mut r: bgit.Repo, oid: bgit.util.Oid, glob: Filters) -> (bgit.util.Oid, Vec<str>) needs { std.sys.Fs } fails { bgit.GitError } {
     let db = bgit.odb.store(r.place.root, r.place.common)
     defer bgit.odb.close(move db)
     let _ = db.scan()?
     let graph = bgit.graph.graph()
     defer bgit.graph.close(move graph)
     let layers: Vec<Layer> = []
-    let dirs: Vec<Tree> = [Tree { prefix: "", oid: graph.tree(mut db, oid)? }]
+    let root = graph.tree(mut db, oid)?
+    let dirs: Vec<Tree> = [Tree { prefix: "", oid: root }]
     let files: Vec<str> = []
     let i: u64 = 0
     while i < dirs.len() {
@@ -155,7 +173,16 @@ fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: Filters) -> Vec<s
         let data: Vec<u8> = []
         bgit.tree.read(mut db, dirs[i].oid, mut data)?
         let parent = dirs[i].parent
-        let ignore = history(p, mut r, rev, "${prefix}.gitignore", MAX_FILE) ?? ""
+        let pos: u64 = 0
+        let ignore: str = ""
+        while pos < data.len() {
+            let item = bgit.tree.item(data, pos)?
+            if (std.bytes.to_str(data[item.from..item.to]) ?? "") == ".gitignore" {
+                ignore = tree_text(mut r, root, "${prefix}.gitignore") ?? ""
+                break
+            }
+            pos = item.next
+        }
         if ignore != "" {
             layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(ignore, false), parent })
             parent = layers.len()
@@ -178,5 +205,5 @@ fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: Filters) -> Vec<s
         }
     }
     files.sort()
-    move files
+    (root, move files)
 }

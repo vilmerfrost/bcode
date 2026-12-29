@@ -1,4 +1,4 @@
-# bcode v2.5.4
+# bcode v2.5.5
 
 ## Quick start for agents
 
@@ -6,15 +6,21 @@ Start with `bcode tree` for a map and `bcode search main --repo . --json` for co
 
 Exit 0 means success, 1 means a failed torture check, 2 means invalid input or a repository error, and 3 means I/O failure. With `BCODE_OFF=1`, ordinary reads return a disabled result and torture checks exit 78.
 
-Search borrows one line at a time and counts past the display limit. If regex work exceeds the budget, discard all matches and report an error (CLI exit 2, MCP `isError: true`).
+Checkout search and pack read up to 256 pinned files in parallel and process them in path order. Glob uses the same fast fence and checks regular files for hard links. Historical scans resolve one tree and use its own ignore rules. Search borrows one line at a time and counts past the display limit. If regex work exceeds the budget, discard all matches and report an error (CLI exit 2, MCP `isError: true`).
 
 `tree` maps the checkout: folders with file counts, files with line counts, and a token estimate (text bytes / 4). It honors `.gitignore` and the fence. Ignored folders and heavy ones such as `node_modules` fold into one line. Links, secret names and `.git` stay hidden, also with `--all`. Limits keep the shallow levels first, and a cut list ends with `truncated: true` and a hint.
 
-`search` accepts the common ripgrep flags: `-i`, `-l`, `-F`, `-n`, `-g`, `-C N`, `-B N` and `-A N`. Literal is the default, so `-F` changes nothing and conflicts with `--regex`. `-n` is accepted because line numbers are always shown. The older `search PATTERN -n N` still sets the match limit. Context is 0 to 20 lines, and `-A` or `-B` wins over `-C`. A match that does not fit with its context is shown without it and `truncated` is set. `search -l`, also `--files-only` (MCP `files_only`), returns one path per matching file. Successful search JSON reports `count` shown, `total` found, `truncated` and `total_is_partial: false`. Long lines show a UTF-8 window around the first hit.
+`search` accepts the common ripgrep flags: `-i`, `-l`, `-F`, `-n`, `-g`, `-C N`, `-B N` and `-A N`. Literal is the default, so `-F` changes nothing and conflicts with `--regex`. `-n` is accepted because line numbers are always shown. The older `search PATTERN -n N` still sets the match limit. Context is 0 to 20 lines, and `-A` or `-B` wins over `-C`. A match that does not fit with its context is shown without it and `truncated` is set. `search -l`, also `--files-only` (MCP `files_only`), returns one path per matching file. Search JSON reports `count` shown, `total` found and `truncated`. Skipping oversized files or invalid UTF-8 sets `total_is_partial` to true and adds `skipped_files`. Detected NUL binaries and fenced names do not count. Long lines show a UTF-8 window around the first hit.
 
-Repeat `-g` or `--glob` on search, tree, glob or pack. A file must match any one include and no `!` exclusion. With only exclusions, start with all eligible files. The positional glob counts too. MCP `code_search`, `code_tree` and `code_glob` accept `glob` as a string or a nonempty array of strings.
+Use `search -e '-> u64'` or `search -- --json` for patterns that start with a dash. `search -il -C2 -m 3 word src/ --glob='*.ts'` restricts the glob to one path. `-m` sets the global match limit. Empty text searches leave stdout empty and report the file count or unmatched glob on stderr. Usage errors give one usage line.
 
-Search path lists, other repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
+Repeat `-g` or `--glob` on search, tree, glob or pack. `/src/**`, `./src/**` and `src/` select the root folder. `!vendor` excludes that name at any depth and all files under it. A file must match any one include and no `!` exclusion. With only exclusions, start with all eligible files. The positional glob counts too. MCP `code_search`, `code_tree` and `code_glob` accept `glob` as a string or a nonempty array of strings.
+
+Read and outline accept `./` and absolute paths inside the root. Both check links and report missing files. A text read past EOF reports the line count. Outline skips symbols ending before `--start N` (MCP `start_line`). Continue a cut page at `next_start_line`. Starting on a declaration skips its enclosing class. Unsupported extensions get a note. Shell outlines handle path globs and parameter expansion.
+
+MCP treats optional null fields as absent. `code_tree` accepts calls without `arguments`. The `git_inspect` schema and usage error list all nine actions. Oversized Git JSON uses `format: "text"` and a bounded text rendering in `content`, with `truncated: true` and applicable status and withholding fields.
+
+Multiple search paths, other repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
 
 Map a checkout, read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.26 throughout, with 0% Python and no Git subprocesses.
 
@@ -55,14 +61,14 @@ blood build --release -o ./bcode
 ./bcode search --repo . -i -C 2 'todo' -g '*.vue' -g '*.ts' -g '!*.spec.ts'
 ./bcode search --repo . 'fn [a-z_]+' --regex --ref HEAD --json
 ./bcode glob --repo . 'src/**/*.blood'
-./bcode outline --repo . src/main.blood --ref HEAD --json
+./bcode outline --repo . src/main.blood --ref HEAD --start 100 --json
 ./bcode pack --repo . --task 'pinned file reader' --budget 1200 --json
 ./bcode git --repo . status --json
 ./bcode git --repo . show HEAD:src/main.blood
 ./bcode git --repo . diff HEAD -- src/main.blood
 ```
 
-The repository defaults to the current directory. Use paths relative to its root. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. `read` accepts files up to 32 MiB, so a slice of a long log or list works. The output stays within the token ceiling. Search, pack and outline take files up to 2 MiB. Invalid UTF-8 and NUL bytes are refused for text operations. A scan skips files that it cannot read or that are too large.
+The repository defaults to the current directory. Paths are relative to its root unless read or outline receives an in-root absolute path. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. `read` accepts files up to 32 MiB, so a slice of a long log or list works. The output stays within the token ceiling. Search, pack and outline take files up to 2 MiB. Invalid UTF-8 and NUL bytes are refused for text operations. A scan skips files that it cannot read or that are too large.
 
 `read` and MCP `code_read` preserve line endings and stop at the last complete line that fits the byte budget. For a truncated range, resume with `--start` or `start_line` set to the last `slices` entry’s `end_line` plus one. Concatenate the JSON `content` strings directly. Text mode puts a truncation notice on its own line. A complete final line keeps its original ending, even when it has no newline.
 
@@ -105,9 +111,9 @@ cache = false
 
 Roots are exact canonical repository directories. Relative entries resolve against the startup repository, which must itself be allowed. Without an explicit list, MCP stays in its startup root. An automatically loaded `bcode.toml` cannot grant access outside that root. Entries that resolve outside it are ignored, including symlinks. Only `--config FILE` can authorize external roots. Use it with a trusted file. Invalid policy fails closed. The default ceiling is 8192 and the maximum is 1000000. `budget` is an alias for `max_tokens`.
 
-Working files pass through `bsafe.pinned.read_file_safe`. Historical reads use `bgit.Repo.show_file` with the same bsafe policy. Absolute file paths, lexical parent traversal, linked files, Git metadata, `.blood`, the policy filename and bsafe secret names are refused. Additional deny globs only tighten these rules.
+Working files pass through `bsafe.pinned.read_file_safe`. Historical reads use `bgit.Repo.show_file` or `bgit.Repo.file_in` with the same bsafe policy. Absolute paths outside the root, lexical parent traversal, linked files, Git metadata, `.blood`, the policy filename and bsafe secret names are refused. Additional deny globs only tighten these rules.
 
-For working files, `read` and MCP `code_read` distinguish a missing file, an absolute path or parent traversal, and a symlink with a verified public target. A fenced name, a denied link target or an uncertain link gives the same generic refusal regardless of whether a secret exists. No message names the target. CLI refusals exit 2 with the message on stderr. With `--json`, stdout carries `"error":"refused"` and a `message` for these cases.
+For working files, read and outline in the CLI and MCP distinguish a missing file, an outside path or parent traversal, and a symlink with a verified public target. A fenced name, a denied link target or an uncertain link gives the same generic refusal regardless of whether a secret exists. No message names the target. CLI refusals exit 2 with the message on stderr. With `--json`, stdout carries `"error":"refused"` and a `message` for these cases.
 
 Use the real file's directory as `--repo` and read its relative name. In MCP, select the authorized directory with `root`. Adding a directory to `allowed_roots` never enables reading through a link.
 
@@ -140,7 +146,7 @@ blood build --release -o ./bcode
 bsynth scan --repo . --json
 ```
 
-`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 32/32 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, a late match after 9 MiB, explicit exhaustion, repeated globs, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, byte-for-byte read continuation, oversized UTF-8 lines, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing and discovery headroom. The discovery response must fit in 2400 bytes including the newline (2293 bytes of JSON plus one newline, 2294 bytes total). Fixtures construct Git objects and the index in process.
+`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 38/38 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, a late match after 9 MiB, explicit exhaustion, repeated globs, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, byte-for-byte read continuation, oversized UTF-8 lines, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing, ordered scan windows, historical ignore rules, shell expansions, directory globs, partial totals, outline continuation, Git text fallback and MCP defaults. The discovery response must fit in 2400 bytes including the newline (2389 bytes of JSON plus one newline, 2390 bytes total). Fixtures construct Git objects and the index in process.
 
 [MIT license](LICENSE)
 

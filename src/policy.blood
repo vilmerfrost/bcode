@@ -124,7 +124,7 @@ priv fn fast_allowed(ff: FastFence, name: str, path: str, watch: bool) -> bool {
     let first = name.byte(0)
     let last = name.byte(n - 1)
     let dot = n
-    let fallback = first == '.' || last == '.' || last == ' '
+    let fallback = first == '.' || first == ' ' || last == '.' || last == ' '
     for i in 0..n {
         let b = name.byte(i)
         if b == '/' || b == '\\' || b == 0 { return false }
@@ -183,7 +183,8 @@ const MAX_FILE: u64 = 2097152
 const MAX_READ: u64 = 33554432
 
 fn as_text(data: [u8], max: u64) -> str fails { bgit.GitError } {
-    if data.len() > max || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { fail bgit.refused("binary or oversized file") }
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { fail bgit.refused("binary file") }
+    if data.len() > max { fail bgit.refused("file over ${max / 1048576} MiB") }
     std.bytes.to_str(data) ?? fail bgit.refused("invalid UTF-8")
 }
 
@@ -311,6 +312,7 @@ test "fast_allowed matches bsafe fence on all secret and nested variants" {
         ("terraform.tfstate.backup", "deep/terraform.tfstate.backup", false),
         ("_netrc", "deep/_netrc", false),
         ("kubeconfig", "deep/kubeconfig", false),
+        (" kubeconfig", "deep/ kubeconfig", false),
         ("local.settings.json", "deep/local.settings.json", false),
         (".ssh", ".ssh", false),
         ("config", ".kube/config", true),

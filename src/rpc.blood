@@ -4,7 +4,7 @@ const TOOLS: [str; 7] = ["code_read", "code_search", "code_glob", "code_outline"
 
 // Discovery and validation use the same fields. The first field is required, except by code_tree.
 fn tool_fields(i: u64) -> Vec<str> {
-    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob", "path ref", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
+    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob", "path ref start_line", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
     "${fields[i]} root max_tokens".split(" ")
 }
 
@@ -26,7 +26,8 @@ fn tool_list() -> str {
         let names = tool_fields(i)
         for key in names {
             let kind = field_kind(key)
-            let spec = if kind == "slices" { r#"{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}]}"# }
+            let spec = if kind == "slices" { r#"{"type":["string","array"],"items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}"# }
+                else if key == "action" { "{\"enum\":${std.json.encode(git_actions())}}" }
                 else if kind == "string or array" { r#"{"type":["string","array"],"items":{"type":"string"}}"# }
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
@@ -45,6 +46,7 @@ fn validate_fields(v: std.json.Value, names: Vec<str>, need: bool) fails { bgit.
             if !names.contains(key) { fail bgit.bad_args("unknown argument ${clip(key, 64)}. Allowed: ${std.text.join(names, ", ")}") }
             if !seen.insert(key.clone()) { fail bgit.bad_args("repeated argument $key") }
             let x = values.get(i)
+            if x.is_null() && (!need || key != names[0]) { continue }
             let kind = field_kind(key)
             // Typed decoders below check array elements and integer bounds.
             if kind == "string" && x.is_str() || kind == "boolean" && x.is_bool() ||
@@ -59,6 +61,7 @@ fn validate_fields(v: std.json.Value, names: Vec<str>, need: bool) fails { bgit.
 
 fn glob_args(v: std.json.Value) -> Vec<str> fails { bgit.GitError } {
     let .Some(x) = v.get_view("glob") else { return [] }
+    if x.is_null() { return [] }
     if x.is_str() { return [field(v, "glob")] }
     if x.len() == 0 { fail bgit.bad_args("empty glob array") }
     strings(v, "glob") ?? fail bgit.bad_args("expected glob array of strings")
@@ -71,6 +74,7 @@ fn field(v: std.json.Value, key: str) -> str {
 
 fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitError } {
     if v.get_view(key) is .Some(x) {
+        if x.is_null() { return fallback }
         let n = x.as_u64() ?? 0
         if n == 0 { fail bgit.bad_args("expected positive integer") }
         return n
@@ -79,7 +83,7 @@ fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitEr
 }
 
 fn context_field(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitError } {
-    if v.get_view(key) is .Some(x) { return context_number(std.json.encode(x))? }
+    if v.get_view(key) is .Some(x) { if !x.is_null() { return context_number(std.json.encode(x))? } }
     fallback
 }
 
@@ -89,19 +93,22 @@ fn flag(v: std.json.Value, key: str) -> bool {
 }
 
 fn strings(v: std.json.Value, key: str) -> Vec<str> fails { bgit.GitError } {
-    if v.get_view(key) is .Some(x) { return std.json.decode<Vec<str>>(std.json.encode(x)) ?? fail bgit.bad_args("expected string array") }
+    if v.get_view(key) is .Some(x) {
+        if !x.is_null() { return std.json.decode<Vec<str>>(std.json.encode(x)) ?? fail bgit.bad_args("expected string array") }
+    }
     []
 }
 
 fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
     let value = v.get("slices") ?? return ""
+    if value.is_null() { return "" }
     if value.as_str() is .Some(s) { return s.clone() }
     if !value.is_array() || value.len() == 0 || value.len() > 64 { fail bgit.bad_args("invalid slices") }
     let parts: Vec<str> = []
     for i in 0..value.len() {
         let item = value.at(i) ?? fail bgit.bad_args("missing slice")
         validate_fields(item, ["start_line", "end_line"], true)?
-        if item.len() != 2 { fail bgit.bad_args("incomplete slice") }
+        if item.len() != 2 || (item.get("end_line") ?? std.json.Value.Null).is_null() { fail bgit.bad_args("incomplete slice") }
         let start = integer(item, "start_line", 0)?
         let end = integer(item, "end_line", 0)?
         parts.push("$start..$end")
@@ -112,7 +119,8 @@ fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
 fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let name = field(params, "name")
     let ops = ["read", "search", "glob", "outline", "pack", "git", "tree"]
-    let v = params.get("arguments") ?? fail bgit.bad_args("missing arguments")
+    let v = params.get("arguments") ?? std.json.Value.Null
+    if name == "code_tree" && v.is_null() { v = std.json.Value.parse_bytes("{}") ?? fail bgit.bad_args("missing arguments") }
     for i in 0..TOOLS.len() {
         if name != TOOLS[i] { continue }
         let names = tool_fields(i)
@@ -163,7 +171,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) ->
         let requested = field(params, "protocolVersion")
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
-        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.4\"}}"
+        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"$VERSION\"}}"
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {

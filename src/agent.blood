@@ -187,7 +187,7 @@ fn line_flag_check() -> bool fails { bgit.GitError } {
     let plain = options(["search", "-n", "404"])?.q
     after.arg == "x" && after.limit == 7 && before.arg == "x" && before.limit == 7 && plain.arg == "404" && plain.limit == 100 &&
         options(["git", "log", "-n", "3"])?.q.limit == 3 && complaint(["search", "x", "-n", "7", "--max-matches", "8"]) == "repeated flag --max-matches" &&
-        complaint(["search", "-n", "x", "y"]) == "unexpected argument" && complaint(["search", "7", "x"]) == "unexpected argument"
+        options(["search", "-n", "x", "y"])?.q.scope == "y" && complaint(["search", "7", "x", "extra"]) == "unexpected argument extra"
 }
 
 fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
@@ -304,7 +304,13 @@ fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Ta
      ("deep tree parity, secrets and budget", deep_tree_check(base)?),
      ("late regex hit and explicit work limit", regex_scale_check("$base/scale")?),
      ("repeatable glob filters", glob_check("$base/filters")?),
-     ("whole read pages and oversized UTF-8 lines in CLI and MCP", read_pages_check(p)?)]
+     ("whole read pages and oversized UTF-8 lines in CLI and MCP", read_pages_check(p)?),
+     ("ordered checkout windows and skipped text", scan_check("$base/scan")?),
+     ("one historical tree with nested ignores", ref_scan_check("$base/ref_scan")?),
+     ("shell ranges and directory globs", shell_glob_check("$base/shell_glob")?),
+     ("outline continuation in CLI and MCP", outline_page_check("$base/outline_page")?),
+     ("search aliases, paths and empty results", cli_scan_check("$base/cli_scan")?),
+     ("MCP defaults, actions and Git text fallback", rpc_defaults_check("$base/rpc_defaults")?)]
 }
 
 test "agent map, search flags and MCP arguments" {

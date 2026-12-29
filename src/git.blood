@@ -45,7 +45,29 @@ fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
     w.close('}')
 }
 
+fn git_actions() -> Vec<str> { ["status", "log", "refs", "show", "diff", "diff-stat", "changed-files", "merge-base", "merge-tree"] }
+
+fn git_usage() -> bgit.GitError { bgit.bad_args("Expected Git action and arguments for ${std.text.join(git_actions(), ", ")}") }
+
+fn counted_action(action: str) -> bool { action == "status" || action == "show" || action == "diff" }
+
+// Render oversized replies from the same filtered snapshot, without reopening the repository.
+fn text_needed(q: Query, mut w: bgit.json.Writer, cap: u64, withheld: u64, mut fallback: bool) -> bool {
+    if !q.json { return true }
+    if counted_action(q.arg) {
+        w.b.truncate(w.b.len() - 1)
+        w.kn("withheld_count", withheld)
+        w.close('}')
+    }
+    if w.b.len() <= cap { return false }
+    fallback = true
+    w.b.clear()
+    true
+}
+
 fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if !git_actions().contains(q.arg) { fail git_usage() }
+    let cap = ceiling(p, q)
     let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "changed-files"
     if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat or changed-files") }
     if (q.arg == "status" && (!q.args.is_empty() || q.rev != "")) ||
@@ -66,6 +88,7 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
     let store = bgit.odb.store(r.place.root, r.place.common)
     defer bgit.odb.close(move store)
     let _ = store.scan()?
+    let fallback = false
     let w = bgit.json.writer()
     let withheld: u64 = 0
     let clean = false
@@ -77,17 +100,20 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
         s.entries = [e.clone() for e in s.entries if allowed(p, e.path)]
         s.untracked = [path.clone() for path in s.untracked if allowed(p, path)]
         withheld = total - s.entries.len() - s.untracked.len()
-        if q.json { status_json(s, clean, mut w) } else { bgit.render.status_text(s, mut w.b) }
+        if q.json { status_json(s, clean, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.status_text(s, mut w.b) }
     } else if q.arg == "log" {
         let pair = a.split("..")
         let opts = bgit.LogOptions { tip: a.clone(), limit: std.num.min(q.limit, 1000u64), paths: q.paths.clone() }
         if pair.len() == 2 { opts.base = .Some(pair[0].clone()); opts.tip = pair[1].clone() }
         let l = r.log(opts)?
-        if q.json { bgit.render.log_json(l, mut w) } else { bgit.render.log_text(l, mut w.b) }
+        if q.json { bgit.render.log_json(l, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.log_text(l, mut w.b) }
     } else if q.arg == "refs" {
         let folder = if q.args.len() == 0 { "refs" } else { a }
         let list = r.refs(folder)?
-        if q.json { bgit.render.refs_json(r.head()?, list, mut w) } else { bgit.render.refs_text(list, mut w.b) }
+        if q.json { bgit.render.refs_json(r.head()?, list, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.refs_text(list, mut w.b) }
     } else if q.arg == "show" {
         let at = a.find(":") ?? a.len()
         if at < a.len() || q.paths.len() == 1 || q.args.len() == 2 {
@@ -95,50 +121,51 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
             require_path(p, path)?
             let f = r.show_file(a[..at], path)?
             if f.mode == bgit.tree.LINK { fail bgit.refused("symbolic link") }
-            if q.json { bgit.render.file_json(f, mut w) } else { w.b.push_str(as_text(f.data, MAX_FILE)?) }
+            if q.json { bgit.render.file_json(f, mut w) }
+            if text_needed(q, mut w, cap, withheld, mut fallback) { w.b.push_str(as_text(f.data, MAX_FILE)?) }
         } else {
             let s = r.show(a)?
             withheld = s.diff.withheld.len()
             s.diff.withheld = []
-            if q.json { bgit.render.show_json(s, mut w) } else { bgit.render.show_text(s, mut w.b) }
+            if q.json { bgit.render.show_json(s, mut w) }
+            if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.show_text(s, mut w.b) }
         }
     } else if q.arg == "diff" {
         let d = r.diff(comparison(q)?, q.paths)?
         withheld = d.withheld.len()
         d.withheld = []
-        if q.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut w.b) }
+        if q.json { bgit.render.diff_json(d, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.diff_text(d, mut w.b) }
     } else if q.arg == "diff-stat" {
         let d = r.diff_stat(comparison(q)?, q.paths)?
         d.files = [f.clone() for f in d.files if allowed(p, f.path)]
-        if q.json { bgit.render.stat_json(d, mut w) } else { bgit.render.stat_text(d, mut w.b) }
+        if q.json { bgit.render.stat_json(d, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.stat_text(d, mut w.b) }
     } else if q.arg == "changed-files" {
         let changed = r.changed_files(comparison(q)?, q.paths)?
         let list = [c.clone() for c in changed if allowed(p, c.path)]
-        if q.json { bgit.render.changed_json(list, mut w) } else { bgit.render.changed_text(list, mut w.b) }
+        if q.json { bgit.render.changed_json(list, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.changed_text(list, mut w.b) }
     } else if q.arg == "merge-base" && q.args.len() == 2 {
         let bases = r.merge_bases(a, q.args[1])?
-        if q.json { bgit.render.bases_json(bases, mut w) } else { bgit.render.bases_text(bases, mut w.b) }
+        if q.json { bgit.render.bases_json(bases, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.bases_text(bases, mut w.b) }
     } else if q.arg == "merge-tree" && (q.args.len() == 2 || q.args.len() == 3) {
         let m = if q.args.len() == 2 { r.merge_tree(a, q.args[1])? } else { r.merge_tree_over(a, q.args[1], q.args[2])? }
         for c in m.conflicts { require_path(p, c.path)?; for path in c.moved { require_path(p, path)? } }
         for path in m.merged { require_path(p, path)? }
-        if q.json { bgit.render.merge_json(m, mut w) } else { bgit.render.merge_text(m, mut w.b) }
-    } else { fail bgit.bad_args("unsupported Git action or arguments") }
-    let counted = q.arg == "status" || q.arg == "show" || q.arg == "diff"
-    if q.json && counted {
-        // Reopen the outer object so show and diff share the same count field.
-        w.b.truncate(w.b.len() - 1)
-        w.kn("withheld_count", withheld)
-        w.close('}')
-    } else if withheld > 0 { w.b.push_str("[withheld: $withheld]\n") }
+        if q.json { bgit.render.merge_json(m, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.merge_text(m, mut w.b) }
+    } else { fail git_usage() }
+    let counted = counted_action(q.arg)
+    if !q.json && withheld > 0 { w.b.push_str("[withheld: $withheld]\n") }
     let result = std.bytes.to_str(w.b) ?? fail bgit.refused("invalid Git output")
-    let cap = ceiling(p, q)
-    if result.len() <= cap { return result }
+    if result.len() <= cap && (!q.json || !fallback) { return result }
     let body = clip(result, cap)
     if !q.json { return "$body\n[truncated: Git output exceeds $cap bytes. Narrow the revision or paths, or adjust --max-tokens N.]" }
     let meta = if counted { "\"withheld_count\":$withheld," } else { "" }
     if q.arg == "status" { meta.push("\"clean\":$clean,") }
-    "{${meta}\"truncated\":true,\"content\":${quoted(body)},\"tokens\":${body.len()}}"
+    "{${meta}\"format\":\"text\",\"truncated\":true,\"content\":${quoted(body)},\"tokens\":${body.len()}}"
 }
 
 fn activity(p: Policy, rev: str) -> Map<str, u64> needs { std.sys.Fs } fails { bgit.GitError } {
