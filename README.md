@@ -12,9 +12,24 @@ Search borrows one line at a time and continues counting after the display limit
 
 Read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.26 throughout, with 0% Python and no Git subprocesses.
 
+## Local telemetry
+
+The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+Source builds need a C11 compiler for its peak RSS shim. The dependency has
+`.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
+the tool and a known command name, the project basename, elapsed time, peak RSS,
+stdout bytes, estimated tokens and exit code. It omits arguments, full paths and
+output content.
+
+Run `bloodtools stats --tool bcode` to read the local log. It defaults to
+`$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or `~/.cache/bloodtools/telemetry.jsonl`.
+Set `BLOODTOOLS_TELEMETRY_FILE` to a dedicated file in a trusted directory.
+Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
+`BLOODTOOLS_NO_TELEMETRY=1` to skip recording.
+
 ## Build
 
-Install Blood 0.0.26. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`d68aa356c6dd15878ef615f0445c8527837a307b`) and its transitive [`bsafe`](https://github.com/vilmerfrost/bsafe) (`bd21c96f58007b7b8d8dda26775241bd849f531b`) dependency directly from GitHub, with only `.Fs` capability granted:
+Install Blood 0.0.26 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`d68aa356c6dd15878ef615f0445c8527837a307b`) and its transitive [`bsafe`](https://github.com/vilmerfrost/bsafe) (`bd21c96f58007b7b8d8dda26775241bd849f531b`) dependency directly from GitHub, with only `.Fs` capability granted:
 
 ```sh
 blood build --release -o ./bcode
