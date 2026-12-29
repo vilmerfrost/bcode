@@ -4,7 +4,7 @@ const TOOLS: [str; 7] = ["code_read", "code_search", "code_glob", "code_outline"
 
 // Discovery and validation use the same fields. The first field is required, except by code_tree.
 fn tool_fields(i: u64) -> Vec<str> {
-    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern", "path ref", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
+    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob", "path ref", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
     "${fields[i]} root max_tokens".split(" ")
 }
 
@@ -12,6 +12,7 @@ fn field_kind(key: str) -> str {
     for k in ["start_line", "end_line", "max_matches", "budget", "limit", "max_tokens", "context", "before_context", "after_context", "depth", "max_entries"] { if key == k { return "integer" } }
     if key == "files_only" || key == "regex" || key == "staged" || key == "ignore_case" || key == "all" { return "boolean" }
     if key == "args" || key == "paths" { return "array" }
+    if key == "glob" { return "string or array" }
     if key == "slices" { return "slices" }
     "string"
 }
@@ -26,6 +27,7 @@ fn tool_list() -> str {
         for key in names {
             let kind = field_kind(key)
             let spec = if kind == "slices" { r#"{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}]}"# }
+                else if kind == "string or array" { r#"{"type":["string","array"],"items":{"type":"string"}}"# }
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
         }
@@ -47,12 +49,19 @@ fn validate_fields(v: std.json.Value, names: Vec<str>, need: bool) fails { bgit.
             // Typed decoders below check array elements and integer bounds.
             if kind == "string" && x.is_str() || kind == "boolean" && x.is_bool() ||
                 kind == "integer" && x.is_number() || kind == "array" && x.is_array() ||
-                kind == "slices" && (x.is_str() || x.is_array()) { continue }
+                (kind == "slices" || kind == "string or array") && (x.is_str() || x.is_array()) { continue }
             fail bgit.bad_args("wrong type for $key, expected $kind")
         }
         if !need || seen.contains(names[0]) { return }
     }
     fail bgit.bad_args("missing required argument ${names[0]}")
+}
+
+fn glob_args(v: std.json.Value) -> Vec<str> fails { bgit.GitError } {
+    let .Some(x) = v.get_view("glob") else { return [] }
+    if x.is_str() { return [field(v, "glob")] }
+    if x.len() == 0 { fail bgit.bad_args("empty glob array") }
+    strings(v, "glob") ?? fail bgit.bad_args("expected glob array of strings")
 }
 
 fn field(v: std.json.Value, key: str) -> str {
@@ -110,7 +119,7 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
         validate_fields(v, names, needs_first(i))?
         let around = context_field(v, "context", 0)?
         let q = Query {
-            op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), glob: field(v, "glob"), regex: flag(v, "regex"), files_only: flag(v, "files_only"),
+            op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), globs: glob_args(v)?, regex: flag(v, "regex"), files_only: flag(v, "files_only"),
             ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
             depth: integer(v, "depth", 4)?, max_entries: integer(v, "max_entries", 200)?, all: flag(v, "all"),
             start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, slices: slice_spec(v)?,
@@ -154,7 +163,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) ->
         let requested = field(params, "protocolVersion")
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
-        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.2\"}}"
+        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.3\"}}"
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {

@@ -83,7 +83,7 @@ fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
     let top = execute(p, q)?
     if top.contains("a.blood") || top.contains("deep") || !top.contains("src/ (3 files)") || top.contains("truncated") { return false }
     q.depth = 4
-    q.glob = "*.blood"
+    q.globs = ["*.blood"]
     execute(p, q)? == ". (2 files, 1 dir, ~6 tokens, 3 collapsed)\nsrc/ (2 files)\n  a.blood 2 lines\n  b.blood 1 line"
 }
 
@@ -91,8 +91,8 @@ const SAMPLE: str = "Alpha\r\nbeta\r\nNeedle one\r\nneedle TWO\r\nfive\r\nsix\r\
 
 fn searched(q: Query, cap: u64) -> Rows fails { bgit.GitError } {
     let rows = Rows {}
-    let fuel: u64 = 64000000
-    search_file(q, "f", SAMPLE, pattern(q)?, mut rows, cap, mut fuel)
+    let fuel: u64 = REGEX_FUEL
+    search_file(q, "f", SAMPLE, pattern(q)?, mut rows, cap, mut fuel)?
     move rows
 }
 
@@ -135,8 +135,8 @@ priv fn found(arg: str, regex: bool, fold: bool, data: str) -> u64 {
     let q = Query { op: "search", arg: arg.clone(), regex, ignore_case: fold }
     let re = pattern(q) ?? return 999
     let rows = Rows {}
-    let fuel: u64 = 64000000
-    search_file(q, "f", data, re, mut rows, 8192, mut fuel)
+    let fuel: u64 = REGEX_FUEL
+    search_file(q, "f", data, re, mut rows, 8192, mut fuel) ?? return 999
     rows.total
 }
 
@@ -160,7 +160,7 @@ fn flags_check() -> bool fails { bgit.GitError } {
     for flag in ["-Z", "--hidden", "--depth", "--all", "-r"] {
         if !complaint(["search", "x", flag.clone(), "1"]).contains("unknown flag $flag for bcode search") { return false }
     }
-    for pair in [("--depth", "--depth"), ("--max-entries", "--max-entries"), ("-g", "--glob"), ("--max-tokens", "--budget")] {
+    for pair in [("--depth", "--depth"), ("--max-entries", "--max-entries"), ("--max-tokens", "--budget")] {
         if complaint(["tree", pair.0.clone(), "2", pair.1.clone(), "3"]) != "repeated flag ${pair.1}" { return false }
     }
     for pair in [("-i", "--ignore-case"), ("-l", "--files-only"), ("-l", "--files-with-matches"), ("-F", "--fixed-strings"), ("-n", "--line-number"), ("--all", "--all")] {
@@ -173,10 +173,11 @@ fn flags_check() -> bool fails { bgit.GitError } {
         if complaint(["search", "x", pair.0.clone()]) != "missing value for ${pair.0}" { return false }
     }
     if complaint(["search", "x", "-F", "--regex"]) == "" || complaint(["read", "x", "-i"]) == "" || complaint(["search", "-n"]) == "" { return false }
+    if complaint(["search", "x", "-g", "-g", "*.ts"]) != "missing value for -g" { return false }
     let both = options(["search", "x", "-C", "3"])?.q
     if both.before != 3 || both.after != 3 { return false }
     let q = options(["search", "-n", "-i", "-F", "-l", "-C", "2", "-A", "0", "-g", "*.blood", "x"])?.q
-    q.arg == "x" && q.ignore_case && q.files_only && !q.regex && q.before == 2 && q.after == 0 && q.glob == "*.blood" && q.limit == 100 && options(["tree"])?.q.arg == ""
+    q.arg == "x" && q.ignore_case && q.files_only && !q.regex && q.before == 2 && q.after == 0 && q.globs == ["*.blood"] && q.limit == 100 && options(["tree"])?.q.arg == ""
 }
 
 // -n was a match limit before 2.5.1. Both older spellings still work, and a numeric pattern stays a pattern.
@@ -229,7 +230,65 @@ fn deep_tree_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fail
         }
     }
     let list = respond(p, LIST_REQUEST, false)
-    list.len() <= 2200 && valid_json(list)
+    list.len() + 1 <= DISCOVERY_LIMIT && valid_json(list)
+}
+
+// Nine 1 MiB files exceed the old budget well before the only hit.
+fn regex_scale_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let p = Policy { root: root.clone() }
+    let block = Vec.filled(1048576, 97u8)
+    for i in 0u64..9 { std.sys.Fs.write("$root/file$i.ts", block)? }
+    std.sys.write_text("$root/z.ts", "terminal_search_regression_marker7\n")?
+    let pat = "^terminal_search_regression_marker[0-9]$"
+    let q = options(["search", pat.clone(), "--regex", "--json"])?.q
+    let body = execute(p, q)?
+    if pat.len() != 40 || !body.contains(r#""path":"z.ts""#) || !body.contains(r#""total":1,"total_is_partial":false"#) { return false }
+
+    // Lazy repetition selects PikeVM. A long literal tail makes the weighted cap reachable
+    // without an expensive match on the fixture (each file starts with 'a').
+    let costly: str = "^z+?"
+    for _ in 0..500 { costly.push("z") }
+    q.arg = costly.clone()
+    let loud = try { let _ = execute(p, q)?; false }
+        catch { bgit.GitError { code, message } => code is .BadArgs && message.contains("regex work limit exceeded") }
+    let reply = rpc_tool(p, "code_search", "{\"pattern\":${quoted(costly)},\"regex\":true}")
+    loud && reply.contains("\"isError\":true") && reply.contains("regex work limit exceeded")
+}
+
+fn glob_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/src")?
+    let p = Policy { root: root.clone() }
+    for file in ["a.vue", "src/b.ts", "c.js"] { std.sys.write_text("$root/$file", "hit\n")? }
+    let want = "a.vue\nsrc/b.ts"
+    let cases: Vec<Vec<str>> = [["search", "hit", "-l", "-g", "*.vue", "-g", "*.ts"],
+                 ["glob", "*.ts", "--glob", "*.vue"], ["glob", "-g", "*.vue", "-g", "*.ts"]]
+    for args in cases {
+        if execute(p, options(args)?.q)? != want { return false }
+    }
+    let tree = execute(p, options(["tree", "-g", "*.vue", "--glob", "*.ts"])?.q)?
+    if !tree.contains("a.vue") || !tree.contains("b.ts") || tree.contains("c.js") { return false }
+    let reply = rpc_tool(p, "code_search", r#"{"pattern":"hit","glob":["*.vue","*.ts","a.*","!*.js"]}"#)
+    reply.contains("a.vue") && reply.contains("src/b.ts") && reply.contains(r#"\"total\":2"#) && !reply.contains("c.js") &&
+        bad_request(p, "code_search", r#"{"pattern":"hit","glob":["*.vue",42]}"#) &&
+        bad_request(p, "code_tree", r#"{"glob":[]}"#)
+}
+
+test "a regex work refusal discards earlier matches and names the error" {
+    let q = Query { op: "search", arg: "^hit$", regex: true }
+    let rows = Rows {}
+    let fuel: u64 = 4
+    let re = pattern(q)?
+    let failed = try { search_file(q, "f", "hit\nhit", re, mut rows, 1024, mut fuel)?; false }
+        catch { bgit.GitError { code, message } => code is .BadArgs && message == REGEX_LIMIT_MESSAGE }
+    assert failed && rows.total == 1 && fuel == 0
+}
+
+test "glob exclusions win regardless of order" {
+    let f = filters(["!skip.ts", "*.vue", "*.ts", "src/*"])?
+    assert f.matches("a.vue") && f.matches("lib/b.ts") && !f.matches("src/skip.ts") && !f.matches("c.js")
+    assert filters(["!*.js"])?.matches("lib/b.ts") && !filters(["!*.js"])?.matches("lib/c.js")
+    assert (try filters(["*.ts", "["])) is .Err(_)
 }
 
 fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
@@ -242,7 +301,9 @@ fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Ta
      ("search context at every budget", context_check()?), ("case folding in literals and regexes", fold_check()),
      ("agent flags and named usage errors", flags_check()? && line_flag_check()?), ("MCP tree and search context", agent_rpc_check(p)),
      ("linked worktree with a fenced name", linked_check("$base/linked")?), ("sliced reads past the scan limit", large_read_check(p)?),
-     ("deep tree parity, secrets and budget", deep_tree_check(base)?)]
+     ("deep tree parity, secrets and budget", deep_tree_check(base)?),
+     ("late regex hit and explicit work limit", regex_scale_check("$base/scale")?),
+     ("repeatable glob filters", glob_check("$base/filters")?)]
 }
 
 test "agent map, search flags and MCP arguments" {
@@ -264,8 +325,8 @@ test "search context windows long lines and keeps the hit" {
     for regex_mode in [false, true] {
         let q = Query { op: "search", arg: "needle", regex: regex_mode, ignore_case: true, before: 1, after: 1 }
         let rows = Rows {}
-        let fuel: u64 = 64000000
-        search_file(q, "f", data, pattern(q)?, mut rows, 8192, mut fuel)
+        let fuel: u64 = REGEX_FUEL
+        search_file(q, "f", data, pattern(q)?, mut rows, 8192, mut fuel)?
         assert rows.items.len() == 1 && rows.cut && rows.windowed && rows.items[0].contains("NEEDLE") && rows.items[0].contains("{\"line\":3,\"text\":\"tail\"}")
         assert rows.items[0].len() < 1200 && valid_json(rows.result("matches", true))
     }
@@ -294,9 +355,9 @@ test "context separates files and a literal has no work limit" {
     let rows = Rows {}
     let fuel: u64 = 1
     let re = pattern(q)?
-    search_file(q, "a", "hit\nx\n", re, mut rows, 8192, mut fuel)
-    search_file(q, "b", "hit\ny\n", re, mut rows, 8192, mut fuel)
-    assert rows.items == ["a:1:hit\na-2-x", "--\nb:1:hit\nb-2-y"] && !rows.exhausted && fuel == 1
+    search_file(q, "a", "hit\nx\n", re, mut rows, 8192, mut fuel)?
+    search_file(q, "b", "hit\ny\n", re, mut rows, 8192, mut fuel)?
+    assert rows.items == ["a:1:hit\na-2-x", "--\nb:1:hit\nb-2-y"] && fuel == 1
 }
 
 test "tree hides secrets in deep dirs and keeps stat token estimates" {

@@ -236,12 +236,12 @@ test "MCP rejects malformed and unknown arguments" {
     provide { std.sys.Host, std.tasks.PoolTasks } { assert arguments_check(Policy { root: "." }) }
 }
 
-test "MCP tools/list fits within 2200-byte headroom budget" {
+test "MCP tools/list fits the wire budget including the newline" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
         let list = respond(p, LIST_REQUEST, false)
         assert valid_json(list)
-        assert list.len() <= 2200
+        assert list.contains(r#""glob":{"type":["string","array"],"items":{"type":"string"}}"#)
         assert list.len() + 1 <= DISCOVERY_LIMIT
         for name in TOOLS { assert list.contains("\"$name\"") }
         for arg in ["slices", "ignore_case", "before_context", "after_context", "max_entries", "max_tokens"] {

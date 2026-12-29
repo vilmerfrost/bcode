@@ -82,7 +82,7 @@ fn nasty_patterns(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails
     std.sys.write_text("${p.root}/big.txt", large)?
     let now = std.perf.now_ns()
     for pat in ["(a+)+b", "(.*a){25}"] {
-        let answer = try { execute(p, Query { op: "search", arg: pat.clone(), regex: true, glob: "big.txt" })? }
+        let answer = try { execute(p, Query { op: "search", arg: pat.clone(), regex: true, globs: ["big.txt"] })? }
             catch { bgit.GitError { code, .. } => { if code is .BadArgs { continue }; return false } }
         if !valid_json(answer) { return false }
     }
@@ -159,6 +159,6 @@ fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tas
         n += 1
         total += report(n, check.0, check.1)?
     }
-    std.sys.Stdio.write_out("$total/$n passed, tools/list ${respond(p, LIST_REQUEST, false).len()} bytes\n")?
+    std.sys.Stdio.write_out("$total/$n passed, tools/list ${respond(p, LIST_REQUEST, false).len() + 1} bytes including newline\n")?
     if total == n { 0 } else { 1 }
 }

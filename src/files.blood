@@ -4,7 +4,7 @@ struct Query {
     op: str
     arg: str = ""
     rev: str = ""
-    glob: str = ""
+    globs: Vec<str> = []
     regex: bool = false
     files_only: bool = false
     ignore_case: bool = false
@@ -78,13 +78,31 @@ fn ignored(layers: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
     false
 }
 
+struct Filters { include: Vec<bcode.glob.Glob> = [], exclude: Vec<bcode.glob.Glob> = [] }
+
+fn Filters.matches(f: Filters, path: str) -> bool {
+    for g in f.exclude { if g.matches(path) { return false } }
+    for g in f.include { if g.matches(path) { return true } }
+    f.include.is_empty()
+}
+
+fn filters(patterns: Vec<str>) -> Filters fails { bgit.GitError } {
+    let f = Filters {}
+    for raw in patterns {
+        if raw == "" || raw == "!" { fail bgit.bad_args("empty glob") }
+        if raw.starts_with("!") { f.exclude.push(matcher(raw[1..])?) }
+        else { f.include.push(matcher(raw)?) }
+    }
+    move f
+}
+
 fn matcher(pattern: str) -> bcode.glob.Glob fails { bgit.GitError } {
-    let pat = if pattern == "" { "**/*" } else if pattern.contains("/") { pattern } else { "**/$pattern" }
+    let pat = if pattern.contains("/") { pattern } else { "**/$pattern" }
     if pat.len() > 1024 { fail bgit.bad_args("glob too long") }
     try { bcode.glob.compile(pat, false)? } catch { _ => fail bgit.bad_args("invalid glob") }
 }
 
-fn checkout_files(p: Policy, glob: bcode.glob.Glob) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
     let dirs: Vec<Folder> = [Folder { prefix: "", parent: 0 }]
     let layers: Vec<Layer> = []
     let files: Vec<str> = []
@@ -121,7 +139,7 @@ fn checkout_files(p: Policy, glob: bcode.glob.Glob) -> Vec<str> needs { std.sys.
 
 struct Tree { prefix: str, oid: bgit.util.Oid, parent: u64 = 0 }
 
-fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: bcode.glob.Glob) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+fn revision_files(p: Policy, mut r: bgit.Repo, rev: str, glob: Filters) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
     let oid = r.resolve(rev)?
     let db = bgit.odb.store(r.place.root, r.place.common)
     defer bgit.odb.close(move db)

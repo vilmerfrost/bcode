@@ -184,35 +184,37 @@ fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> s
     "{\"content\":${quoted(body)},\"count\":$count,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut}"
 }
 
-struct Scan { rows: Rows, re: Option<regex.Matcher>, index: Corpus, fuel: u64 = 64000000 }
+// Flat DFA scans get 4 GiB. Even the weighted fallback covers nearly 100 MiB at 40 pattern bytes.
+const REGEX_FUEL: u64 = 4294967296
 
-fn collect(p: Policy, q: Query, path: str, data: str, mut scan: Scan, cap: u64) needs { std.sys.Fs } {
+struct Scan { rows: Rows, re: Option<regex.Matcher>, index: Corpus, fuel: u64 = REGEX_FUEL }
+
+fn collect(p: Policy, q: Query, path: str, data: str, mut scan: Scan, cap: u64) needs { std.sys.Fs } fails { bgit.GitError } {
     if q.op == "pack" { index_doc(p, mut scan.index, path, data) }
-    else { search_file(q, path, data, scan.re, mut scan.rows, cap, mut scan.fuel) }
+    else { search_file(q, path, data, scan.re, mut scan.rows, cap, mut scan.fuel)? }
 }
 
 fn enumerate(p: Policy, mut q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
-    let glob = matcher(if q.op == "glob" { q.arg } else { q.glob })?
+    if q.op == "glob" { q.globs.push(q.arg.clone()) }
+    let glob = filters(q.globs)?
     let scan = Scan { rows: Rows {}, re: pattern(q)?, index: corpus(q.arg) }
     if q.rev != "" {
         let r = repository(p)?
         defer bgit.close(move r)
         q.rev = r.resolve(q.rev)?.hex()
         for path in revision_files(p, mut r, q.rev, glob)? {
-            if scan.rows.exhausted { break }
             let data = history(p, mut r, q.rev, path, MAX_FILE) ?? continue
-            collect(p, q, path, data, mut scan, cap)
+            collect(p, q, path, data, mut scan, cap)?
         }
     } else {
         for path in checkout_files(p, glob)? {
-            if scan.rows.exhausted { break }
             if q.op == "glob" {
                 let row = if q.json { quoted(path) } else { path.clone() }
                 if !scan.rows.add(move row, cap) { break }
                 continue
             }
             let data = working(p, path) ?? continue
-            collect(p, q, path, data, mut scan, cap)
+            collect(p, q, path, data, mut scan, cap)?
         }
     }
     if q.op == "pack" { return pack_answer(p, q, mut scan.index, cap, scan.rows.cut) }

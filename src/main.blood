@@ -1,9 +1,9 @@
 namespace bcode
 
-const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.5.2).
+const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.5.3).
   bcode tree --depth 2
   bcode search main --repo . --glob '*.blood' --json
-  bcode search -i -C 2 'todo' -g '*.blood'
+  bcode search -i -C 2 'todo' -g '*.vue' -g '*.ts'
   bcode read README.md --start 1 --end 30 --json
   bcode git status --json
 
@@ -11,12 +11,13 @@ Usage: bcode COMMAND [OPTIONS]
   tree [PATH] [--depth N] [--max-entries N] [--glob GLOB] [--all]
   read PATH [--start N --end N | --slices 1..3,8..10] [--ref REV]
   search PATTERN [--regex | -F] [-i] [-l] [-C N | -B N -A N] [-g GLOB] [--max-matches N] [--ref REV]
-  glob PATTERN
+  glob PATTERN [-g GLOB]...  or  glob -g GLOB [-g GLOB]...
   outline PATH [--ref REV]
   pack --task QUERY [--budget N] [--ref REV]
   git status|log|refs|show|diff|diff-stat|changed-files|merge-base|merge-tree [REV...] [-- PATH...]
   mcp (alias: rpc)
   torture-check --all
+Repeat -g or --glob on search, tree, glob or pack. Any include matches. ! excludes.
 Options: --repo DIR --json --config FILE --max-tokens N
 bcode tree --help and bcode search --help explain their flags.
 Use the checkout directly. In managed repos follow the local read policy.
@@ -34,7 +35,7 @@ Usage: bcode tree [--repo DIR] [PATH] [OPTIONS]
   --depth N        levels to list (default 4). Deeper files still count.
   --max-entries N  entries to list (default 200). Shallow levels come first.
   --max-tokens N   output budget in bytes, up to the policy ceiling (default 8192)
-  --glob GLOB, -g  list and count matching files only
+  --glob GLOB, -g  repeat for any match. ! excludes.
   --all            walk ignored and heavy folders too, and list ignored files
   --json           entries as JSON with path, kind, files or lines, and bytes
   --config FILE    policy file
@@ -47,7 +48,7 @@ Exit 0 success, 2 usage or repository error, 3 I/O.
 
 const SEARCH_HELP: str = r#"Search the checkout or a commit. Literal by default. Common rg flags work.
   bcode search main --repo . --glob '*.blood' --json
-  bcode search -i -C 2 'todo' -g '*.blood'
+  bcode search -i -C 2 'todo' -g '*.vue' -g '*.ts'
   bcode search 'fn [a-z_]+' --regex --ref HEAD
 
 Usage: bcode search PATTERN [OPTIONS]
@@ -58,7 +59,7 @@ Usage: bcode search PATTERN [OPTIONS]
   -C N, --context N         N lines before and after each match (0 to 20)
   -B N, --before-context N  lines before. Wins over -C.
   -A N, --after-context N   lines after. Wins over -C.
-  -g GLOB, --glob GLOB      narrow the files. One glob.
+  -g GLOB, --glob GLOB      repeat for any match. ! excludes.
   -n, --line-number         accepted. Line numbers are always shown.
   --max-matches N           matches to show (default 100)
   --max-tokens N            output budget in bytes, up to the policy ceiling (default 8192)
@@ -66,7 +67,7 @@ Usage: bcode search PATTERN [OPTIONS]
 
 Text output is path:LINE:text for a match, path-LINE-text for context and -- for a gap.
 JSON rows gain context_before and context_after when context is on.
-Exit 0 success (also without a match), 2 usage or repository error, 3 I/O.
+Exit 0 success (also without a match), 2 regex work limit, usage or repository error, 3 I/O.
 "#
 
 struct Options { repo: str = ".", config: str = "", q: Query }
@@ -99,7 +100,7 @@ fn takes_value(op: str, key: str) -> bool {
     match key {
         "--repo" | "--config" | "--max-tokens" => true,
         "--task" => op == "pack",
-        "--glob" => op == "search" || op == "pack" || op == "tree",
+        "--glob" => op == "search" || op == "pack" || op == "tree" || op == "glob",
         "--ref" => op != "mcp" && op != "torture-check" && op != "tree",
         "--start" | "--end" | "--slices" => op == "read",
         "--limit" => op == "search" || op == "git",
@@ -140,7 +141,7 @@ fn options(args: Vec<str>) -> Options fails { bgit.GitError } {
         let key = flag_key(o.q.op, a)
         // `search PATTERN -n 10` keeps its older meaning, a limit. A bare -n only asks for line numbers.
         if key == "--line-number" && a == "-n" && o.q.arg != "" && i < args.len() && (std.text.parse_u64(args[i]) ?? 0) > 0 { key = "--limit" }
-        if !seen.insert(key.clone()) { fail bgit.bad_args("repeated flag $a") }
+        if key != "--glob" && !seen.insert(key.clone()) { fail bgit.bad_args("repeated flag $a") }
         if key == "--json" { o.q.json = true; continue }
         if o.q.op == "search" {
             if key == "--files-only" { o.q.files_only = true; continue }
@@ -152,14 +153,14 @@ fn options(args: Vec<str>) -> Options fails { bgit.GitError } {
         if key == "--all" && o.q.op == "tree" { o.q.all = true; continue }
         if key == "--all" && o.q.op == "torture-check" { continue }
         if !takes_value(o.q.op, key) || (key == "--task" && o.q.arg != "") { fail bgit.bad_args("unknown flag $a for bcode ${o.q.op}") }
-        if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail bgit.bad_args("missing value for $a") }
+        if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") || (key == "--glob" && args[i] == "-g") { fail bgit.bad_args("missing value for $a") }
         let value = args[i]
         i += 1
         match key {
             "--repo" => o.repo = value.clone(),
             "--config" => o.config = value.clone(),
             "--task" => o.q.arg = value.clone(),
-            "--glob" => o.q.glob = value.clone(),
+            "--glob" => o.q.globs.push(value.clone()),
             "--ref" => o.q.rev = value.clone(),
             "--start" => o.q.start = number(value)?,
             "--end" => o.q.end = number(value)?,
@@ -172,6 +173,9 @@ fn options(args: Vec<str>) -> Options fails { bgit.GitError } {
             "--max-entries" => o.q.max_entries = number(value)?,
             _ => o.q.budget = number(value)?,
         }
+    }
+    if o.q.op == "glob" && o.q.arg == "" && !o.q.globs.is_empty() {
+        o.q.arg = o.q.globs.pop() ?? fail bgit.bad_args("missing glob")
     }
     if o.q.regex && seen.contains("--fixed-strings") { fail bgit.bad_args("use --regex or -F, never both") }
     if !seen.contains("--before-context") { o.q.before = around }
@@ -200,7 +204,7 @@ fn disabled_exit(op: str) -> u8 { if op == "torture-check" { 78 } else { 0 } }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys } fails { bgit.GitError, std.sys.IoError } {
     if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("bcode 2.5.2\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("bcode 2.5.3\n")?; return 0 }
     if wants_help(args) { std.sys.Stdio.write_out(help_text(args[0]))?; return 0 }
     let o = options(args)?
     let off = (std.os.env("BCODE_OFF") ?? "") == "1"
@@ -258,7 +262,7 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
                 if code is .BadArgs { std.sys.Stdio.eprintln("$message\n$HELP") }
                 let hint = code is .Refused && read_notice(message)
                 if args.contains("--json") {
-                    let detail = if hint { ",\"message\":${quoted(message)}" } else { "" }
+                    let detail = if hint || (code is .BadArgs && message == REGEX_LIMIT_MESSAGE) { ",\"message\":${quoted(message)}" } else { "" }
                     try { std.sys.Stdio.write_out("{\"error\":${quoted(code.slug())}$detail}\n")? } catch { std.sys.IoError { .. } => return 3 }
                 } else if hint { std.sys.Stdio.eprintln(message) }
                 else if !(code is .BadArgs) { std.sys.Stdio.eprintln("${code.slug()}: $message") }

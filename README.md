@@ -1,4 +1,4 @@
-# bcode v2.5.2
+# bcode v2.5.3
 
 ## Quick start for agents
 
@@ -6,11 +6,15 @@ Start with `bcode tree` for a map and `bcode search main --repo . --json` for co
 
 Exit 0 means success, 1 means a failed torture check, 2 means invalid input or a repository error, and 3 means I/O failure. With `BCODE_OFF=1`, ordinary reads return a disabled result and torture checks exit 78.
 
-Search borrows one line at a time and continues counting after the display limit. Line numbers, CRLF handling and regex fuel stay the same.
+Search borrows one line at a time and counts past the display limit. If regex work exceeds the budget, discard all matches and report an error (CLI exit 2, MCP `isError: true`).
 
 `tree` maps the checkout: folders with file counts, files with line counts, and a token estimate (text bytes / 4). It honors `.gitignore` and the fence. Ignored folders and heavy ones such as `node_modules` fold into one line. Links, secret names and `.git` stay hidden, also with `--all`. Limits keep the shallow levels first, and a cut list ends with `truncated: true` and a hint.
 
-`search` accepts the common ripgrep flags: `-i`, `-l`, `-F`, `-n`, `-g`, `-C N`, `-B N` and `-A N`. Literal is the default, so `-F` changes nothing and conflicts with `--regex`. `-n` is accepted because line numbers are always shown. The older `search PATTERN -n N` still sets the match limit. Context is 0 to 20 lines, and `-A` or `-B` wins over `-C`. A match that does not fit with its context is shown without it and `truncated` is set. `search -l`, also `--files-only` (MCP `files_only`), returns one path per matching file. Search JSON always reports `count` shown, `total` found and `truncated`. Only the regex work limit makes `total_is_partial` true. Long lines show a UTF-8 window around the first hit. A display limit never ends the scan. Use one `--glob` to narrow the files. Search path lists, repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
+`search` accepts the common ripgrep flags: `-i`, `-l`, `-F`, `-n`, `-g`, `-C N`, `-B N` and `-A N`. Literal is the default, so `-F` changes nothing and conflicts with `--regex`. `-n` is accepted because line numbers are always shown. The older `search PATTERN -n N` still sets the match limit. Context is 0 to 20 lines, and `-A` or `-B` wins over `-C`. A match that does not fit with its context is shown without it and `truncated` is set. `search -l`, also `--files-only` (MCP `files_only`), returns one path per matching file. Successful search JSON reports `count` shown, `total` found, `truncated` and `total_is_partial: false`. Long lines show a UTF-8 window around the first hit.
+
+Repeat `-g` or `--glob` on search, tree, glob or pack. A file must match any one include and no `!` exclusion. With only exclusions, start with all eligible files. The positional glob counts too. MCP `code_search`, `code_tree` and `code_glob` accept `glob` as a string or a nonempty array of strings.
+
+Search path lists, other repeated flags, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
 
 Map a checkout, read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.26 throughout, with 0% Python and no Git subprocesses.
 
@@ -48,7 +52,7 @@ blood build --release -o ./bcode
 ./bcode read --repo . src/main.blood --start 1 --end 12 --json
 ./bcode read --repo . src/main.blood --slices 1..3,15..18 --ref HEAD
 ./bcode search --repo . 'fn main' --glob '*.blood' --max-matches 10
-./bcode search --repo . -i -C 2 'todo' -g '*.blood'
+./bcode search --repo . -i -C 2 'todo' -g '*.vue' -g '*.ts' -g '!*.spec.ts'
 ./bcode search --repo . 'fn [a-z_]+' --regex --ref HEAD --json
 ./bcode glob --repo . 'src/**/*.blood'
 ./bcode outline --repo . src/main.blood --ref HEAD --json
@@ -64,7 +68,7 @@ The repository defaults to the current directory. Use paths relative to its root
 
 With context, text output follows ripgrep: `path:12:text` is a match, `path-11-text` is a line near it and `--` marks a gap. JSON rows gain `context_before` and `context_after`, arrays of `line` and `text`. Case folding follows Unicode. With `-i`, a pattern has at most 512 bytes.
 
-Search returns matching lines, up to 100 by default. Globs without a slash match basenames at any depth. Search, glob and pack honor nested `.gitignore` rules including negation. Historical scans use the commit's own ignore files. The native regex matcher uses DFA or PikeVM execution and a bounded compiler. Patterns are limited to 512 bytes. Regex search stops after 64 million units of work, charged per line as (pattern bytes + 1) × (line bytes + 1). Excessive expressions can be refused.
+Search returns matching lines, up to 100 by default. Globs without a slash match basenames at any depth. Search, glob and pack honor nested `.gitignore` rules including negation. Historical scans use the commit's own ignore files. The native regex matcher uses DFA or PikeVM execution and a bounded compiler. Patterns are limited to 512 bytes. The scan budget is 4,294,967,296 units. A flat DFA costs one unit per line byte plus one per line. Other paths, including PikeVM, multiply that cost by the pattern length in bytes plus one. The compiler can also refuse excessive expressions.
 
 Outlines cover Blood, Python, TypeScript, JavaScript, Vue, Shell, C headers and source, SQL and Bicep. Python outlines include classes, functions and async functions under conditional branches, exception handlers and context managers. They skip function-local declarations. These are lexical outlines. Complex macros and unusual multiline declarations can be missed.
 
@@ -132,7 +136,7 @@ blood build --release -o ./bcode
 bsynth scan --repo . --json
 ```
 
-`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 29/29 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing and discovery headroom. The discovery response must fit in 2400 bytes including the newline (2160 bytes of JSON plus one newline, 2161 bytes total). Fixtures construct Git objects and the index in process.
+`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 31/31 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, a late match after 9 MiB, explicit exhaustion, repeated globs, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing and discovery headroom. The discovery response must fit in 2400 bytes including the newline (2293 bytes of JSON plus one newline, 2294 bytes total). Fixtures construct Git objects and the index in process.
 
 [MIT license](LICENSE)
 

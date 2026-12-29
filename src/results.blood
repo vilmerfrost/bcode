@@ -1,5 +1,7 @@
 namespace bcode
 
+const REGEX_LIMIT_MESSAGE: str = "regex work limit exceeded. Narrow with --glob or simplify the pattern"
+
 fn quoted(s: str) -> str { std.json.encode(s) }
 
 fn clip(s: str, cap: u64) -> str {
@@ -55,7 +57,7 @@ fn read_answer(q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
     "{\"path\":${quoted(q.arg)},\"total_lines\":${lines.len()},\"slices\":[${std.text.join(spans, ",")}],\"content\":${quoted(body)},\"tokens\":${body.len()},\"truncated\":$cut}"
 }
 
-struct Rows { items: Vec<str> = [], used: u64 = 0, cut: bool = false, total: u64 = 0, exhausted: bool = false, windowed: bool = false }
+struct Rows { items: Vec<str> = [], used: u64 = 0, cut: bool = false, total: u64 = 0, windowed: bool = false }
 
 fn Rows.add(mut rows: Rows, move row: str, cap: u64) -> bool {
     let extra: u64 = if rows.items.len() > 0 { 1 } else { 0 }
@@ -70,13 +72,12 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
         let body = std.text.join(rows.items, "\n")
         if !rows.cut { return body }
         if key == "matches" {
-            let why = if rows.exhausted { "regex work limit, total is partial" }
-                else if rows.windowed { "long lines shortened or output capped" } else { "match or output limit" }
+            let why = if rows.windowed { "long lines shortened or output capped" } else { "match or output limit" }
             return "$body\n[truncated: ${rows.items.len()} shown of ${rows.total} matched ($why). Narrow with --glob GLOB or adjust --max-tokens N and --max-matches N.]"
         }
         return "$body\n[truncated: ${rows.items.len()} $key shown within the output budget. Use --max-tokens N or narrow the request.]"
     }
-    let total = if key == "matches" { "\"total\":${rows.total},\"total_is_partial\":${rows.exhausted}," } else { "" }
+    let total = if key == "matches" { "\"total\":${rows.total},\"total_is_partial\":false," } else { "" }
     "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":${rows.items.len()},${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}}"
 }
 
@@ -216,7 +217,7 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
     }
 }
 
-fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut rows: Rows, cap: u64, mut fuel: u64) {
+fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut rows: Rows, cap: u64, mut fuel: u64) fails { bgit.GitError } {
     if re is .Some(m) {
         // A literal costs one linear pass. Only a caller's own regex is charged to the work limit.
         if !q.regex && m.find_bytes_at(data, 0) is .None { return }
@@ -233,8 +234,10 @@ fn search_file(q: Query, path: str, data: str, re: Option<regex.Matcher>, mut ro
         n += 1
         let hit = if re is .Some(m) {
             if q.regex {
-                let cost = (q.arg.len() + 1) * (line.len() + 1)
-                if cost > fuel { rows.cut = true; rows.exhausted = true; break }
+                // Flat transitions take constant work per byte. PikeVM can visit many states per byte.
+                let weight = if m.has_flat_dfa() { 1u64 } else { q.arg.len() + 1 }
+                let cost = weight * (line.len() + 1)
+                if cost > fuel { fail bgit.bad_args(REGEX_LIMIT_MESSAGE) }
                 fuel -= cost
             }
             let span = m.find_bytes_at(line, 0) ?? continue
@@ -263,7 +266,7 @@ test "search borrows CRLF and final lines and honors the cap" {
     let rows = Rows {}
     let fuel: u64 = 10000
     let q = Query { op: "search", arg: "word", json: false, limit: 2 }
-    search_file(q, "f", "\r\nword\r\nword two\nword three\r", .None, mut rows, 1024, mut fuel)
+    search_file(q, "f", "\r\nword\r\nword two\nword three\r", .None, mut rows, 1024, mut fuel)?
     assert rows.items == ["f:2:word", "f:3:word two"] && rows.cut
 }
 
@@ -275,15 +278,15 @@ test "a long Unicode match never hides later lines or files" {
         let q = Query { op: "search", arg: "needle", regex: regex_mode, limit: 2 }
         let re = pattern(q)?
         let rows = Rows {}
-        let fuel: u64 = 64000000
-        search_file(q, "first", raw, re, mut rows, 1024, mut fuel)
-        search_file(q, "last", "needle", re, mut rows, 1024, mut fuel)
+        let fuel: u64 = REGEX_FUEL
+        search_file(q, "first", raw, re, mut rows, 1024, mut fuel)?
+        search_file(q, "last", "needle", re, mut rows, 1024, mut fuel)?
         assert rows.total == 3 && rows.items.len() == 2 && rows.items[0].contains("needle") && rows.items[1].contains("again")
         assert rows.result("matches", false).contains("--glob")
         assert rows.result("matches", true).contains("\"total\":3")
         let files = Rows {}
         q.files_only = true
-        search_file(q, "first", raw, re, mut files, 1024, mut fuel)
+        search_file(q, "first", raw, re, mut files, 1024, mut fuel)?
         assert files.total == 1 && files.result("matches", true).contains("\"truncated\":false")
     }
 }
@@ -293,7 +296,7 @@ test "outline signatures and unsupported filters" {
         let p = Policy { root: "." }
         let out = outline_answer(p, Query { op: "outline", arg: "x.blood" }, "pub fn add(n: u64) -> u64 { n + 1 }\nstruct Pair { x: str }", 4096)
         assert out.contains("\"signature\":\"pub fn add(n: u64) -> u64\"") && out.contains("struct Pair")
-        assert (try options(["search","a","--glob","x","--glob","y"])) is .Err(_)
+        assert options(["search","a","--glob","x","--glob","y"])?.q.globs == ["x","y"]
         assert (try options(["search","a","--","file"])) is .Err(_)
         assert bad_request(p,"git_inspect",r#"{"action":"diff","base":"A","ref":"B"}"#)
         assert bad_request(p,"code_search",r#"{"pattern":"a","paths":["a"]}"#)
