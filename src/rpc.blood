@@ -135,6 +135,15 @@ fn rpc_error(id: str, code: i64, msg: str) -> str {
 }
 
 fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
+    let info = CallInfo {}
+    respond_tracked(p, line, off, mut info)
+}
+
+// An empty label means this frame is outside tools/call. Default to failure
+// so validation errors and early JSON-RPC error replies count too.
+priv struct CallInfo { cmd: str = "", code: u8 = 1 }
+
+priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) -> str needs { std.sys.Fs } {
     let v = std.json.Value.parse_bytes(line) ?? return rpc_error("null", -32700, "Parse error")
     let method = field(v, "method")
     if field(v, "jsonrpc") != "2.0" || method == "" { return rpc_error("null", -32600, "Invalid Request") }
@@ -149,6 +158,18 @@ fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {
+        info.cmd = match field(params, "name") {
+            "code_search" => "rpc-search",
+            "code_read" => "rpc-read",
+            "code_glob" => "rpc-glob",
+            "code_outline" => "rpc-outline",
+            "code_pack" => "rpc-pack",
+            "code_tree" => "rpc-tree",
+            "code_check" => "rpc-check",
+            "git_inspect" => "rpc-git",
+            "repo_docs" => "rpc-docs",
+            _ => "rpc-unknown",
+        }
         let error = off
         let body = if off { "bcode disabled" } else {
             try { call(p, params)? } catch { bgit.GitError { code, message } => {
@@ -157,12 +178,13 @@ fn respond(p: Policy, line: [u8], off: bool) -> str needs { std.sys.Fs } {
                 if code is .BadArgs { "${code.slug()}: $message" } else { code.slug() }
             } }
         }
+        if !error { info.code = 0 }
         result = "{\"isError\":$error,\"content\":[{\"type\":\"text\",\"text\":${quoted(body)}}]}"
     } else { return rpc_error(id, -32601, "Method not found") }
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }
 
-fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
     let line = std.bytes.Bytes.new()
     let overflow = false
     loop {
@@ -175,8 +197,19 @@ fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs } fails { std.s
                 if line.len() < 1048576 { line.push_byte(b) } else { overflow = true }
                 continue
             }
-            let answer = if overflow { rpc_error("null", -32600, "Frame too large") } else { respond(p, line, off) }
-            if answer != "" { std.sys.Stdio.write_out("$answer\n")? }
+            let info = CallInfo {}
+            let start = std.sys.Clock.now()
+            let answer = if overflow { rpc_error("null", -32600, "Frame too large") } else { respond_tracked(p, line, off, mut info) }
+            if answer != "" {
+                let wire = "$answer\n"
+                let written = try std.sys.Stdio.write_out(wire)
+                if info.cmd != "" {
+                    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+                    let ok = written is .Ok(_)
+                    btelemetry.record_call("bcode", info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
+                }
+                if written is .Err(e) { fail e }
+            }
             line.clear()
             overflow = false
         }

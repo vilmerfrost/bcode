@@ -18,10 +18,12 @@ Map a checkout, read files, search a checkout or commit, outline symbols and ass
 
 The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
-`.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
+`.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
 stdout bytes, estimated tokens and exit code. It omits arguments, full paths and
 output content.
+
+MCP/RPC mode (`bcode mcp` or `bcode rpc`) records one line per tool call. Each line uses a fixed label such as `rpc-read` and counts the complete framed reply. Timing excludes idle time between requests. Handshakes, notifications and server shutdown add no lines.
 
 Run `bloodtools stats --tool bcode` to read the local log. It defaults to
 `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or `~/.cache/bloodtools/telemetry.jsonl`.
