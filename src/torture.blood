@@ -122,7 +122,7 @@ fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tas
     for name in ["../outside/visible", "live/../live/visible", "link/../visible", "/etc/passwd", "live\\visible"] {
         if !refused_read(p, name) { safe = false }
     }
-    total += report(2, "lexical traversal", safe)?
+    total += report(2, "lexical traversal and path-free read refusals", safe && read_refusals("$base/notices")?)?
     for name in PRIVATE_NAMES { std.sys.write_text("$root/$name", MARK)? }
     total += report(3, "case folding", refused_read(p, "CLIENT.PEM") && refused_read(p, "Prod.Env") && refused_read(p, "sub/Credentials.JSON"))?
     std.sys.write_text("$root/.git", "gitdir: $outside\n")?

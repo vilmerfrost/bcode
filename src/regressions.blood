@@ -1,5 +1,120 @@
 namespace bcode
 
+// Use the same real files in torture and in the CLI exit/stream checks.
+fn notice_fixture(base: str) -> Policy needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$base/project"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all("$base/docs/restricted")?
+    std.sys.write_text("$base/docs/guide.md", MARK)?
+    std.sys.write_text("$base/docs/a.key", MARK)?
+    std.sys.write_text("$base/docs/restricted/doc", MARK)?
+    std.sys.write_text("$base/docs/sealed.txt", MARK)?
+    std.sys.Fs.symlink("../docs/guide.md", "$root/guide")?
+    std.sys.Fs.symlink("$base/docs", "$root/folder")?
+    std.sys.Fs.symlink(".env", "$root/alias")?
+    std.sys.Fs.symlink("$base/docs/a.key", "$root/other")?
+    std.sys.Fs.symlink("other", "$root/chain")?
+    std.sys.Fs.symlink("guide.md", "$base/docs/blocked.hidden")?
+    std.sys.Fs.symlink("../docs/blocked.hidden", "$root/indirect")?
+    std.sys.Fs.symlink("loop", "$root/loop")?
+    std.sys.write_text("$root/bcode.toml", "extra_deny_globs = [\"*.hidden\", \"restricted/**\", \"sealed**\"]\n")?
+    let p = Policy { root }
+    p.deny.push("*.hidden")
+    p.deny.push("restricted/**")
+    p.deny.push("sealed**")
+    move p
+}
+
+fn notice_cases(base: str) -> Vec<(str, str)> {
+    [("guide", READ_LINK), ("folder/guide.md", READ_LINK), ("absent", READ_MISSING),
+     ("../escape", READ_OUTSIDE), ("$base/docs/guide.md", READ_OUTSIDE),
+     (".env", READ_OPAQUE), ("alias", READ_OPAQUE), ("other", READ_OPAQUE),
+     ("chain", READ_OPAQUE), ("loop", READ_OPAQUE), ("indirect", READ_OPAQUE),
+     ("../docs/a.key", READ_OPAQUE), ("$base/docs/a.key", READ_OPAQUE),
+     ("a.hidden", READ_OPAQUE), ("folder/restricted/doc", READ_OPAQUE), ("folder/sealed.txt", READ_OPAQUE)]
+}
+
+test "a double star without a slash still fences a link target relative to its own root" {
+    let p = Policy { root: ".", deny: ["sealed**"] }
+    assert !public_name(notice_fence(p), "/docs/sealed.txt")
+    assert public_name(notice_fence(p), "/docs/visible.txt")
+}
+
+fn read_refusals(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = notice_fixture(base)?
+    for exists in [false, true] {
+        if exists { std.sys.write_text("${p.root}/.env", MARK)? }
+        for item in notice_cases(base) {
+            let reply = rpc_tool(p, "code_read", "{\"path\":${quoted(item.0)}}")
+            if !reply.contains("\"isError\":true") || !reply.contains("\"text\":${quoted(item.1)}") ||
+               reply.contains(MARK) || reply.contains(base) { return false }
+        }
+    }
+    true
+}
+
+// Count attempts, including failed opens. A refusal after reading is too late.
+priv layer CountOpens(count: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = count.fetch_add(1, .Relaxed)
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn count_read_opens(p: Policy, base: str, count: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    provide { CountOpens(count) } {
+        for item in notice_cases(base) {
+            if !denied(p, Query { op: "read", arg: item.0.clone() }) { return false }
+        }
+        denied(p, Query { op: "read", arg: "local" }) && count.load(.Relaxed) == 0 &&
+            execute(p, Query { op: "read", arg: "plain" })?.contains("inside") && count.load(.Relaxed) > 0
+    }
+}
+
+test "read refusals never open the target" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-open-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        let count = std.sync.Atomic.new(0u64)
+        let p = notice_fixture(base)?
+        std.sys.write_text("${p.root}/plain", "inside")?
+        std.sys.Fs.symlink("plain", "${p.root}/local")?
+        assert count_read_opens(p, base, count)?
+    }
+}
+
+test "read refusals have exact path-free messages and exit 2, even for missing secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-refusal-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        let p = notice_fixture(base)?
+        assert READ_OPAQUE == "bcode: refused (a missing path, a secret name, a link or a path outside root)"
+        assert READ_LINK == "bcode: refused symlink (re-run with the target directory as --repo)"
+        assert READ_OUTSIDE == "bcode: refused path outside root (pass its directory as --repo)"
+        assert READ_MISSING == "bcode: path not found"
+        for exists in [false, true] {
+            if exists { std.sys.write_text("${p.root}/.env", MARK)? }
+            for item in notice_cases(base) {
+                provide { std.sys.Stdio.Capture } {
+                    let total = std.sync.Atomic.new(0u64)
+                    let args: Vec<str> = ["read", item.0.clone(), "--repo", p.root.clone()]
+                    assert run_counted(args, total) == 2
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    assert std.sys.Stdio.Capture.stderr_text()? == "${item.1}\n"
+                    std.sys.Stdio.Capture.clear_stderr()
+                    args.push("--json")
+                    assert run_counted(args, total) == 2
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                    assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"refused\",\"message\":${quoted(item.1)}}\n"
+                }
+            }
+        }
+    }
+}
+
 fn withheld_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     fenced_checkout(root)?
     let p = Policy { root: root.clone() }

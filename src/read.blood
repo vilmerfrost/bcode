@@ -1,0 +1,85 @@
+namespace bcode
+
+const READ_OPAQUE: str = "bcode: refused (a missing path, a secret name, a link or a path outside root)"
+const READ_LINK: str = "bcode: refused symlink (re-run with the target directory as --repo)"
+const READ_OUTSIDE: str = "bcode: refused path outside root (pass its directory as --repo)"
+const READ_MISSING: str = "bcode: path not found"
+
+fn read_notice(message: str) -> bool {
+    message == READ_OPAQUE || message == READ_LINK || message == READ_OUTSIDE || message == READ_MISSING
+}
+
+// A target may belong to a different root. Keep the original denies and
+// also match scoped globs at any boundary. bsafe treats ** as path-wide
+// even in a pattern without a slash. This stricter fence only gates hints.
+priv fn notice_fence(p: Policy) -> bsafe.fence.FencePolicy {
+    let fp = fence(p)
+    for pat in p.deny {
+        if pat.contains("/") || pat.contains("\\") || pat.contains("**") {
+            fp.extra_deny_globs.push("**/$pat")
+        }
+    }
+    move fp
+}
+
+priv fn public_name(fp: bsafe.fence.FencePolicy, path: str) -> bool {
+    path.len() <= 4096 && !path.contains("\\") && bsafe.fence.check_path(fp, path).is_allowed()
+}
+
+// Metadata only. Check each hop before following it, including the suffix
+// below a directory link. A final resolve alone can hide a fenced middle hop.
+priv fn link_notice(fp: bsafe.fence.FencePolicy, original: str) -> str needs { std.sys.Fs } {
+    let path = original.clone()
+    for _ in 0..41 {
+        if !public_name(fp, path) { return READ_OPAQUE }
+        let dir: str = "/"
+        let expanded = false
+        let offset: u64 = 0
+        for part in path.split("/") {
+            offset += part.len() + 1
+            if part == "" || part == "." { continue }
+            if part == ".." { dir = std.path.parent(dir) ?? "/"; continue }
+            let next = if dir == "/" { "/$part" } else { "$dir/$part" }
+            if !bsafe.fence.check_path(fp, next).is_allowed() { return READ_OPAQUE }
+            let st = std.sys.Fs.lstat(next) ?? return READ_OPAQUE
+            if st.kind is .Symlink {
+                let target = std.sys.Fs.read_link(next) ?? return READ_OPAQUE
+                let base = if target.starts_with("/") { target.clone() } else { "$dir/$target" }
+                let tail = path[offset - 1..].clone()
+                path = "$base$tail"
+                expanded = true
+                break
+            }
+            if st.kind is .File && st.nlink != 1 { return READ_OPAQUE }
+            dir = move next
+        }
+        if !expanded {
+            let resolved = std.sys.Fs.resolve(original) ?? return READ_OPAQUE
+            if resolved == dir && public_name(fp, resolved) { return READ_LINK }
+            return READ_OPAQUE
+        }
+    }
+    READ_OPAQUE
+}
+
+// This check can only refuse. The original, unchanged path still has to
+// pass require_path and the pinned reader, including its race checks.
+fn check_read_path(p: Policy, path: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    if !allowed(p, path) {
+        if public_name(notice_fence(p), path) && (path.starts_with("/") || path.split("/").contains("..")) {
+            fail bgit.refused(READ_OUTSIDE)
+        }
+        fail bgit.refused(READ_OPAQUE)
+    }
+    let current = p.root.clone()
+    for part in path.split("/") {
+        current.push("/$part")
+        let st = try { std.sys.Fs.lstat(current)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { fail bgit.refused(READ_MISSING) }
+                fail bgit.refused(READ_OPAQUE)
+            }
+        }
+        if st.kind is .Symlink { fail bgit.refused(link_notice(notice_fence(p), "${p.root}/$path")) }
+    }
+}

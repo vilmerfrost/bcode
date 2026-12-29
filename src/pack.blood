@@ -225,6 +225,7 @@ fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fai
     if q.arg == "" { fail bgit.bad_args("missing argument") }
     if q.op == "git" { return git_answer(p, q)? }
     if q.op == "read" || q.op == "outline" {
+        if q.op == "read" && q.rev == "" { check_read_path(p, q.arg)? }
         let data = source(p, q.arg, q.rev, if q.op == "read" { MAX_READ } else { MAX_FILE })?
         if q.op == "read" { return read_answer(q, data, cap)? }
         return outline_answer(p, q, data, cap)
