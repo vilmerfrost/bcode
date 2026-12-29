@@ -303,7 +303,8 @@ fn agent_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Ta
      ("linked worktree with a fenced name", linked_check("$base/linked")?), ("sliced reads past the scan limit", large_read_check(p)?),
      ("deep tree parity, secrets and budget", deep_tree_check(base)?),
      ("late regex hit and explicit work limit", regex_scale_check("$base/scale")?),
-     ("repeatable glob filters", glob_check("$base/filters")?)]
+     ("repeatable glob filters", glob_check("$base/filters")?),
+     ("whole read pages and oversized UTF-8 lines in CLI and MCP", read_pages_check(p)?)]
 }
 
 test "agent map, search flags and MCP arguments" {

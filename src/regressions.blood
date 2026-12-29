@@ -194,8 +194,64 @@ fn slices_check() -> bool fails { bgit.GitError } {
     let partial = read_answer(q, data, 6)?
     exact.contains(r#""slices":[{"start_line":2,"end_line":2}]"#) && exact.contains("\"truncated\":true") &&
         split.contains(r#""slices":[{"start_line":2,"end_line":3}]"#) &&
-        partial.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
+        partial == split && partial.contains(r#""content":"a\nb\n""#) &&
+        read_answer(q, data, 9)?.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
         read_answer(q, "x\nå", 1)?.contains("\"slices\":[]")
+}
+
+// Exercise CLI parsing and the framed MCP reply against the same pinned file.
+fn read_pages_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let head = "| a | b |\r\n|---|---|\n"
+    let tail = "| å | 水 |\r\n\nend"
+    let data = "$head$tail"
+    std.sys.write_text("${p.root}/table.md", data)?
+    let joined: str = ""
+    let start: u64 = 1
+    for page in [head.clone(), tail.clone()] {
+        let args: Vec<str> = ["read", "table.md", "--start", "$start", "--max-tokens", "26"]
+        let plain = execute(p, options(args)?.q)?
+        args.push("--json")
+        let json = execute(p, options(args)?.q)?
+        let rpc = rpc_tool(p, "code_read", "{\"path\":\"table.md\",\"start_line\":$start,\"max_tokens\":26}")
+        if !rpc.contains(quoted(json)) || !rpc.contains("\"isError\":false") { return false }
+        let v = std.json.Value.parse_bytes(json) ?? return false
+        let content = field(v, "content")
+        if content != page || integer(v, "tokens", 0)? != page.len() || flag(v, "truncated") != (start == 1) { return false }
+        if start == 1 {
+            if !plain.starts_with("$head[truncated:") { return false }
+        } else if plain != tail { return false }
+        let slices = v.get("slices") ?? return false
+        let row = slices.at(0) ?? return false
+        if slices.len() != 1 || integer(row, "start_line", 0)? != start { return false }
+        let last = integer(row, "end_line", 0)?
+        if last != (if start == 1 { 2 } else { 5 }) { return false }
+        start = last + 1
+        joined.push(content)
+    }
+    if joined != data { return false }
+
+    let prefix = "[\"—åäö🙂"
+    let huge = prefix.clone()
+    for _ in 0..4096 { huge.push("🙂—åäö") }
+    huge.push("\"]")
+    std.sys.write_text("${p.root}/min.json", huge)?
+    let cap = prefix.len() + 2
+    let args: Vec<str> = ["read", "min.json", "--max-tokens", "$cap"]
+    let plain = execute(p, options(args)?.q)?
+    args.push("--json")
+    let json = execute(p, options(args)?.q)?
+    let rpc = rpc_tool(p, "code_read", "{\"path\":\"min.json\",\"max_tokens\":$cap}")
+    let v = std.json.Value.parse_bytes(json) ?? return false
+    plain.starts_with("$prefix\n[truncated:") && flag(v, "truncated") && field(v, "content") == prefix &&
+        json.contains("\"slices\":[]") && integer(v, "tokens", 0)? == prefix.len() && rpc.contains(quoted(json))
+}
+
+test "read pages preserve whole lines and oversized UTF-8 prefixes across CLI and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-pages-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert read_pages_check(Policy { root: canonical(dir.path())? })?
+    }
 }
 
 fn python_check() -> bool {

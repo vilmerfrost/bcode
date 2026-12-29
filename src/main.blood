@@ -1,6 +1,6 @@
 namespace bcode
 
-const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.5.3).
+const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.5.4).
   bcode tree --depth 2
   bcode search main --repo . --glob '*.blood' --json
   bcode search -i -C 2 'todo' -g '*.vue' -g '*.ts'
@@ -19,6 +19,8 @@ Usage: bcode COMMAND [OPTIONS]
   torture-check --all
 Repeat -g or --glob on search, tree, glob or pack. Any include matches. ! excludes.
 Options: --repo DIR --json --config FILE --max-tokens N
+Read stops at a whole line. Resume with --start one past the last JSON slice end_line.
+If the first line is too long, read returns a UTF-8 prefix. Retry with a larger byte budget.
 bcode tree --help and bcode search --help explain their flags.
 Use the checkout directly. In managed repos follow the local read policy.
 Exit 0 success, 1 failed torture check, 2 usage or repository error, 3 I/O.
@@ -204,7 +206,7 @@ fn disabled_exit(op: str) -> u8 { if op == "torture-check" { 78 } else { 0 } }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys } fails { bgit.GitError, std.sys.IoError } {
     if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("bcode 2.5.3\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("bcode 2.5.4\n")?; return 0 }
     if wants_help(args) { std.sys.Stdio.write_out(help_text(args[0]))?; return 0 }
     let o = options(args)?
     let off = (std.os.env("BCODE_OFF") ?? "") == "1"
@@ -220,7 +222,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
     if o.q.op == "mcp" { serve(p, false)?; return 0 }
     let body = execute(p, o.q)?
     std.sys.Stdio.write_out(body)?
-    if !body.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+    if (o.q.op != "read" || o.q.json) && !body.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
     0
 }
 

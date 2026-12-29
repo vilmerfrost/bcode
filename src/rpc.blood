@@ -163,7 +163,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) ->
         let requested = field(params, "protocolVersion")
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
-        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.3\"}}"
+        result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"2.5.4\"}}"
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {

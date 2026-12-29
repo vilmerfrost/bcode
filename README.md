@@ -1,4 +1,4 @@
-# bcode v2.5.3
+# bcode v2.5.4
 
 ## Quick start for agents
 
@@ -62,7 +62,11 @@ blood build --release -o ./bcode
 ./bcode git --repo . diff HEAD -- src/main.blood
 ```
 
-The repository defaults to the current directory. Use paths relative to its root. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. The JSON `slices` array covers only the lines returned. A partial line counts if at least one full character fits. Line endings are normalized to LF. `read` accepts files up to 32 MiB, so a slice of a long log or list works. The output stays within the token ceiling. Search, pack and outline take files up to 2 MiB. Invalid UTF-8 and NUL bytes are refused for text operations. A scan skips files that it cannot read or that are too large.
+The repository defaults to the current directory. Use paths relative to its root. Reads use inclusive, one-based lines and accept up to 64 comma-separated ranges. `read` accepts files up to 32 MiB, so a slice of a long log or list works. The output stays within the token ceiling. Search, pack and outline take files up to 2 MiB. Invalid UTF-8 and NUL bytes are refused for text operations. A scan skips files that it cannot read or that are too large.
+
+`read` and MCP `code_read` preserve line endings and stop at the last complete line that fits the byte budget. For a truncated range, resume with `--start` or `start_line` set to the last `slices` entry’s `end_line` plus one. Concatenate the JSON `content` strings directly. Text mode puts a truncation notice on its own line. A complete final line keeps its original ending, even when it has no newline.
+
+If the first requested line alone exceeds the budget, the result contains the longest UTF-8 prefix that fits. JSON reports `truncated: true` and `slices: []` because no line is complete. Retry the same line with a larger budget. A budget smaller than the first character yields an empty prefix.
 
 `tree [PATH]` lists 4 levels and 200 entries by default. Change them with `--depth N` and `--max-entries N`. The heading gives files, folders and estimated tokens for everything below `PATH`, also past the listed levels. Binary files, and files over 2 MiB, show a size in place of lines. Folders that stand folded are not walked and not counted. `--all` walks them and lists ignored files. JSON has `entries` with `path`, `kind`, and `files` or `lines` and `bytes`, then `count`, `total`, `files`, `dirs`, `collapsed`, `estimated_tokens` and `truncated`. `lines` is null for a file whose lines were not counted.
 
@@ -136,7 +140,7 @@ blood build --release -o ./bcode
 bsynth scan --repo . --json
 ```
 
-`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 31/31 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, a late match after 9 MiB, explicit exhaustion, repeated globs, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing and discovery headroom. The discovery response must fit in 2400 bytes including the newline (2293 bytes of JSON plus one newline, 2294 bytes total). Fixtures construct Git objects and the index in process.
+`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all tests, 32/32 torture checks and zero hazards. The native checks cover parent swaps, traversal, case variants, Git pointers, corrupt input, live moves, deep trees, secret suffixes, policy parity, escaping object stores, hostile regexes, a late match after 9 MiB, explicit exhaustion, repeated globs, twelve parallel readers, deleted historical files, MCP discovery and refusal, fenced changes, root grants, argument validation, clipped slices, byte-for-byte read continuation, oversized UTF-8 lines, disabled checks, conditional Python declarations, tree folding and limits, search context at every budget, case folding, usage errors that name the flag, linked worktrees, reads past the scan limit, and deep tree parity, secret fencing and discovery headroom. The discovery response must fit in 2400 bytes including the newline (2293 bytes of JSON plus one newline, 2294 bytes total). Fixtures construct Git objects and the index in process.
 
 [MIT license](LICENSE)
 
