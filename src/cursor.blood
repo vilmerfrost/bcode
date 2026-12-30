@@ -1,0 +1,83 @@
+namespace bcode
+
+// The pages of search and glob. A cursor names the last row of a page by path and line, and the next page starts with the
+// first row behind it. It is a place in the sorted listing and no offset, so a file that comes or goes between two pages
+// neither repeats nor hides another one. The path in a cursor is only compared with paths that passed the fence. It is
+// never opened, so a made-up cursor can skip rows and never add one.
+
+/// Every row of the file is done. No file of a scan has that many lines.
+const WHOLE: u64 = 4294967295
+
+const CURSOR_HEAD: str = "c1."
+/// Room for a path of 4096 bytes.
+const CURSOR_MAX: u64 = 8192
+/// Bytes of a digest in a cursor. They catch damage and mix-ups. They are no signature.
+const CURSOR_SUM: u64 = 8
+
+const CURSOR_BAD: str = "invalid cursor. Pass next_cursor of the last page unchanged"
+const CURSOR_OTHER: str = "cursor of another request. Repeat the root, pattern, globs, paths, flags and revision of the first page"
+const PAGE_EMPTY: str = "the output budget holds no row. Raise max-tokens"
+
+/// The place behind which a page starts. No path means the top.
+struct Cursor { path: str = "", line: u64 = 0 }
+
+/// How many lines of `path` the pages before have covered.
+fn Cursor.done(c: Cursor, path: str) -> u64 {
+    if c.path == "" { return 0 }
+    match path.cmp(c.path) { .Less => WHOLE, .Equal => c.line, .Greater => 0 }
+}
+
+/// The length goes first, so two lists of parts never give the same bytes.
+priv fn put_part(mut out: std.bytes.Bytes, part: str) {
+    out.push_u64_le(part.len())
+    out.push_str(part)
+}
+
+priv fn put_list(mut out: std.bytes.Bytes, list: Vec<str>) {
+    out.push_u64_le(list.len())
+    for part in list { put_part(mut out, part) }
+}
+
+/// What has to stay the same from page to page. Limits, budget, context and output format may change.
+/// `q.rev` holds the resolved commit here, so a branch that moves ends the pages in place of mixing two trees.
+priv fn request_sum(p: Policy, q: Query, scopes: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_part(mut out, q.op)
+    put_part(mut out, p.root)
+    put_part(mut out, q.arg)
+    put_part(mut out, q.rev)
+    put_list(mut out, q.globs)
+    put_list(mut out, scopes)
+    for on in [q.regex, q.ignore_case, q.files_only] { out.push_byte(if on { 1 } else { 0 }) }
+    std.hash.blake3(out)[..CURSOR_SUM].to_vec()
+}
+
+fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(request_sum(p, q, scopes))
+    raw.push_u32_le(std.num.min(last.line, WHOLE).to_u32())
+    raw.push_str(last.path)
+    let sum = std.hash.blake3(raw)
+    raw.push_bytes(sum[..CURSOR_SUM])
+    "$CURSOR_HEAD${std.enc.base64_str(raw, .UrlNoPad)}"
+}
+
+/// The strict decoder takes one spelling per value: no padding, no space and no spare bits.
+fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError } {
+    if q.cursor == "" { return Cursor {} }
+    if !q.cursor.starts_with(CURSOR_HEAD) || q.cursor.len() > CURSOR_MAX { fail bgit.bad_args(CURSOR_BAD) }
+    let raw = std.enc.base64_decode_vec_with(q.cursor[CURSOR_HEAD.len()..], .UrlNoPad, .Strict) ?? fail bgit.bad_args(CURSOR_BAD)
+    let head = CURSOR_SUM + 4
+    if raw.len() <= head + CURSOR_SUM { fail bgit.bad_args(CURSOR_BAD) }
+    let end = raw.len() - CURSOR_SUM
+    let sum = std.hash.blake3(raw[..end])
+    if raw[end..] != sum[..CURSOR_SUM] { fail bgit.bad_args(CURSOR_BAD) }
+    if raw[..CURSOR_SUM] != request_sum(p, q, scopes) { fail bgit.bad_args(CURSOR_OTHER) }
+    let line = std.bytes.load_u32_le(raw, CURSOR_SUM).to_u64()
+    let path = std.bytes.to_str(raw[head..end]) ?? fail bgit.bad_args(CURSOR_BAD)
+    if line == 0 { fail bgit.bad_args(CURSOR_BAD) }
+    Cursor { path, line }
+}
+
+/// Fixed texts without a path or a value of the caller. JSON errors may carry them.
+fn cursor_notice(message: str) -> bool { message == CURSOR_BAD || message == CURSOR_OTHER || message == PAGE_EMPTY }

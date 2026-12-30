@@ -11,6 +11,8 @@ struct Query {
     /// More than one thing to read. Empty for a plain read of `arg`.
     targets: Vec<Target> = []
     stats: bool = false
+    /// `next_cursor` of the page before, for `search` and `glob`.
+    cursor: str = ""
     regex: bool = false
     files_only: bool = false
     ignore_case: bool = false

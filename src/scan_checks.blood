@@ -19,7 +19,9 @@ fn scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { b
     let result = execute(p, q)?
     if !result.contains(r#""matches":["src/100","src/101","src/102"],"count":3,"total":270,"total_is_partial":true,"skipped_files":2"#) || !result.contains("\"truncated\":true") { return false }
     q.regex = true
-    if execute(p, q)? != result { return false }
+    // The cursor names the kind of pattern, so only the text before it is the same.
+    let end = result.find(",\"next_cursor\":\"c1.") ?? return false
+    if !execute(p, q)?.starts_with(result[..end]) { return false }
     q.globs = ["/src/**"]
     q.arg = MARK
     let clean = execute(p, q)?

@@ -1,0 +1,309 @@
+namespace bcode
+
+// The pages of search and glob from the first to the last, through the CLI options and through MCP. Each check runs as a
+// test and as a torture check.
+
+const PAGED_FOLDERS: u64 = 30
+const PAGED_FILES: u64 = 1500
+
+/// `write_text` flushes each file and its folder to the disk. Thousands of files that live for seconds do not need that.
+priv fn put_quick(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let written = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
+
+/// 1500 public files, with ignored files and secrets between them. The paths come back in the order of a listing.
+priv fn paged_fixture(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want: Vec<str> = []
+    for d in 0..PAGED_FOLDERS {
+        std.sys.Fs.make_dir_all("$root/pkg$d/deep")?
+        for i in 0..PAGED_FILES / PAGED_FOLDERS {
+            let path = if i % 2 == 0 { "pkg$d/deep/f$i.txt" } else { "pkg$d/f$i.txt" }
+            put_quick("$root/$path", "alpha\nhit $i\nomega\n")?
+            want.push(move path)
+        }
+        for secret in [".env", "deep/id_rsa", "server.pem", "skip.log"] { put_quick("$root/pkg$d/$secret", "hit $MARK\n")? }
+    }
+    std.sys.write_text("$root/.gitignore", "*.log\n")?
+    want.sort()
+    move want
+}
+
+/// The JSON that an MCP tool put in its text block, or null after an error.
+priv fn tool_json(reply: str) -> std.json.Value {
+    let v = std.json.Value.parse_bytes(reply) ?? return std.json.Value.Null
+    let result = v.get("result") ?? return std.json.Value.Null
+    if flag(result, "isError") { return std.json.Value.Null }
+    std.json.Value.parse_bytes(field(item(result, "content", 0), "text")) ?? std.json.Value.Null
+}
+
+/// Add one page to `rows` and set `cursor` to the next one. False when the page contradicts itself.
+priv fn take_page(v: std.json.Value, key: str, total: u64, mut rows: Vec<str>, mut cursor: str) -> bool {
+    let list = v.get(key) ?? return false
+    if count_of(v, "returned") != list.len() || count_of(v, "count") != list.len() || count_of(v, "total") != total { return false }
+    for i in 0..list.len() {
+        let row = item(v, key, i)
+        rows.push(if row.is_str() { row.as_str() ?? "" } else { "${field(row, "path")}:${count_of(row, "line")}" })
+    }
+    let next = v.get("next_cursor") ?? return false
+    cursor = field(v, "next_cursor")
+    if next.is_null() { return true }
+    cursor != "" && list.len() > 0 && flag(v, "truncated")
+}
+
+/// All rows of a CLI request, page by page. A page that contradicts itself gives an empty answer.
+priv fn cli_pages(p: Policy, args: Vec<str>, key: str, total: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let rows: Vec<str> = []
+    let cursor: str = ""
+    while rows.len() <= total {
+        let words = args.clone()
+        words.push("--json")
+        if cursor != "" { words.push("--cursor"); words.push(cursor.clone()) }
+        if !take_page(json_of(p, words)?, key, total, mut rows, mut cursor) { return [] }
+        if cursor == "" { return rows }
+    }
+    []
+}
+
+/// The same through MCP. `fields` holds the arguments without the braces.
+priv fn rpc_pages(p: Policy, tool: str, fields: str, key: str, total: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let rows: Vec<str> = []
+    let cursor: str = "null"
+    while rows.len() <= total {
+        let next: str = ""
+        if !take_page(tool_json(rpc_tool(p, tool, "{$fields,\"cursor\":$cursor}")), key, total, mut rows, mut next) { return [] }
+        if next == "" { return rows }
+        cursor = quoted(next)
+    }
+    []
+}
+
+fn cursor_glob_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let want = paged_fixture(root)?
+    let p = Policy { root: root.clone() }
+    if want.len() != PAGED_FILES { return false }
+    // Equal lists in order: no file twice, none missing, no secret and no ignored file.
+    for budget in ["8192", "300"] {
+        if cli_pages(p, ["glob", "*.txt", "--max-tokens", budget.clone()], "files", PAGED_FILES)? != want { return false }
+        if rpc_pages(p, "code_glob", "\"pattern\":\"*.txt\",\"max_tokens\":$budget", "files", PAGED_FILES) != want { return false }
+    }
+    let every: Vec<str> = [".gitignore"]
+    for path in want { every.push(path.clone()) }
+    cli_pages(p, ["glob", "*"], "files", PAGED_FILES + 1)? == every
+}
+
+fn cursor_search_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let want = paged_fixture(root)?
+    let p = Policy { root: root.clone() }
+    // Every page reads all files for the total, so large pages keep the number of reads down.
+    let large = Policy { root: root.clone(), budget: 131072 }
+    if cli_pages(large, ["search", "hit", "-l", "-m", "397"], "matches", PAGED_FILES)? != want { return false }
+    let lines = ["$path:2" for path in want]
+    let forms: Vec<Vec<str>> = [["search", "hit", "-m", "400"], ["search", "hit", "-C", "1", "-m", "501"], ["search", "HIT [0-9]+", "--regex", "-i", "-m", "600"]]
+    for args in forms { if cli_pages(large, args, "matches", PAGED_FILES)? != lines { return false } }
+    // One folder has pages of its own, and the spelling of its path does not matter.
+    let first = json_of(p, ["search", "hit", "pkg3", "-l", "-m", "10", "--json"])?
+    let rest = json_of(p, ["search", "hit", "./pkg3/", "-l", "--json", "--cursor", field(first, "next_cursor")])?
+    if count_of(first, "returned") != 10 || count_of(rest, "returned") != 40 || count_of(rest, "total") != 50 || field(rest, "next_cursor") != "" { return false }
+    // Text output names the same cursor as JSON.
+    let text = execute(p, options(["search", "hit", "-l", "-m", "10", "pkg3"])?.q)?
+    text.ends_with(" Next page: --cursor ${field(first, "next_cursor")}]")
+}
+
+/// The same files through MCP, with the default budget for the lines.
+fn cursor_search_rpc_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let want = paged_fixture(root)?
+    let p = Policy { root: root.clone() }
+    rpc_pages(p, "code_search", "\"pattern\":\"hit\",\"files_only\":true,\"max_matches\":400", "matches", PAGED_FILES) == want &&
+        rpc_pages(p, "code_search", "\"pattern\":\"hit\",\"max_matches\":250", "matches", PAGED_FILES) == ["$path:2" for path in want]
+}
+
+/// Many rows in one file: past the hits that one file keeps, with long lines and with text that JSON makes six times as long.
+fn cursor_lines_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let p = Policy { root: root.clone() }
+    let data: str = ""
+    let want: Vec<str> = []
+    let wide: str = ""
+    for _ in 0..700 { wide.push("\u{1}\"é") }
+    for i in 1u64..901 {
+        if i % 3 == 0 { data.push("nothing\n"); continue }
+        data.push(if i % 50 == 1 { "$wide hit $wide\n" } else { "hit $i\n" })
+        want.push("a.txt:$i")
+    }
+    std.sys.write_text("$root/a.txt", data)?
+    std.sys.write_text("$root/b.txt", "hit")?
+    want.push("b.txt:1")
+    let total = want.len()
+    let forms: Vec<Vec<str>> = [["search", "hit"], ["search", "hit", "-m", "7"], ["search", "hit", "--max-tokens", "150"], ["search", "hit", "-m", "80", "-C", "2"], ["search", "hit", "-C", "3", "--max-tokens", "200"], ["search", "^.*hit", "--regex", "-m", "33"]]
+    for args in forms { if cli_pages(p, args, "matches", total)? != want { return false } }
+    // A budget without room for one row is an error and not an endless or an empty page.
+    let tight: Vec<Vec<str>> = [["search", "hit", "--max-tokens", "9"], ["glob", "*", "--max-tokens", "4"]]
+    for args in tight { if page_error(p, args) != PAGE_EMPTY { return false } }
+    // The end of a request, and a request without an answer, have no next page.
+    let none = execute(p, options(["search", "absent", "--json"])?.q)?
+    none.contains(r#""total":0,"total_is_partial":false,"returned":0,"#) && none.ends_with(r#""truncated":false,"next_cursor":null}"#)
+}
+
+priv fn page_error(p: Policy, args: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { let _ = execute(p, options(args)?.q)?; "" } catch { bgit.GitError { code, message } => if code is .BadArgs { message.clone() } else { "" } }
+}
+
+/// Files come and go between two pages. The ones that stay are shown once.
+priv fn moving_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let first = json_of(p, ["glob", "*.txt", "--max-tokens", "20", "--json"])?
+    if count_of(first, "returned") != 2 { return false }
+    let words: Vec<str> = ["glob", "*.txt", "--json", "--cursor", field(first, "next_cursor")]
+    // The last row of the page goes, and one file comes on each side of its place.
+    std.sys.Fs.remove("${p.root}/b.txt")?
+    std.sys.write_text("${p.root}/a0.txt", "x")?
+    std.sys.write_text("${p.root}/bb.txt", "x")?
+    let v = json_of(p, words)?
+    count_of(v, "total") == 5 && std.json.encode(v.get("files") ?? return false) == r#"["bb.txt","c.txt","d.txt"]"#
+}
+
+fn cursor_refusal_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/other")?
+    for name in ["a", "b", "c", "d"] { std.sys.write_text("$root/$name.txt", "hit\n")? }
+    std.sys.write_text("$root/.env", "hit $MARK\n")?
+    std.sys.write_text("$root/bad.pem", "hit $MARK\n")?
+    let p = Policy { root: root.clone() }
+    let page = json_of(p, ["search", "hit", "-m", "1", "--json"])?
+    let token = field(page, "next_cursor")
+    if token == "" || page_error(p, ["search", "hit", "--cursor", token.clone()]) != "" { return false }
+    // Every single changed, lost or added character counts.
+    let broken: Vec<str> = ["", "c1.", "c2.${token[3..]}", "$token=", "$token ", " $token", "$token\n", "${token}A", "${token}AAAA", token[1..].clone(), token[..token.len() - 1].clone(), "é", "null", "../.env"]
+    for i in 0..token.len() { broken.push("${token[..i]}${if token.byte(i) == 'A' { "B" } else { "A" }}${token[i + 1..]}") }
+    let long: str = "c1."
+    for _ in 0..CURSOR_MAX { long.push("A") }
+    broken.push(move long)
+    for bad in broken {
+        let q = Query { op: "search", arg: "hit", cursor: bad.clone() }
+        let why = try { let _ = execute(p, q)?; "" } catch { bgit.GitError { message, .. } => message.clone() }
+        if bad != "" && why != CURSOR_BAD { return false }
+        let reply = rpc_tool(p, "code_search", "{\"pattern\":\"hit\",\"cursor\":${quoted(bad)}}")
+        if !reply.contains("\"isError\":true") || !reply.contains("\"text\":\"bad_args: $CURSOR_BAD\"") { return false }
+    }
+    // A cursor belongs to one request, but its limit, budget, context and format may change.
+    for tail in [["-m", "2"], ["--max-tokens", "400"], ["-C", "2"]] {
+        if page_error(p, ["search", "hit", "--cursor", token.clone(), tail[0].clone(), tail[1].clone()]) != "" { return false }
+    }
+    let mixed: Vec<Vec<str>> = [["search", "hi"], ["search", "hit", "-l"], ["search", "hit", "-i"], ["search", "hit", "--regex"], ["search", "hit", "-g", "*.txt"], ["search", "hit", "a.txt"], ["glob", "hit"]]
+    for args in mixed {
+        let words = args.clone()
+        words.push("--cursor")
+        words.push(token.clone())
+        if page_error(p, words) != CURSOR_OTHER { return false }
+    }
+    if page_error(Policy { root: "$root/other" }, ["search", "hit", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
+    if page_error(p, ["glob", "*", "--stats", "--cursor", token.clone()]) != "use stats or cursor, never both" { return false }
+    for op in ["tree", "read", "outline", "pack", "git"] { if !complaint([op.clone(), "--cursor", token.clone()]).contains("unknown flag --cursor") { return false } }
+    if !bad_request(p, "code_glob", r#"{"pattern":"*","cursor":7}"#) || !bad_request(p, "code_pack", r#"{"task":"hit","cursor":"x"}"#) { return false }
+    // The sums are no signature. A cursor made up around a secret still shows only what the fence lets through.
+    for place in [".env", "bad.pem", "../../etc/passwd", "a"] {
+        let q = Query { op: "search", arg: "hit" }
+        q.cursor = next_cursor(p, q, [], Cursor { path: place.clone(), line: 1 })
+        let body = execute(p, q)?
+        if body.contains(MARK) || body.contains(".env") || body.contains("bad.pem") || !body.contains("d.txt") || !body.contains("\"total\":4,") { return false }
+    }
+    moving_check(p)?
+}
+
+/// The pages of a commit. They end with an error when the branch moves, and go on when the commit is named.
+fn cursor_ref_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    let file = put_object(root, "blob", "hit\nhit\n")?
+    let tree = std.bytes.Bytes.new()
+    for name in ["a.txt", "b.txt", "bad.pem", "c.txt"] { tree.push_bytes(one_entry("100644", name, file)) }
+    commit_tree(root, tree)?
+    let p = Policy { root: root.clone() }
+    let want: Vec<str> = ["a.txt:1", "a.txt:2", "b.txt:1", "b.txt:2", "c.txt:1", "c.txt:2"]
+    for limit in ["1", "3", "5"] { if cli_pages(p, ["search", "hit", "--ref", "HEAD", "-m", limit.clone()], "matches", 6)? != want { return false } }
+    let first = json_of(p, ["search", "hit", "--ref", "HEAD", "-m", "3", "--json"])?
+    let words: Vec<str> = ["search", "hit", "--ref", "HEAD", "--cursor", field(first, "next_cursor")]
+    if page_error(p, ["search", "hit", "--cursor", field(first, "next_cursor")]) != CURSOR_OTHER || page_error(p, words) != "" { return false }
+    tree.push_bytes(one_entry("100644", "d.txt", file))
+    commit_tree(root, tree)?
+    page_error(p, words) == CURSOR_OTHER
+}
+
+/// Each check gets its own folder.
+fn cursor_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let at = "$base/cursor"
+    [("1500 files in glob pages, each once, in CLI and MCP", cursor_glob_check("$at/glob")?),
+     ("1500 files in CLI search pages, each once", cursor_search_check("$at/search")?),
+     ("1500 files in MCP search pages, each once", cursor_search_rpc_check("$at/rpc")?),
+     ("pages within one file at small budgets", cursor_lines_check("$at/lines")?),
+     ("broken, mixed and made-up cursors", cursor_refusal_check("$at/refusals")?),
+     ("pages of a commit", cursor_ref_check("$at/ref")?)]
+}
+
+test "cursor pages of glob hold 1500 files once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-glob-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_glob_check(canonical(dir.path())?)?
+    }
+}
+
+test "cursor pages of search hold 1500 files once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-search-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_search_check(canonical(dir.path())?)?
+    }
+}
+
+test "cursor pages of MCP search hold 1500 files once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-rpc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_search_rpc_check(canonical(dir.path())?)?
+    }
+}
+
+test "cursor pages go on within one file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-lines-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_lines_check(canonical(dir.path())?)?
+    }
+}
+
+test "cursor refusals and files that come and go" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-refusals-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_refusal_check(canonical(dir.path())?)?
+    }
+}
+
+test "cursor pages of a commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-ref-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert cursor_ref_check(canonical(dir.path())?)?
+    }
+}
+
+test "a broken cursor exits 2 with a clean stdout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-cursor-exit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())?
+        std.sys.write_text("$root/a.txt", "good\n")?
+        for op in ["search", "glob"] {
+            for value in ["c1.AAAA", "junk"] {
+                provide { std.sys.Stdio.Capture } {
+                    let bytes = std.sync.Atomic.new(0u64)
+                    assert run_counted([op.clone(), "good", "--repo", root.clone(), "--cursor", value.clone()], bytes) == 2
+                    assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.starts_with("$CURSOR_BAD\nUsage: bcode $op ")
+                    assert run_counted([op.clone(), "good", "--repo", root.clone(), "--json", "--cursor", value.clone()], bytes) == 2
+                    assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"bad_args\",\"message\":\"$CURSOR_BAD\"}\n"
+                }
+            }
+        }
+    }
+}

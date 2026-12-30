@@ -147,8 +147,8 @@ priv fn next_place(f: Finder, data: str, at: u64) -> Option<u64> {
 @derive(Copy)
 struct Hit { line: u64, at: u64, from: u64 = 0, to: u64 = 0 }
 
-/// `hits` holds the first ones only. `total` counts all.
-struct Found { hits: Vec<Hit> = [], total: u64 = 0 }
+/// `hits` holds the first ones behind the cursor only. `total` counts all, and `before` those up to the cursor.
+struct Found { hits: Vec<Hit> = [], total: u64 = 0, before: u64 = 0 }
 
 /// What one more line costs the shared regex budget. Files run side by side, so every worker adds to one counter. The
 /// sum does not depend on their order, and neither does the verdict.
@@ -163,8 +163,9 @@ priv fn charge(f: Finder, q: Query, line: u64, limit: u64, spent: std.sync.Atomi
 }
 
 /// The matching lines of one file. With `files_only` the first one ends the scan. A spent budget ends it too, and the
-/// caller has to look at `spent`, because then the answer is not complete.
-fn find_lines(q: Query, f: Finder, data: str, limit: u64, spent: std.sync.Atomic<u64>) -> Found {
+/// caller has to look at `spent`, because then the answer is not complete. The pages before have shown the first `done`
+/// lines of the file, so a match on them only counts.
+fn find_lines(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.sync.Atomic<u64>) -> Found {
     let out = Found {}
     // A few more than the limit, for rows that turn out too long to show.
     let keep = if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
@@ -197,38 +198,50 @@ fn find_lines(q: Query, f: Finder, data: str, limit: u64, spent: std.sync.Atomic
             column = place - start
         }
         out.total += 1
-        if out.hits.len() < keep { out.hits.push(Hit { line: if jump { n } else { n - 1 }, at: column, from: start, to: end }) }
+        let line = if jump { n } else { n - 1 }
+        if line <= done { out.before += 1 } else if out.hits.len() < keep { out.hits.push(Hit { line, at: column, from: start, to: end }) }
         if q.files_only { break }
     }
     move out
 }
 
 /// Turn the lines of one file into rows. Files come here in path order, so the limits cut the same rows on every run.
+/// The first row that does not fit ends the page. A later one never slips in before it, or the cursor would skip it.
 fn emit_lines(q: Query, path: str, data: str, found: Found, mut rows: Rows, cap: u64) {
-    if found.total == 0 { return }
     rows.total += found.total
-    if rows.items.len() >= q.limit || rows.used >= cap { rows.cut = true; return }
-    if q.files_only { let _ = rows.add(if q.json { quoted(path) } else { path.clone() }, cap); return }
-    if q.before + q.after > 0 {
-        let room = std.num.min(q.limit - rows.items.len(), found.hits.len())
-        if found.total > room { rows.cut = true }
-        context_rows(q, path, data, found.hits[..room].to_vec(), mut rows, cap)
+    let open = found.total - found.before
+    if open == 0 || rows.more { return }
+    if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); return }
+    if q.files_only {
+        if rows.add(if q.json { quoted(path) } else { path.clone() }, cap) { rows.last = Cursor { path: path.clone(), line: WHOLE } } else { rows.close() }
         return
     }
-    if found.total > found.hits.len() { rows.cut = true }
-    for h in found.hits {
-        if rows.items.len() >= q.limit || rows.used >= cap { rows.cut = true; break }
-        let line: view str = data[h.from..h.to]
-        let text = shorten(line, h.at, text_window(path, q.json, cap - rows.used), mut rows)
-        let row = if q.json { "{\"path\":${quoted(path)},\"line\":${h.line},\"text\":${quoted(text)}}" } else { "$path:${h.line}:$text" }
-        let _ = rows.add(move row, cap)
+    if q.before + q.after > 0 {
+        let room = std.num.min(q.limit - rows.items.len(), found.hits.len())
+        context_rows(q, path, data, found.hits[..room].to_vec(), mut rows, cap)
+        if open > room { rows.close() }
+        return
     }
+    for h in found.hits {
+        if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); return }
+        let line: view str = data[h.from..h.to]
+        let window = text_window(path, q.json, cap - rows.used)
+        let placed = for part in [1u64, ESCAPE_GROWTH] {
+            if part > 1 && !rows.items.is_empty() { break false }
+            let text = shorten(line, h.at, window / part, mut rows)
+            let row = if q.json { "{\"path\":${quoted(path)},\"line\":${h.line},\"text\":${quoted(text)}}" } else { "$path:${h.line}:$text" }
+            if rows.add(move row, cap) { break true }
+        } else { false }
+        if !placed { rows.close(); return }
+        rows.last = Cursor { path: path.clone(), line: h.line }
+    }
+    if open > found.hits.len() { rows.close() }
 }
 
 /// Search one file. The scans run `find_lines` in workers and `emit_lines` in order.
 fn search_file(q: Query, path: str, data: str, f: Finder, mut rows: Rows, cap: u64, mut fuel: u64) fails { bgit.GitError } {
     let spent = std.sync.Atomic.new(0u64)
-    let found = find_lines(q, f, data, fuel, spent)
+    let found = find_lines(q, f, data, 0, fuel, spent)
     let used = spent.load(.Relaxed)
     if used > fuel { fuel = 0; fail bgit.bad_args(REGEX_LIMIT_MESSAGE) }
     fuel -= used
@@ -238,7 +251,7 @@ fn search_file(q: Query, path: str, data: str, f: Finder, mut rows: Rows, cap: u
 /// The rule that the prefilter has to keep: the same lines as the regex alone.
 priv fn lines_of(q: Query, f: Finder, data: str) -> Vec<(u64, u64)> {
     let spent = std.sync.Atomic.new(0u64)
-    [(h.line, h.at) for h in find_lines(q, f, data, std.u64.MAX, spent).hits]
+    [(h.line, h.at) for h in find_lines(q, f, data, 0, std.u64.MAX, spent).hits]
 }
 
 const REGEX_CASES: [str; 34] = [

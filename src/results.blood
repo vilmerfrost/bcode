@@ -80,7 +80,24 @@ fn read_answer(q: Query, extra: str, data: str, cap: u64) -> str fails { bgit.Gi
     move body
 }
 
-struct Rows { skipped: u64 = 0, items: Vec<str> = [], used: u64 = 0, cut: bool = false, total: u64 = 0, windowed: bool = false }
+/// `cut` says that something is missing, also a part of a long line. `more` says that rows are left for another page.
+/// `last` is the place of the last row, and `next` the cursor behind it.
+struct Rows {
+    skipped: u64 = 0
+    items: Vec<str> = []
+    used: u64 = 0
+    cut: bool = false
+    total: u64 = 0
+    windowed: bool = false
+    more: bool = false
+    last: Cursor = Cursor {}
+    next: str = ""
+}
+
+fn Rows.close(mut rows: Rows) {
+    rows.cut = true
+    rows.more = true
+}
 
 fn Rows.add(mut rows: Rows, move row: str, cap: u64) -> bool {
     let extra: u64 = if rows.items.len() > 0 { 1 } else { 0 }
@@ -91,18 +108,24 @@ fn Rows.add(mut rows: Rows, move row: str, cap: u64) -> bool {
 }
 
 fn Rows.result(rows: Rows, key: str, json: bool) -> str {
+    let shown = rows.items.len()
     if !json {
         let body = std.text.join(rows.items, "\n")
         if !rows.cut { return body }
+        let next = if rows.next == "" { "" } else { " Next page: --cursor ${rows.next}" }
         if key == "matches" {
             let why = if rows.windowed { "long lines shortened or output capped" } else { "match or output limit" }
-            return "$body\n[truncated: ${rows.items.len()} shown of ${rows.total} matched ($why). Narrow with --glob GLOB or adjust --max-tokens N and --max-matches N.]"
+            return "$body\n[truncated: $shown shown of ${rows.total} matched ($why). Narrow with --glob GLOB or adjust --max-tokens N and --max-matches N.$next]"
         }
-        return "$body\n[truncated: ${rows.items.len()} $key shown within the output budget. Use --max-tokens N or narrow the request.]"
+        return "$body\n[truncated: $shown $key shown within the output budget. Use --max-tokens N or narrow the request.$next]"
     }
     let skipped = if rows.skipped > 0 { "\"skipped_files\":${rows.skipped}," } else { "" }
-    let total = if key == "matches" { "\"total\":${rows.total},\"total_is_partial\":${rows.skipped > 0},$skipped" } else { "" }
-    "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":${rows.items.len()},${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}}"
+    let partial = if key == "matches" { "\"total_is_partial\":${rows.skipped > 0},$skipped" } else { "" }
+    // Search and glob have pages. Outline has its own way to go on.
+    let paged = key == "matches" || key == "files"
+    let total = if paged { "\"total\":${rows.total},${partial}\"returned\":$shown," } else { "" }
+    let next = if !paged { "" } else if rows.next == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(rows.next)}" }
+    "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":$shown,${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}$next}"
 }
 
 // A bounded declaration header, without a same-line function body.
@@ -178,6 +201,9 @@ fn literal(s: str) -> str {
     bcode.util.text(out)
 }
 
+/// One byte of text takes up to six in JSON, as in \u0001. A line cut to a sixth of its room always fits.
+const ESCAPE_GROWTH: u64 = 6
+
 // A UTF-8 window around the byte `hit` of a long line, else the whole line.
 fn shorten(line: view str, hit: u64, window: u64, mut rows: Rows) -> str {
     if line.len() <= window { return line.to_owned() }
@@ -210,14 +236,17 @@ fn neighbours(lines: [view str], lo: u64, hi: u64, path: str, json: bool, room: 
 }
 
 // One row per match with the lines around it. Text follows ripgrep: `path:12:` marks a match, `path-11-` a
-// line near it, `--` a gap, and no line is printed twice. JSON rows stand on their own. A block that does
-// not fit keeps its match and gives up its context.
+// line near it, `--` a gap, and no line is printed twice on a page. JSON rows stand on their own. A block that does
+// not fit keeps its match and gives up its context. A match that does not fit even then ends the page.
 fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, cap: u64) {
     let lines = std.text.lines_views(data)
     let printed: u64 = 0
     for k in 0..hits.len() {
         let n = hits[k].line
-        for wide in [true, false] {
+        let placed = for attempt in 0u64..3 {
+            // Only an empty page cuts the text further, because the next page has no more room.
+            if attempt == 2 && !rows.items.is_empty() { break false }
+            let wide = attempt == 0
             let lo = if !wide { n } else if n > q.before { n - q.before } else { 1u64 }
             let hi = if wide { std.num.min(n + q.after, lines.len()) } else { n }
             if !q.json {
@@ -228,7 +257,8 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
             let room = cap - rows.used
             // The context keys take 42 bytes in JSON. A gap line takes three.
             let extra: u64 = if q.json { 42 } else { 3 }
-            let text = shorten(lines[n - 1], hits[k].at, text_window(path, q.json, if room > extra { room - extra } else { 0 }), mut rows)
+            let window = text_window(path, q.json, if room > extra { room - extra } else { 0 })
+            let text = shorten(lines[n - 1], hits[k].at, if attempt == 2 { window / ESCAPE_GROWTH } else { window }, mut rows)
             let above = neighbours(lines, lo, n, path, q.json, room, mut rows)
             let below = neighbours(lines, n + 1, hi + 1, path, q.json, room, mut rows)
             let row: str = ""
@@ -240,9 +270,11 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
                 row.push("$path:$n:$text")
                 if below != "" { row.push("\n$below") }
             }
-            if rows.add(move row, cap) { printed = hi; break }
+            if rows.add(move row, cap) { printed = hi; break true }
             rows.windowed = true
-        }
+        } else { false }
+        if !placed { rows.close(); return }
+        rows.last = Cursor { path: path.clone(), line: n }
     }
 }
 

@@ -9,17 +9,18 @@ const REGEX_FUEL: u64 = 4294967296
 const ROUND: u64 = 256
 const ROUND_BYTES: u64 = 33554432
 
-struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64> }
+/// `from` is the place behind which this page starts.
+struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64>, from: Cursor = Cursor {} }
 
 /// What a worker makes of one file. `data` stays only when rows are cut from it.
 struct Looked { index: u64, skipped: bool = false, data: str = "", found: Found = Found {}, doc: Option<Doc> = .None, size: u64 = 0 }
 
 fn skipped_text(reason: str) -> bool { reason == "invalid UTF-8" || reason == "file over ${MAX_FILE / 1048576} MiB" }
 
-/// The caller adds the text of a file with matches.
+/// The caller adds the text of a file with matches to show. The files before the cursor are looked at for the total.
 priv fn look_at(p: Policy, q: Query, scan: Scan, index: u64, path: str, data: str, cap: u64) -> Option<Looked> needs { std.sys.Fs } {
     if q.op == "pack" { return .Some(Looked { index, doc: weigh(p, scan.index, path, data, cap), size: data.len() }) }
-    let found = find_lines(q, scan.find, data, REGEX_FUEL, scan.spent)
+    let found = find_lines(q, scan.find, data, scan.from.done(path), REGEX_FUEL, scan.spent)
     if found.total == 0 { .None } else { .Some(Looked { index, found: move found }) }
 }
 
@@ -49,7 +50,7 @@ fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64)
                     continue
                 } }
                 let .Some(item) = look_at(p, q, scan, index, files[index], data, cap) else { continue }
-                if q.op == "search" { item.data = move data }
+                if !item.found.hits.is_empty() { item.data = move data }
                 part.push(move item)
             }
             move part
@@ -82,7 +83,7 @@ fn scan_revision(p: Policy, q: Query, mut r: bgit.Repo, root: bgit.util.Oid, fil
             let part: Vec<Looked> = []
             for i in span.0..span.1 {
                 let .Some(item) = look_at(p, q, scan, texts[i].0, files[texts[i].0], texts[i].1, cap) else { continue }
-                if q.op == "search" { item.data = texts[i].1.clone() }
+                if !item.found.hits.is_empty() { item.data = texts[i].1.clone() }
                 part.push(move item)
             }
             move part
@@ -92,16 +93,19 @@ fn scan_revision(p: Policy, q: Query, mut r: bgit.Repo, root: bgit.util.Oid, fil
 }
 
 fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    if q.stats && q.cursor != "" { fail bgit.bad_args("use stats or cursor, never both") }
     if q.op == "glob" { q.globs.push(q.arg.clone()) }
     let glob = filters(q.globs)?
     glob.scopes = scan_scopes(p, q.paths, q.rev)?
     let candidates: u64 = 0
     let scan = Scan { rows: Rows {}, find: if q.op == "search" { pattern(q)? } else { Finder { re: .None } }, index: corpus(q.arg), spent: std.sync.Atomic.new(0u64) }
+    if q.rev == "" { scan.from = resume(p, q, glob.scopes)? }
     if q.rev != "" {
         let r = repository(p)?
         defer bgit.close(move r)
         let oid = r.resolve(q.rev)?
         q.rev = oid.hex()
+        scan.from = resume(p, q, glob.scopes)?
         let (root, files) = revision_files(p, mut r, oid, glob)?
         candidates = files.len()
         scan_revision(p, q, mut r, root, files, mut scan, cap)?
@@ -109,9 +113,12 @@ fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { 
         let files = checkout_files(p, glob, Walk {})?
         candidates = files.len()
         if q.stats { return stats_answer(files, q.json) }
+        scan.rows.total = files.len()
         for f in files {
+            if scan.from.done(f.path) > 0 { continue }
             let row = if q.json { quoted(f.path) } else { f.path.clone() }
-            if !scan.rows.add(move row, cap) { break }
+            if !scan.rows.add(move row, cap) { scan.rows.close(); break }
+            scan.rows.last = Cursor { path: f.path.clone(), line: WHOLE }
         }
     } else {
         // The pinned reader looks at each file anyway, so the walk leaves its size and links alone.
@@ -125,6 +132,11 @@ fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { 
         if scan.rows.skipped > 0 { notice.push(" [${scan.rows.skipped} files skipped]") }
     }
     if q.op == "pack" { return pack_answer(p, q, mut scan.index, cap, scan.rows.cut) }
+    if scan.rows.more {
+        // A cursor to the same place again would never end.
+        if scan.rows.items.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
+        scan.rows.next = next_cursor(p, q, glob.scopes, scan.rows.last)
+    }
     scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
 }
 

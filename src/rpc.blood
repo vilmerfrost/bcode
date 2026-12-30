@@ -5,7 +5,7 @@ const TOOLS: [str; 8] = ["code_read", "code_search", "code_glob", "code_outline"
 // Discovery and validation use the same fields. The first field is required, except by code_tree, and by code_read when
 // every slice names its own path.
 fn tool_fields(i: u64) -> Vec<str> {
-    let fields = ["path ref start_line end_line symbol section slices", "pattern glob paths regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob paths stats", "path ref start_line", "task paths ref budget", "action args paths staged limit ref", "path depth max_entries glob all", "package symbol"]
+    let fields = ["path ref start_line end_line symbol section slices", "pattern glob paths regex ref max_matches files_only ignore_case context before_context after_context cursor", "pattern glob paths stats cursor", "path ref start_line", "task paths ref budget", "action args paths staged limit ref", "path depth max_entries glob all", "package symbol"]
     "${fields[i]} root max_tokens".split(" ")
 }
 
@@ -78,6 +78,13 @@ fn field(v: std.json.Value, key: str) -> str {
     ""
 }
 
+/// An empty string is a broken cursor and not the first page. Only a missing or null one is.
+fn cursor_field(v: std.json.Value) -> str fails { bgit.GitError } {
+    let cursor = field(v, "cursor")
+    if v.get_view("cursor") is .Some(x) { if x.is_str() && cursor == "" { fail bgit.bad_args(CURSOR_BAD) } }
+    move cursor
+}
+
 fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitError } {
     if v.get_view(key) is .Some(x) {
         if x.is_null() { return fallback }
@@ -148,7 +155,7 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), globs: glob_args(v)?, regex: flag(v, "regex"), files_only: flag(v, "files_only"),
             ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
             depth: integer(v, "depth", 4)?, max_entries: integer(v, "max_entries", 200)?, all: flag(v, "all"),
-            start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, symbol: field(v, "symbol"), section: field(v, "section"), stats: flag(v, "stats"),
+            start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, symbol: field(v, "symbol"), section: field(v, "section"), stats: flag(v, "stats"), cursor: cursor_field(v)?,
             limit: integer(v, "max_matches", integer(v, "limit", 100)?)?,
             budget: std.num.min(integer(v, "max_tokens", p.budget)?, integer(v, "budget", p.budget)?),
             staged: flag(v, "staged"), args: strings(v, "args")?, paths: strings(v, "paths")?
