@@ -12,9 +12,9 @@ struct Query {
     section: str = ""
     /// Multiple Markdown sections for one target (`read`).
     sections: Vec<str> = []
-    /// Bounded window center line and radius (`read --around-line N [--context M]`).
+    /// Bounded window center line and optional radius (`read --around-line N [--context M]`).
     around_line: u64 = 0
-    around: u64 = 0
+    around: Option<u64> = .None
     /// More than one thing to read or outline. Empty for a plain single-target call.
     targets: Vec<Target> = []
     stats: bool = false

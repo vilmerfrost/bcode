@@ -9,7 +9,7 @@ struct Target {
     section: str = ""
     sections: Vec<str> = []
     around_line: u64 = 0
-    around: u64 = 0
+    around: Option<u64> = .None
     start: u64 = 1
     end: u64 = std.u64.MAX
     slices: str = ""
@@ -228,15 +228,16 @@ fn target_query(q: Query, t: Target) -> Query {
 fn selection(p: Policy, q: Query, data: str) -> (Vec<(u64, u64)>, str) needs { std.sys.Fs } fails { bgit.GitError } {
     let total_lines = bcode.code.line_count(data)
     if q.around_line > 0 {
-        let radius = if q.around > 0 { q.around } else { DEFAULT_AROUND }
+        let radius = q.around ?? DEFAULT_AROUND
         let lo = if q.around_line > radius { q.around_line - radius } else { 1u64 }
         let hi = std.num.min(std.num.max(total_lines, 1u64), q.around_line + radius)
         return ([(lo, hi)], "\"around_line\":${q.around_line},")
     }
     if q.symbol != "" {
         let raw = symbol_lines(p, q.arg, data, q.symbol)?
-        let list = if q.around > 0 {
-            [(if s.0 > q.around { s.0 - q.around } else { 1u64 }, std.num.min(std.num.max(total_lines, 1u64), s.1 + q.around)) for s in raw]
+        let pad = q.around ?? 0u64
+        let list = if pad > 0 {
+            [(if s.0 > pad { s.0 - pad } else { 1u64 }, std.num.min(std.num.max(total_lines, 1u64), s.1 + pad)) for s in raw]
         } else { move raw }
         let n = list.len()
         return (move list, "\"symbol\":${quoted(q.symbol)},\"matches\":$n,")
@@ -250,18 +251,17 @@ fn selection(p: Policy, q: Query, data: str) -> (Vec<(u64, u64)>, str) needs { s
     (ranges(q)?, "")
 }
 
-/// Request binding digest for `read` cursors.
+/// Request binding digest for `read` cursors: binds path, rev, line range (`start`/`end`), slices, symbol, section(s) and around window.
 fn read_cursor_req(p: Policy, path: str, q: Query) -> Vec<u8> {
-    let around_s = "${q.around_line}:${q.around}"
-    page_req_sum("read", p.root, [path.clone(), q.rev.clone(), q.symbol.clone(), q.section.clone(), around_s, q.slices.clone()], [q.sections.clone()], [])
+    let range_s = "${q.start}:${q.end}"
+    let around_s = "${q.around_line}:${if q.around is .Some(v) { "$v" } else { "none" }}"
+    page_req_sum("read", p.root, [path.clone(), q.rev.clone(), range_s, q.symbol.clone(), q.section.clone(), around_s, q.slices.clone()], [q.sections.clone()], [])
 }
 
-/// Build `next_cursor` for a truncated `read` page when at least one complete line was emitted.
-priv fn read_next_cursor(req: Vec<u8>, part: Page) -> str {
-    if !part.cut || part.spans.is_empty() { return "" }
-    let last_end = part.spans[part.spans.len() - 1].1
-    if last_end >= part.total { return "" }
-    encode_page_cursor(req, PageCursor { offset: last_end + 1 })
+/// Build `next_cursor` for a truncated `read` page, encoding `(slice_index, next_line)` so multi-slice and reverse-order reads never drop slices.
+priv fn read_next_cursor(req: Vec<u8>, base_slice: u64, part: Page) -> str {
+    if !part.cut || part.next_line == 0 { return "" }
+    encode_page_cursor(req, PageCursor { offset: base_slice + part.next_slice, aux: part.next_line })
 }
 
 /// Which text of a failure may be shown: usage errors, and the fixed notices that name no path.
@@ -337,7 +337,7 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         let part = page(one.want, texts[one.file], budget[i])
         used += part.body.len()
         if part.cut { cut = true }
-        let next = read_next_cursor(one.req, part)
+        let next = read_next_cursor(one.req, 0, part)
         if q.json { rows.push(page_json_with(one.path, one.extra, part, next)); continue }
         let spans = std.text.join(["${s.0}..${s.1}" for s in part.spans], ",")
         let row = "==> ${one.path}${if spans == "" { "" } else { ":$spans" }} <==\n${part.body}"
@@ -349,7 +349,7 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
     "{\"files\":[${std.text.join(rows, ",")}],\"count\":${pieces.len()},\"returned\":${pieces.len()},\"total\":${pieces.len()},\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut,\"next_cursor\":null}"
 }
 
-/// `read` of one target, with full-file SHA-256 digest and opaque cursor continuation.
+/// `read` of one target, with full-file SHA-256 digest and multi-slice-safe opaque cursor continuation.
 fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let path = working_path(p, q.arg, q.rev)?
     let req = read_cursor_req(p, path, q)
@@ -359,19 +359,21 @@ fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fail
     let asked = rel_arg(p, q.arg)
     request.arg = path.clone()
     let (want, extra) = selection(p, request, data)?
-    if pc.offset > 0 {
-        let shifted: Vec<(u64, u64)> = []
-        for w in want {
-            if w.1 < pc.offset { continue }
-            shifted.push((std.num.max(w.0, pc.offset), w.1))
-        }
-        want = move shifted
-        request.slices = if want.is_empty() { "${pc.offset}..${pc.offset}" } else { std.text.join(["${w.0}..${w.1}" for w in want], ",") }
+    let base_slice: u64 = 0
+    if q.cursor != "" {
+        if pc.aux == 0 || pc.offset >= want.len() { fail bgit.bad_args(CURSOR_BAD) }
+        base_slice = pc.offset
+        let remaining: Vec<(u64, u64)> = []
+        let first = want[pc.offset]
+        if pc.aux <= first.1 { remaining.push((std.num.max(first.0, pc.aux), first.1)) }
+        for si in pc.offset + 1..want.len() { remaining.push(want[si]) }
+        want = move remaining
+        request.slices = if want.is_empty() { "${pc.aux}..${pc.aux}" } else { std.text.join(["${w.0}..${w.1}" for w in want], ",") }
     } else if q.symbol != "" || q.section != "" || !q.sections.is_empty() || q.around_line > 0 {
         request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",")
     }
     request.arg = move asked
-    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, part) }?
+    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, base_slice, part) }?
 }
 
 test "Markdown headings, anchors, section sizes and code fences" {

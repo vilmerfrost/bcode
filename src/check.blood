@@ -1,7 +1,8 @@
 namespace bcode
 
 // F22: Pure-Blood scope-aware `code_check` separating committed, staged and dirty files honestly.
-// Runs in-process Blood/Python/JSON/diff-check diagnostics and explicitly lists unavailable external checks.
+// Reads committed blobs from HEAD, staged blobs from the Git index/ODB, and dirty files from the working tree.
+// Validates `--base REF` strictly and explicitly lists unavailable external checks.
 
 struct CheckFinding {
     file: str
@@ -20,15 +21,20 @@ struct ScopeSplit {
     withheld: u64 = 0
 }
 
-priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } {
+priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } fails { bgit.GitError } {
     let out = ScopeSplit {}
-    let r = repository(p) ?? return out
+    let r = if q.base != "" {
+        repository(p)?
+    } else {
+        repository(p) ?? return out
+    }
     defer bgit.close(move r)
     if q.base != "" {
-        if (try r.changed_files(bgit.Range.Between { from: q.base.clone(), to: "HEAD" }, q.paths)) is .Ok(list) {
-            for c in list {
-                if allowed(p, c.path) { out.committed.push(c.path.clone()) } else { out.withheld += 1 }
-            }
+        // Strictly validate `--base REF` so invalid refs never silently produce empty results.
+        let _ = r.resolve(q.base)?
+        let list = r.changed_files(bgit.Range.Between { from: q.base.clone(), to: "HEAD" }, q.paths)?
+        for c in list {
+            if allowed(p, c.path) { out.committed.push(c.path.clone()) } else { out.withheld += 1 }
         }
     }
     if (try r.status(bgit.StatusOptions { paths: q.paths.clone(), untracked: .Files })) is .Ok(st) {
@@ -42,6 +48,41 @@ priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } 
         }
     }
     move out
+}
+
+/// Read the staged blob of `path` directly from the Git index and object database.
+priv fn read_staged_blob(p: Policy, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !allowed(p, path) { return .None }
+    let r = repository(p) ?? return .None
+    defer bgit.close(move r)
+    let ix = bgit.index.index()
+    if (try ix.open(r.place.gitdir)) is .Err(_) { return .None }
+    let .Some(idx) = ix.find(path) else { return .None }
+    let row = ix.rows[idx]
+    if row.intent || row.ent.mode == bgit.tree.LINK || row.ent.mode == bgit.tree.GITLINK { return .None }
+    let store = bgit.odb.store(r.place.root, r.place.common)
+    defer bgit.odb.close(move store)
+    let _ = store.scan() ?? return .None
+    let buf: Vec<u8> = []
+    if (try store.want(row.ent.oid, bgit.odb.BLOB, mut buf)) is .Err(_) { return .None }
+    (try as_text(buf, MAX_FILE)).ok()
+}
+
+/// Read the committed blob of `path` at `HEAD`.
+priv fn read_committed_blob(p: Policy, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !allowed(p, path) { return .None }
+    let r = repository(p) ?? return .None
+    defer bgit.close(move r)
+    let f = r.show_file("HEAD", path) ?? return .None
+    if f.mode == bgit.tree.LINK { return .None }
+    (try as_text(f.data, MAX_FILE)).ok()
+}
+
+/// Load file contents from the exact source matching `scope` (`committed` -> HEAD, `staged` -> index, `dirty` -> worktree).
+priv fn read_scoped_content(p: Policy, path: str, scope: str) -> Option<str> needs { std.sys.Fs } {
+    if scope == "staged" { return read_staged_blob(p, path) }
+    if scope == "committed" { return read_committed_blob(p, path) }
+    (try working(p, path)).ok()
 }
 
 priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFinding>) {
@@ -71,7 +112,7 @@ priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFin
 }
 
 priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFinding>) needs { std.sys.Fs } {
-    let data = working(p, path) ?? return
+    let .Some(data) = read_scoped_content(p, path, scope) else { return }
     let lang = language_of(path, data)
     if lang == "python" {
         let parsed = bcode.py.outline(bcode.code.clean(data))
@@ -90,12 +131,12 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
 /// Scope-aware `code_check` returning findings separated by committed/staged/dirty state, plus honest coverage.
 fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let scope_kind = if q.scope == "" { "all" } else { bcode.util.lower(q.scope) }
-    if scope_kind != "all" && scope_kind != "changed" && scope_kind != "staged" && scope_kind != "dirty" {
-        fail bgit.bad_args("scope must be all, changed, staged or dirty")
+    if scope_kind != "all" && scope_kind != "changed" && scope_kind != "committed" && scope_kind != "staged" && scope_kind != "dirty" {
+        fail bgit.bad_args("scope must be all, changed, committed, staged or dirty")
     }
     let req = page_req_sum("check", p.root, [scope_kind.clone(), q.base.clone()], [q.paths.clone()], [])
     let pc = decode_page_cursor(q.cursor, req)?
-    let split = split_git_scope(p, q)
+    let split = split_git_scope(p, q)?
     let targets: Vec<(str, str)> = []
     let seen: Set<str> = Set.new()
     if !q.paths.is_empty() && scope_kind == "all" {
@@ -108,32 +149,45 @@ fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails
             }
         }
     } else {
-        if scope_kind == "all" || scope_kind == "changed" {
-            for f in split.committed { if seen.insert(f.clone()) { targets.push((f.clone(), "committed")) } }
+        // Order scopes deliberately: staged checks index blobs, committed checks HEAD blobs, dirty checks worktree.
+        if scope_kind == "all" || scope_kind == "changed" || scope_kind == "committed" {
+            for f in split.committed { if seen.insert("committed:$f") { targets.push((f.clone(), "committed")) } }
         }
         if scope_kind == "all" || scope_kind == "changed" || scope_kind == "staged" {
-            for f in split.staged { if seen.insert(f.clone()) { targets.push((f.clone(), "staged")) } }
+            for f in split.staged { if seen.insert("staged:$f") { targets.push((f.clone(), "staged")) } }
         }
         if scope_kind == "all" || scope_kind == "changed" || scope_kind == "dirty" {
-            for f in split.dirty { if seen.insert(f.clone()) { targets.push((f.clone(), "dirty")) } }
-            for f in split.untracked { if seen.insert(f.clone()) { targets.push((f.clone(), "dirty")) } }
+            for f in split.dirty { if seen.insert("dirty:$f") { targets.push((f.clone(), "dirty")) } }
+            for f in split.untracked { if seen.insert("dirty:$f") { targets.push((f.clone(), "dirty")) } }
         }
     }
     let findings: Vec<CheckFinding> = []
     for item in targets { check_one_file(p, item.0, item.1, mut findings) }
-    // Also run bgit diff-check on working/staged changes when inside a Git repo.
     let checks_run: Vec<str> = ["blood-static", "python-syntax", "json-syntax"]
     if (try repository(p)) is .Ok(r) {
         defer bgit.close(move r)
         checks_run.push("git-diff-check")
-        let range = if scope_kind == "staged" { bgit.Range.Staged } else { bgit.Range.Checkout }
-        if (try r.diff_check(range, q.paths)) is .Ok(raw) {
-            for line in (std.bytes.to_str(raw) ?? "").lines() {
-                if line.trim() == "" { continue }
-                let col = line.find(":") ?? line.len()
-                let fpath = if col < line.len() { line[..col].clone() } else { "" }
-                findings.push(CheckFinding { file: fpath, line: 1, severity: "warning", scope: if scope_kind == "staged" { "staged" } else { "dirty" },
-                    rule: "git/diff-check", message: line.clone() })
+        let check_ranges: Vec<(bgit.Range, str)> = []
+        if scope_kind == "committed" {
+            if q.base != "" { check_ranges.push((bgit.Range.Between { from: q.base.clone(), to: "HEAD" }, "committed")) }
+        } else if scope_kind == "staged" {
+            check_ranges.push((bgit.Range.Staged, "staged"))
+        } else if scope_kind == "dirty" {
+            check_ranges.push((bgit.Range.Checkout, "dirty"))
+        } else {
+            if q.base != "" { check_ranges.push((bgit.Range.Between { from: q.base.clone(), to: "HEAD" }, "committed")) }
+            check_ranges.push((bgit.Range.Staged, "staged"))
+            check_ranges.push((bgit.Range.Checkout, "dirty"))
+        }
+        for cr in move check_ranges {
+            if (try r.diff_check(cr.0, q.paths)) is .Ok(raw) {
+                for line in (std.bytes.to_str(raw) ?? "").lines() {
+                    if line.trim() == "" { continue }
+                    let col = line.find(":") ?? line.len()
+                    let fpath = if col < line.len() { line[..col].clone() } else { "" }
+                    findings.push(CheckFinding { file: fpath, line: 1, severity: "warning", scope: cr.1.clone(),
+                        rule: "git/diff-check", message: line.clone() })
+                }
             }
         }
     }

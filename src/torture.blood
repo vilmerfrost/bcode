@@ -107,7 +107,7 @@ fn report(n: u64, label: str, success: bool) -> u64 needs { std.sys.Stdio } fail
     if success { 1 } else { 0 }
 }
 
-fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bgit.GitError } {
+fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError, bgit.GitError } {
     let dir = std.r#test.TempDir.with_prefix("bcode-")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base = canonical(dir.path())?

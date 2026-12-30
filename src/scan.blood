@@ -167,7 +167,8 @@ fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { 
     if q.stats && q.cursor != "" { fail bgit.bad_args("use stats or cursor, never both") }
     if q.all_pages && q.cursor != "" { fail bgit.bad_args("use --all-pages or --cursor, never both") }
     if q.all_pages && (q.op == "search" || q.op == "glob") {
-        let walk_cap = std.num.min(MAX_ALL_PAGES_BYTES, std.num.max(cap * MAX_ALL_PAGES_COUNT, cap))
+        let safe_max = MAX_ALL_PAGES_BYTES - 4096
+        let walk_cap = std.num.min(safe_max, std.num.max(cap * MAX_ALL_PAGES_COUNT, cap))
         let one = q.clone()
         one.all_pages = false
         one.limit = if q.op == "search" { std.num.max(q.limit, 1000000u64) } else { q.limit }
@@ -193,6 +194,10 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
     }
     let scan = Scan { rows, find: if q.op == "search" { pattern(q)? } else { Finder { re: .None } }, index: corpus(q.arg), spent: std.sync.Atomic.new(0u64) }
     if q.rev == "" && q.op != "pack" { scan.from = resume(p, q, glob.scopes)? }
+    if scan.from.has_snapshot && !scan.from.snapshot_patterns.is_empty() {
+        scan.rows.pattern_totals = scan.from.snapshot_patterns.clone()
+        scan.rows.pattern_totals_frozen = true
+    }
     let changed_filter: Option<Set<str>> = if q.op == "search" && (q.changed_only || q.base != "") { .Some(changed_path_set(p, q)?) } else { .None }
     if q.rev != "" {
         let r = repository(p)?
@@ -200,6 +205,10 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
         let oid = r.resolve(q.rev)?
         q.rev = oid.hex()
         if q.op != "pack" { scan.from = resume(p, q, glob.scopes)? }
+        if scan.from.has_snapshot && !scan.from.snapshot_patterns.is_empty() {
+            scan.rows.pattern_totals = scan.from.snapshot_patterns.clone()
+            scan.rows.pattern_totals_frozen = true
+        }
         scan.skip_before = q.total_mode == "never" || scan.from.has_snapshot
         let (root, raw_files) = revision_files(p, mut r, oid, glob)?
         let files = if changed_filter is .Some(cs) { [f.clone() for f in raw_files if cs.contains(f)] } else { move raw_files }
@@ -236,6 +245,7 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
         if q.total_mode == "first" || scan.from.has_snapshot {
             scan.rows.last.has_snapshot = true
             scan.rows.last.snapshot_total = scan.rows.total
+            scan.rows.last.snapshot_patterns = scan.rows.pattern_totals.clone()
         }
         scan.rows.next = next_cursor(p, q, glob.scopes, scan.rows.last)
     }

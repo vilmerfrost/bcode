@@ -34,7 +34,7 @@ Repeat `-g` or `--glob` on search, tree, glob or pack. `/src/**`, `./src/**` and
 
 Read and outline accept `./` and absolute paths inside the root. Both check links and report missing files. A text read past EOF reports the line count. Outline skips symbols ending before `--start N` (MCP `start_line`). Continue a cut page at `next_start_line`. Starting on a declaration skips its enclosing class. Unsupported extensions get a note. Shell outlines handle path globs and parameter expansion.
 
-MCP treats optional null fields as absent. `code_tree` accepts calls without `arguments`. The `git_inspect` schema and usage error list all ten actions. Oversized Git JSON uses `format: "text"` and a bounded text rendering in `content`, with `truncated: true` and applicable status and withholding fields.
+MCP treats optional null fields as absent. `code_tree` accepts calls without `arguments`. The `git_inspect` schema and usage error list all thirteen actions. Oversized Git JSON uses `format: "text"` and a bounded text rendering in `content`, with `truncated: true` and applicable status and withholding fields.
 
 Repeated flags other than globs and paths, `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
 

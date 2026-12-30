@@ -53,7 +53,7 @@ fn tool_list() -> str {
                 }
                 else if key == "action" { "{\"enum\":${std.json.encode(git_actions())}}" }
                 else if key == "mode" { r#"{"enum":["literal","regex"]}"# }
-                else if key == "scope" { r#"{"enum":["all","changed","staged","dirty"]}"# }
+                else if key == "scope" { r#"{"enum":["all","changed","committed","staged","dirty"]}"# }
                 else if kind == "string or array" { r#"{"type":["string","array"],"items":{"type":"string"}}"# }
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
@@ -123,9 +123,13 @@ fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitEr
     fallback
 }
 
+fn opt_context_field(v: std.json.Value, key: str) -> Option<u64> fails { bgit.GitError } {
+    if v.get_view(key) is .Some(x) { if !x.is_null() { return .Some(context_number(std.json.encode(x))?) } }
+    .None
+}
+
 fn context_field(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitError } {
-    if v.get_view(key) is .Some(x) { if !x.is_null() { return context_number(std.json.encode(x))? } }
-    fallback
+    opt_context_field(v, key)? ?? fallback
 }
 
 fn opt_bool(v: std.json.Value, key: str) -> Option<bool> {
@@ -159,7 +163,7 @@ fn read_slices(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
         validate_fields(item, SLICE_FIELDS.split(" "), false)?
         let secs = strings(item, "sections")?
         let t = Target { path: field(item, "path"), symbol: field(item, "symbol"), section: field(item, "section"), sections: secs,
-            around_line: integer(item, "around_line", 0)?, around: context_field(item, "context", 0)?,
+            around_line: integer(item, "around_line", 0)?, around: opt_context_field(item, "context")?,
             start: integer(item, "start_line", 0)?, end: integer(item, "end_line", 0)? }
         let lines = t.start > 0 || t.end > 0
         let has_sec = t.section != "" || !t.sections.is_empty()
@@ -231,13 +235,14 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
         if name != TOOLS[i] { continue }
         let names = tool_fields(i)
         validate_fields(v, names, needs_first(i))?
-        let around = context_field(v, "context", 0)?
+        let around_opt = opt_context_field(v, "context")?
+        let around = around_opt ?? 0
         let q = Query {
             op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), globs: glob_args(v)?, regex: flag(v, "regex"), files_only: flag(v, "files_only"),
             ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
             depth: integer(v, "depth", 4)?, max_entries: integer(v, "max_entries", 200)?, all: flag(v, "all"),
             start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, symbol: field(v, "symbol"), section: field(v, "section"),
-            sections: strings(v, "sections")?, around_line: integer(v, "around_line", 0)?, around: around,
+            sections: strings(v, "sections")?, around_line: integer(v, "around_line", 0)?, around: around_opt,
             stats: flag(v, "stats"), cursor: cursor_field(v)?,
             limit: integer(v, "max_matches", integer(v, "limit", 100)?)?,
             budget: std.num.min(integer(v, "max_tokens", p.budget)?, integer(v, "budget", p.budget)?),
@@ -340,8 +345,38 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }
 
+priv struct FrameOut { answer: str, cmd: str, code: u8, us: u64 }
+
+priv fn process_frame(p: Policy, raw: Vec<u8>, overflow: bool, off: bool, sched: Scheduler) -> FrameOut
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+{
+    let info = CallInfo {}
+    let start = std.sys.Clock.now()
+    let answer = if overflow { rpc_error("null", -32600, "Frame too large") } else { respond_tracked(p, raw, off, sched, mut info) }
+    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+    FrameOut { answer, cmd: info.cmd, code: info.code, us }
+}
+
+priv fn emit_frame_out(item: FrameOut) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, btelemetry.TelemetrySys } fails { std.sys.IoError } {
+    if item.answer == "" { return }
+    let wire = "${item.answer}\n"
+    let written = try std.sys.Stdio.write_out(wire)
+    if item.cmd != "" {
+        let ok = written is .Ok(_)
+        btelemetry.record_call("bcode", item.cmd, item.us, if ok { wire.len() } else { 0 }, if ok { item.code } else { 1 })
+    }
+    if written is .Err(e) { fail e }
+}
+
 fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, std.tasks.Tasks, btelemetry.TelemetrySys } fails { std.sys.IoError } {
-    let sched = scheduler_new(QueueConfig {})
+    serve_with(p, off, QueueConfig {})?
+}
+
+/// Live MCP stdio server: dispatches pipelined bursts concurrently through `Scheduler`
+/// (reserved short-read slots, in-flight duplicate-read coalescing, retry_after_ms overload protection)
+/// while writing framed replies in deterministic arrival order.
+fn serve_with(p: Policy, off: bool, cfg: QueueConfig) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, std.tasks.Tasks, btelemetry.TelemetrySys } fails { std.sys.IoError } {
+    let sched = scheduler_new(cfg)
     defer scheduler_close(move sched)
     let line = std.bytes.Bytes.new()
     let overflow = false
@@ -350,26 +385,24 @@ fn serve(p: Policy, off: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock,
         let n = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 && line.len() == 0 && !overflow { return }
         if n == 0 { chunk.push_byte('\n') }
+        let batch: Vec<(Vec<u8>, bool)> = []
         for b in chunk.view_of() {
             if b != '\n' {
                 if line.len() < 1048576 { line.push_byte(b) } else { overflow = true }
                 continue
             }
-            let info = CallInfo {}
-            let start = std.sys.Clock.now()
-            let answer = if overflow { rpc_error("null", -32600, "Frame too large") } else { respond_tracked(p, line, off, sched, mut info) }
-            if answer != "" {
-                let wire = "$answer\n"
-                let written = try std.sys.Stdio.write_out(wire)
-                if info.cmd != "" {
-                    let us = std.sys.Clock.now().saturating_sub(start) / 1000
-                    let ok = written is .Ok(_)
-                    btelemetry.record_call("bcode", info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
-                }
-                if written is .Err(e) { fail e }
-            }
+            batch.push((line.view_of().to_vec(), overflow))
             line.clear()
             overflow = false
+        }
+        if batch.len() == 1 {
+            let one = process_frame(p, batch[0].0, batch[0].1, off, sched)
+            emit_frame_out(one)?
+        } else if batch.len() > 1 {
+            let results = std.tasks.par_map(batch) { frame =>
+                process_frame(p, frame.0, frame.1, off, sched)
+            }
+            for item in move results { emit_frame_out(item)? }
         }
         if n == 0 { return }
     }

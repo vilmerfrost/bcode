@@ -213,6 +213,13 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
     let cap = ceiling(p, q)
     let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "diff-check" || q.arg == "changed-files"
     if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat, diff-check or changed-files") }
+    if q.arg != "worktrees" && (q.branch_filter != "" || q.path_filter != "" || q.locked_only || q.prunable_only) {
+        fail bgit.bad_args("worktree filters (--branch, --path-filter, --locked, --prunable) require git worktrees")
+    }
+    let paged_git = q.arg == "status" || q.arg == "log" || q.arg == "refs" || q.arg == "diff-check" || q.arg == "changed-files" || q.arg == "worktrees"
+    if q.cursor != "" && !paged_git {
+        fail bgit.bad_args("git ${q.arg} does not support cursor pagination")
+    }
     if (q.arg == "status" && (!q.args.is_empty() || q.rev != "")) ||
         (q.arg == "summary" && (!q.args.is_empty() || q.rev != "")) ||
         (q.arg == "refs" && (q.args.len() > 1 || q.rev != "")) || (q.arg == "worktrees" && (!q.args.is_empty() || q.rev != "")) ||
@@ -269,13 +276,13 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
         let more = l.commits.len() > pc.offset + q.limit
         let end_idx = std.num.min(l.commits.len(), pc.offset + q.limit)
         l.commits = if pc.offset < l.commits.len() { l.commits[pc.offset..end_idx].to_vec() } else { [] }
+        l.truncated = more
         if q.json {
             bgit.render.log_json(l, mut w)
             if more || pc.offset > 0 {
                 let next_tok = if more { encode_page_cursor(req, PageCursor { offset: end_idx }) } else { "" }
                 w.b.truncate(w.b.len() - 1)
                 w.kn("returned", l.commits.len())
-                w.kb("truncated", more)
                 w.key("next_cursor"); if next_tok == "" { w.null() } else { w.str(next_tok) }
                 w.close('}')
             }

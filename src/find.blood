@@ -319,7 +319,7 @@ fn enclosing_symbol(syms: Vec<bcode.code.Sym>, line: u64) -> str {
 /// The first row that does not fit ends the page. A later one never slips in before it, or the cursor would skip it.
 fn emit_lines(q: Query, path: str, data: str, found: Found, syms: Vec<bcode.code.Sym>, mut rows: Rows, cap: u64) {
     rows.total += found.total
-    if !found.per_pattern.is_empty() {
+    if !rows.pattern_totals_frozen && !found.per_pattern.is_empty() {
         while rows.pattern_totals.len() < found.per_pattern.len() { rows.pattern_totals.push(0) }
         for i in 0..found.per_pattern.len() { rows.pattern_totals[i] += found.per_pattern[i] }
     }
@@ -348,8 +348,12 @@ fn emit_lines(q: Query, path: str, data: str, found: Found, syms: Vec<bcode.code
         let line: view str = data[h.from..h.to]
         let sym_name = if q.include_symbols { enclosing_symbol(syms, h.line) } else { "" }
         let window = text_window(path, q.json, cap - rows.used)
+        let saved_clipped = rows.clipped
+        let saved_windowed = rows.windowed
         let placed = for part in [1u64, ESCAPE_GROWTH] {
             if part > 1 && !rows.items.is_empty() { break false }
+            rows.clipped = saved_clipped
+            rows.windowed = saved_windowed
             let text = shorten(line, h.at, window / part, mut rows)
             let row = if q.json {
                 let extra: str = ""
@@ -362,7 +366,12 @@ fn emit_lines(q: Query, path: str, data: str, found: Found, syms: Vec<bcode.code
             }
             if rows.add(move row, cap) { break true }
         } else { false }
-        if !placed { rows.close(); return }
+        if !placed {
+            rows.clipped = saved_clipped
+            rows.windowed = saved_windowed
+            rows.close()
+            return
+        }
         rows.last = Cursor { path: path.clone(), line: h.line }
     }
     if open > found.hits.len() { rows.close() }

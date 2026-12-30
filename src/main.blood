@@ -182,7 +182,7 @@ const CHECK_HELP: str = r#"Pure-Blood scope-aware repository check separating co
   bcode check --scope changed --base main --json
 
 Usage: bcode check [OPTIONS]
-  --scope KIND   all (default), changed, staged or dirty
+  --scope KIND   all (default), changed, committed, staged or dirty
   --base REF     base revision for committed changes
   --path PATH    explicit files to check (repeatable)
   --cursor TOKEN continue paginated findings from next_cursor
@@ -352,7 +352,7 @@ priv fn apply_target_value(mut q: Query, key: str, value: str) fails { bgit.GitE
         "--slices" => q.targets[last].slices = value.clone(),
         "--symbol" => q.targets[last].symbol = value.clone(),
         "--around-line" => q.targets[last].around_line = number(value)?,
-        "--context" => q.targets[last].around = context_number(value)?,
+        "--context" => q.targets[last].around = .Some(context_number(value)?),
         _ => {
             if q.targets[last].section == "" && q.targets[last].sections.is_empty() {
                 q.targets[last].section = value.clone()

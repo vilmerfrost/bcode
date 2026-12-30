@@ -27,14 +27,15 @@ fn ranges(q: Query) -> Vec<(u64, u64)> fails { bgit.GitError } {
     move list
 }
 
-/// The lines that fit. `spans` names complete lines only.
-struct Page { body: str = "", spans: Vec<(u64, u64)> = [], total: u64 = 0, cut: bool = false }
+/// The lines that fit. `spans` names complete lines only. `next_slice` and `next_line` name where a cut page resumes.
+struct Page { body: str = "", spans: Vec<(u64, u64)> = [], total: u64 = 0, cut: bool = false, next_slice: u64 = 0, next_line: u64 = 0 }
 
 fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
     // Split only on LF so CRLF and an unterminated final line round-trip.
     let lines = std.text.split_views(data, "\n")
     let out = Page { total: if data.is_empty() || data.ends_with("\n") { lines.len() - 1 } else { lines.len() } }
-    for span in want {
+    for si in 0..want.len() {
+        let span = want[si]
         let start = span.0
         let end = std.num.min(out.total, span.1)
         if start > end { continue }
@@ -46,6 +47,7 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
             if size > cap - out.body.len() {
                 // A prefix is useful only when no complete line fits. Never count it in slices.
                 if out.body.is_empty() { out.body.push(lines[i][..lines[i].floor_char_boundary(cap)]) }
+                else { out.next_slice = si; out.next_line = i + 1 }
                 out.cut = true
                 break
             }
@@ -117,6 +119,7 @@ struct Rows {
     mode: str = "literal"
     patterns: Vec<str> = []
     pattern_totals: Vec<u64> = []
+    pattern_totals_frozen: bool = false
     all_pages_capped: bool = false
     requested_scope: str = "."
     effective_scope: str = "."
@@ -158,7 +161,7 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
     let extra_meta: str = ""
     if key == "matches" {
         extra_meta.push("\"mode\":${quoted(rows.mode)},\"files_searched\":${rows.files_searched},\"omitted_rows\":$omitted,\"clipped_lines\":${rows.clipped},")
-        if rows.patterns.len() > 1 {
+        if rows.patterns.len() > 1 && !rows.total_omitted {
             let pt: Vec<str> = []
             for i in 0..rows.patterns.len() {
                 let cnt = if i < rows.pattern_totals.len() { rows.pattern_totals[i] } else { 0u64 }
@@ -467,8 +470,12 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<bcode.
     for k in 0..hits.len() {
         let n = hits[k].line
         let sym_name = if q.include_symbols { enclosing_symbol(syms, n) } else { "" }
+        let saved_clipped = rows.clipped
+        let saved_windowed = rows.windowed
         let placed = for attempt in 0u64..3 {
             if attempt == 2 && !rows.items.is_empty() { break false }
+            rows.clipped = saved_clipped
+            rows.windowed = saved_windowed
             let wide = attempt == 0
             let lo = if !wide { n } else if n > q.before { n - q.before } else { 1u64 }
             let hi = if wide { std.num.min(n + q.after, lines.len()) } else { n }
@@ -499,22 +506,38 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<bcode.
             if rows.add(move row, cap) { printed = hi; break true }
             rows.windowed = true
         } else { false }
-        if !placed { rows.close(); return }
+        if !placed {
+            rows.clipped = saved_clipped
+            rows.windowed = saved_windowed
+            rows.close()
+            return
+        }
         rows.last = Cursor { path: path.clone(), line: n }
     }
 }
 
 /// Group overlapping context lines by file & enclosing symbol (`--group-by-file`).
+/// Charges both match rows and rendered group/window JSON against `cap` so output never exceeds the ceiling.
 fn grouped_file_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<bcode.code.Sym>, mut rows: Rows, cap: u64) {
     let lines = std.text.lines_views(data)
     let multi = q.patterns.len() > 1
     let file_matches: Vec<str> = []
     let hit_lines: Vec<u64> = []
+    // Reserve budget for the group envelope & context windows in JSON mode.
+    let grp_overhead: u64 = if q.json { quoted(path).len() + 40 + (if rows.groups.is_empty() { 0 } else { 1 }) } else { 0 }
+    let grp_matches_bytes: u64 = 0
+    let grp_windows_bytes: u64 = 0
+    let prev_hi: u64 = 0
     for k in 0..hits.len() {
         if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); break }
         let h = hits[k]
         let sym_name = enclosing_symbol(syms, h.line)
-        let window = text_window(path, q.json, cap - rows.used)
+        let saved_clipped = rows.clipped
+        let saved_windowed = rows.windowed
+        let budget_left = if cap > rows.used + grp_overhead + grp_matches_bytes + grp_windows_bytes {
+            cap - rows.used - grp_overhead - grp_matches_bytes - grp_windows_bytes
+        } else { 0u64 }
+        let window = text_window(path, q.json, budget_left)
         let text = shorten(lines[h.line - 1], h.at, window, mut rows)
         let row = if q.json {
             let extra_kv: str = ""
@@ -526,13 +549,46 @@ fn grouped_file_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<b
             let tag = if sym_name == "" { "" } else { " [$sym_name]" }
             "${header}${h.line}:$text$tag"
         }
-        if !rows.add(row.clone(), cap) { rows.close(); break }
+        // Estimate exact incremental group/window bytes for JSON mode before committing this hit.
+        let win_add: u64 = 0
+        if q.json {
+            let lo = if h.line > q.before { h.line - q.before } else { 1u64 }
+            let hi = std.num.min(h.line + q.after, lines.len())
+            let new_lo = if prev_hi == 0 { win_add += 72 + sym_name.len(); lo }
+                else if lo <= prev_hi + 1 { prev_hi + 1 }
+                else { win_add += 72 + sym_name.len(); lo }
+            if new_lo <= hi {
+                for wn in new_lo..=hi {
+                    let wl = std.num.min(lines[wn - 1].len(), 512u64)
+                    win_add += 28 + wl * 2
+                }
+            }
+            let item_extra: u64 = if rows.items.is_empty() { 0 } else { 1 }
+            let gm_extra: u64 = if file_matches.is_empty() { 0 } else { 1 }
+            let projected = rows.used + row.len() + item_extra + grp_overhead + grp_matches_bytes + row.len() + gm_extra + grp_windows_bytes + win_add
+            if projected > cap && !rows.items.is_empty() {
+                rows.clipped = saved_clipped
+                rows.windowed = saved_windowed
+                rows.close()
+                break
+            }
+            prev_hi = std.num.max(prev_hi, hi)
+        }
+        if !rows.add(row.clone(), cap) {
+            rows.clipped = saved_clipped
+            rows.windowed = saved_windowed
+            rows.close()
+            break
+        }
+        if q.json {
+            grp_matches_bytes += row.len() + (if file_matches.is_empty() { 0 } else { 1 })
+            grp_windows_bytes += win_add
+        }
         file_matches.push(move row)
         hit_lines.push(h.line)
         rows.last = Cursor { path: path.clone(), line: h.line }
     }
     if !q.json || file_matches.is_empty() { return }
-    // Merge overlapping context windows across all emitted matches in this file.
     let windows: Vec<str> = []
     let cur_lo: u64 = 0
     let cur_hi: u64 = 0
@@ -547,7 +603,10 @@ fn grouped_file_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<b
         }
     }
     if cur_lo > 0 { windows.push(render_window_json(lines, syms, cur_lo, cur_hi, mut rows)) }
-    rows.groups.push("{\"path\":${quoted(path)},\"matches\":[${std.text.join(file_matches, ",")}],\"windows\":[${std.text.join(windows, ",")}]}")
+    let grp_json = "{\"path\":${quoted(path)},\"matches\":[${std.text.join(file_matches, ",")}],\"windows\":[${std.text.join(windows, ",")}]}"
+    let grp_sep: u64 = if rows.groups.is_empty() { 0 } else { 1 }
+    rows.used += grp_json.len() + grp_sep
+    rows.groups.push(move grp_json)
 }
 
 priv fn render_window_json(lines: [view str], syms: Vec<bcode.code.Sym>, lo: u64, hi: u64, mut rows: Rows) -> str {
