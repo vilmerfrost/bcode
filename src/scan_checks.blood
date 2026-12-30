@@ -203,3 +203,57 @@ test "v255 MCP defaults, actions and Git text fallback" {
         assert rpc_defaults_check(canonical(dir.path())?)?
     }
 }
+
+priv fn capture_search(args: Vec<str>) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+{
+    provide { std.sys.Stdio.Capture } {
+        let status = run_counted(args, std.sync.Atomic.new(0u64))
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return (3, "", "")
+        let err = std.sys.Stdio.Capture.stderr_text() ?? return (3, "", "")
+        (status, move out, move err)
+    }
+}
+
+priv fn search_hint_check(root: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { std.sys.IoError }
+{
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all(root)?
+    let hint = r#"literal mode returned 0 matches; retry with --regex (or mode: "regex" in MCP)"#
+    for (sample, needle, mode, count, suggest) in [
+        ("foo", "foo|bar", "literal", 0u64, true),
+        ("foo", "nonexistent_word", "literal", 0, false),
+        ("foo", "missing|absent", "regex", 0, false),
+        ("foo", "foo|bar", "regex", 1, false),
+        ("foo|bar", "foo|bar", "literal", 1, false)
+    ] {
+        std.sys.write_text("$root/sample.txt", sample)?
+        let args: Vec<str> = ["search", needle.clone(), "--repo", root.clone()]
+        if mode == "regex" { args.push("--regex") }
+        let (status, out, err) = capture_search(args)
+        if status != 0 || out.is_empty() != (count == 0) || err.contains(hint) != suggest { return false }
+        if count > 0 && !err.is_empty() { return false }
+        args.push("--json")
+        let (code, json, stderr) = capture_search(args)
+        if code != 0 || !stderr.is_empty() { return false }
+        let body = json.trim()
+        let v = std.json.Value.parse_bytes(body) ?? return false
+        if count_of(v, "total") != count || field(v, "mode") != mode { return false }
+        if suggest { if field(v, "hint") != hint { return false } }
+        else if v.get_view("hint") is .Some(_) { return false }
+        let reply = rpc_tool(p, "code_search", "{\"pattern\":\"$needle\",\"mode\":\"$mode\"}")
+        if !reply.contains(quoted(body)) { return false }
+    }
+    let (status, out, err) = capture_search(["search", "-r", "foo|bar"])
+    status == 2 && out.is_empty() && err.contains("unknown flag -r") && err.contains("use --regex")
+}
+
+test "literal search regex hints agree across text, JSON and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-hint-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert search_hint_check(canonical(dir.path())?)?
+    }
+}

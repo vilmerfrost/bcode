@@ -233,10 +233,20 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
         scan_checkout(p, q, files, mut scan, cap)?
     }
     if scan.from.has_snapshot { scan.rows.total = scan.from.snapshot_total }
+    // A resumed --no-total scan can skip earlier matches.
+    if q.op == "search" && !q.regex && scan.rows.total == 0 && q.cursor == "" {
+        for pat in q.patterns {
+            if looks_like_regex(pat) { scan.rows.suggest_regex = true; break }
+        }
+    }
     if !q.json && q.op != "pack" {
         if candidates == 0 && (!q.globs.is_empty() || !glob.scopes.is_empty()) { notice = "0 files matched the glob" }
         else if !scan.rows.total_omitted && scan.rows.total == 0 && q.op == "search" { notice = "0 matches in $candidates files" }
         if scan.rows.skipped > 0 { notice.push(" [${scan.rows.skipped} files skipped]") }
+        if scan.rows.suggest_regex {
+            if notice != "" { notice.push("\n") }
+            notice.push("hint: $REGEX_HINT")
+        }
     }
     if q.op == "pack" { return pack_answer(p, q, glob.scopes, mut scan.index, cap, scan.rows.cut)? }
     if scan.rows.more {

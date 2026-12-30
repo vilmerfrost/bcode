@@ -1,6 +1,7 @@
 namespace bcode
 
 const REGEX_LIMIT_MESSAGE: str = "regex work limit exceeded. Narrow with --glob or simplify the pattern"
+const REGEX_HINT: str = r#"literal mode returned 0 matches; retry with --regex (or mode: "regex" in MCP)"#
 
 fn quoted(s: str) -> str { std.json.encode(s) }
 
@@ -117,6 +118,7 @@ struct Rows {
     windowed: bool = false
     more: bool = false
     mode: str = "literal"
+    suggest_regex: bool = false
     patterns: Vec<str> = []
     pattern_totals: Vec<u64> = []
     pattern_totals_frozen: bool = false
@@ -161,6 +163,7 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
     let extra_meta: str = ""
     if key == "matches" {
         extra_meta.push("\"mode\":${quoted(rows.mode)},\"files_searched\":${rows.files_searched},\"omitted_rows\":$omitted,\"clipped_lines\":${rows.clipped},")
+        if rows.suggest_regex { extra_meta.push("\"hint\":${quoted(REGEX_HINT)},") }
         if rows.patterns.len() > 1 && !rows.total_omitted {
             let pt: Vec<str> = []
             for i in 0..rows.patterns.len() {

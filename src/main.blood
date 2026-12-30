@@ -88,6 +88,7 @@ Usage: bcode search [-e PATTERN]... [--] [PATTERN] [PATH...] [OPTIONS]
   --ref REV  --repo DIR  --json  --config FILE
 
 JSON includes mode, files_searched, omitted_rows, clipped_lines, coverage, returned, total, truncated and next_cursor.
+A literal miss with regex syntax suggests --regex on stderr or in the JSON hint field.
 Multi-pattern JSON adds pattern_totals per needle. Never silently drops matching files or rows.
 Exit 0 success (also without a match), 2 regex work limit, usage or repository error, 3 I/O.
 "#
@@ -492,7 +493,8 @@ fn options(raw: Vec<str>) -> Options fails { bgit.GitError } {
         if repeatable && o.q.op == "read" && key == "--section" { let _ = seen.insert(move once) }
         if apply_bool_flag(mut o.q, key) { continue }
         if !takes_value(o.q.op, key) || (key == "--task" && o.q.arg != "") {
-            let hint = if o.q.op == "search" { "\nTo search for this text, use -e PATTERN." } else { "" }
+            let hint = if o.q.op == "search" && a == "-r" { "\nFor regular expressions, use --regex." }
+                else if o.q.op == "search" { "\nTo search for this text, use -e PATTERN." } else { "" }
             fail bgit.bad_args("unknown flag $a for bcode ${o.q.op}$hint")
         }
         if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") || (key == "--glob" && args[i] == "-g") { fail bgit.bad_args("missing value for $a") }

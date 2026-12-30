@@ -410,7 +410,8 @@ fn v270_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.sys.Clock
      ("exact extensionless/dotted paths, sha256 receipt and mcp probe", v270_paths_receipt_probe_check("$at/paths")?),
      ("structured git worktrees snapshot/stale-page and summary/show-stat/diff-check", v270_git_worktrees_check("$at/worktrees")?),
      ("native MCP code_check, search composition and strict option rejection", v270_mcp_parity_check("$at/mcp")?),
-     ("F25 concurrent short-read fairness, coalescing and retry_after", v270_queue_fairness_check("$at/queue")?)]
+     ("F25 concurrent short-read fairness, coalescing and retry_after", v270_queue_fairness_check("$at/queue")?),
+     ("literal search regex hints across CLI and MCP", search_hint_check("$at/hints")?)]
 }
 
 test "v270 files_only zero-drop on oversized lines" {

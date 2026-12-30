@@ -53,6 +53,46 @@ priv fn class_end(b: [u8], at: u64) -> Option<u64> {
     .None
 }
 
+/// Recognize a few common regex operators without compiling or changing the literal.
+priv fn looks_like_regex(pattern: str) -> bool {
+    let b: [u8] = pattern
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 1
+            if i == b.len() { break }
+            let e = b[i]
+            if e == 'b' || e == 'd' || e == 's' || e == 'w' { return true }
+        } else if c == '|' || c == '^' || c == '$' { return true }
+        else if c == '.' && i + 1 < b.len() && (b[i + 1] == '*' || b[i + 1] == '+') { return true }
+        else if c == '[' {
+            // Require a range so an index like items[0] stays quiet.
+            if class_end(b, i) is .Some(end) {
+                let j = i + 1
+                while j + 2 < end {
+                    if b[j] == '\\' { j += 2; continue }
+                    if b[j] == '-' && j > i + 1 { return true }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+test "literal regex hints respect escaped operators and paired backslashes" {
+    for s in ["foo|bar", "a.*b", ".+", r#"\b"#, r#"\d"#, r#"\s"#, r#"\w"#, "^start", r#"end$"#,
+              "[a-z]", "id[A-Z0-9_]", r#"\\|"#, r#"\\\d"#, "λ|β"] {
+        assert looks_like_regex(s)
+    }
+    for s in ["nonexistent_word", "a.b", "items[0]", "[a-z", r#"[a\-z]"#, r#"\[a-z]"#,
+              r#"foo\|bar"#, r#"\.*"#, r#"\.+"#, r#"\^"#, r#"\$"#, r#"\\b\\d\\s\\w"#, "end\\"] {
+        assert !looks_like_regex(s)
+    }
+}
+
 /// The end of a plain or `(?:...)` group. What stands in it is not looked at. A flag inside may change its meaning, so
 /// every other `(?` gives up.
 priv fn group_end(b: [u8], at: u64) -> Option<u64> {
