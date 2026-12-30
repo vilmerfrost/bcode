@@ -1,0 +1,166 @@
+namespace bcode
+
+// The files of a checkout for search, pack, glob and dependency. The walk starts in the requested paths, goes level by
+// level and lists the folders of one level in parallel. Names that leave it have passed the fence.
+
+struct Listed { path: str, bytes: u64 = 0 }
+
+/// What a caller needs from the walk.
+@derive(Copy)
+struct Walk {
+    /// Look each file up for its size and its hard links. A caller that reads the files next leaves that to the pinned
+    /// reader, which refuses a second hard link on the open descriptor.
+    stat: bool = true
+    /// Follow `.gitignore`. An installed package is read as it was shipped.
+    ignore: bool = true
+    /// Leave out `node_modules` below the start: those are other packages.
+    nested: bool = true
+}
+
+struct Level { layer: Option<Layer> = .None, dirs: Vec<Folder> = [], files: Vec<Listed> = [] }
+
+fn regular(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind is .File && st.nlink == 1 { .Some(st.len) } else { .None }
+}
+
+priv fn list_folder(p: Policy, ff: FastFence, glob: Filters, how: Walk, layers: Vec<Layer>, at: Folder) -> Level needs { std.sys.Fs } {
+    let out = Level {}
+    let dir = "${root_join(p.root)}${at.prefix}"
+    let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let own: Vec<Layer> = []
+    let layer = at.parent
+    if how.ignore {
+        let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
+        let rules = if has_rules { working(p, "${at.prefix}.gitignore") ?? "" } else { "" }
+        if rules != "" {
+            own.push(Layer { prefix: at.prefix.clone(), rules: bcode.ignore.parse(rules, false), parent: layer })
+            layer = layers.len() + 1
+        }
+    }
+    for item in list {
+        let folder = item.kind is .Dir
+        if !folder && !(item.kind is .File) { continue }
+        let path = "${at.prefix}${item.name}"
+        // The cheap name filters come first. The fence decides on everything that is left.
+        if (if folder { !glob.may_hold(path) } else { !glob.matches(path) }) || !fast_allowed(ff, item.name, path, at.watch) { continue }
+        if layer > 0 && ignored_split(layers, own, layer, path, folder) { continue }
+        if folder {
+            if how.nested || item.name != "node_modules" { out.dirs.push(Folder { prefix: "$path/", parent: layer, watch: at.watch || is_watch_dir(item.name) }) }
+        } else if how.stat {
+            if regular("$dir${item.name}") is .Some(bytes) { out.files.push(Listed { path, bytes }) }
+        } else { out.files.push(Listed { path }) }
+    }
+    for l in move own { out.layer = .Some(move l) }
+    move out
+}
+
+/// Sorted by path. A requested path is searched also when a rule above it ignores it, as `tree` does.
+fn checkout_files(p: Policy, glob: Filters, how: Walk) -> Vec<Listed> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let ff = fast_fence(p)
+    let layers: Vec<Layer> = []
+    let files: Vec<Listed> = []
+    let level: Vec<Folder> = []
+    if glob.scopes.is_empty() { level.push(Folder { prefix: "", parent: 0 }) }
+    for scope in glob.scopes {
+        let st = try { std.sys.Fs.lstat("${root_join(p.root)}$scope")? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File {
+            if st.nlink == 1 && allowed(p, scope) && glob.matches(scope) { files.push(Listed { path: scope.clone(), bytes: st.len }) }
+        } else if st.kind is .Dir && allowed(p, scope) && glob.may_hold(scope) {
+            let base = layers.len()
+            if how.ignore {
+                for l in move outer_layers(p, scope) { layers.push(Layer { prefix: l.prefix.clone(), rules: l.rules.clone(), parent: if l.parent == 0 { 0 } else { l.parent + base } }) }
+            }
+            level.push(Folder { prefix: "$scope/", parent: if layers.len() > base { layers.len() } else { 0 }, watch: start_watch(scope) })
+        }
+    }
+    let seen: u64 = level.len()
+    while !level.is_empty() {
+        let found: Vec<Level> = if level.len() < 4 { [list_folder(p, ff, glob, how, layers, at) for at in level] }
+            else { std.tasks.par_map(level) { at => list_folder(p, ff, glob, how, layers, at) } }
+        let next: Vec<Folder> = []
+        for one in move found {
+            // Folders point at the number that their own rules get here.
+            let own = one.layer.is_some()
+            let old = layers.len()
+            if one.layer is .Some(l) { layers.push(l.clone()) }
+            for d in move one.dirs { next.push(Folder { prefix: d.prefix.clone(), parent: if own { old + 1 } else { d.parent }, watch: d.watch }) }
+            files.append_move(move one.files)
+        }
+        seen += next.len()
+        if seen + files.len() > 500000 { fail bgit.refused("too many entries") }
+        level = move next
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    move files
+}
+
+/// "./src/", "src" and the absolute path of `src` name the same thing. The root is "".
+fn rel_arg(p: Policy, arg: str) -> str {
+    let s = arg.clone()
+    let prefix = root_join(p.root)
+    if s == p.root { return "" }
+    if s.starts_with(prefix) { s = s[prefix.len()..].clone() }
+    while s.starts_with("./") { s = s[2..].clone() }
+    while s.len() > 1 && s.ends_with("/") { s = s[..s.len() - 1].clone() }
+    if s == "." { "" } else { move s }
+}
+
+/// The checked paths that a scan stays in, or none for the whole checkout. A missing path is an error: an empty answer
+/// would read as "no match".
+fn scan_scopes(p: Policy, paths: Vec<str>, rev: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    if paths.len() > 256 { fail bgit.bad_args("at most 256 paths") }
+    let list: Vec<str> = []
+    for raw in paths {
+        if raw == "" { fail bgit.bad_args("empty path") }
+        let rel = rel_arg(p, raw)
+        if rel == "" { return [] }
+        if rev == "" { rel = check_read_path(p, rel)? } else { require_path(p, rel)? }
+        list.push(move rel)
+    }
+    list.sort()
+    let out: Vec<str> = []
+    for path in list {
+        let covered = for kept in out { if bcode.util.inside(path, kept) { break true } } else { false }
+        if !covered { out.push(path.clone()) }
+    }
+    move out
+}
+
+struct Kind { extension: str, files: u64 = 0, bytes: u64 = 0 }
+
+const TOP_KINDS: u64 = 10
+
+/// Counts in place of paths: files, bytes and the most frequent extensions.
+fn stats_answer(files: Vec<Listed>, json: bool) -> str {
+    let kinds: Vec<Kind> = []
+    let place: Map<str, u64> = Map.new()
+    let bytes: u64 = 0
+    for f in files {
+        bytes += f.bytes
+        let ext = bcode.util.ext(f.path)
+        let at = if place.get_view(ext) is .Some(i) { i } else { kinds.len() }
+        if at == kinds.len() { place.insert(ext.clone(), at); kinds.push(Kind { extension: ext }) }
+        kinds[at].files += 1
+        kinds[at].bytes += f.bytes
+    }
+    kinds.sort_by { a, b =>
+        if a.files != b.files { b.files.cmp(a.files) } else if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { a.extension.cmp(b.extension) }
+    }
+    let rows: Vec<str> = []
+    let rest = Kind { extension: "" }
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        if i >= TOP_KINDS { rest.files += k.files; rest.bytes += k.bytes; continue }
+        // A name with spaces after its last dot has no real extension, but it is what the name says.
+        let label = clip(k.extension, 32)
+        rows.push(if json { "{\"extension\":${quoted(label)},\"files\":${k.files},\"bytes\":${k.bytes}}" }
+            else { "${if label == "" { "(none)" } else { label }}  ${counted(k.files, "file")}, ${size_text(k.bytes)}" })
+    }
+    let hidden = kinds.len() - rows.len()
+    if json {
+        return "{\"files\":${files.len()},\"bytes\":$bytes,\"extensions\":[${std.text.join(rows, ",")}],\"other\":{\"extensions\":$hidden,\"files\":${rest.files},\"bytes\":${rest.bytes}}}"
+    }
+    if hidden > 0 { rows.push("other ($hidden extensions)  ${counted(rest.files, "file")}, ${size_text(rest.bytes)}") }
+    "${counted(files.len(), "file")}, ${size_text(bytes)}\n${std.text.join(rows, "\n")}"
+}

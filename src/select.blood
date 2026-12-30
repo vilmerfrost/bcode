@@ -1,0 +1,287 @@
+namespace bcode
+
+// What `read` shows: lines, one declaration, one Markdown section, or several of these in one answer.
+
+struct Target {
+    path: str = ""
+    symbol: str = ""
+    section: str = ""
+    start: u64 = 1
+    end: u64 = std.u64.MAX
+    slices: str = ""
+}
+
+const MAX_TARGETS: u64 = 64
+/// All files of one batch together. One file has the limit of a single read.
+const MAX_BATCH: u64 = 67108864
+
+struct Heading { line: u64, level: u64, title: str }
+
+/// The run of `c` that starts at `from`.
+priv fn run_of(line: view str, from: u64, c: u8) -> u64 {
+    let i = from
+    while i < line.len() && line.byte(i) == c { i += 1 }
+    i - from
+}
+
+/// The ATX headings of a Markdown file. A `#` inside a fenced code block is no heading.
+fn headings(data: str) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    let n: u64 = 0
+    let mark: u8 = 0
+    let width: u64 = 0
+    for line in std.text.lines_views(data) {
+        n += 1
+        let pad = run_of(line, 0, ' ')
+        if pad > 3 || pad == line.len() { continue }
+        let c = line.byte(pad)
+        if c == '`' || c == '~' {
+            let size = run_of(line, pad, c)
+            if mark == 0 {
+                // Text with a backtick behind three of them is inline code.
+                if size >= 3 && !(c == '`' && line[pad + size..].contains("`")) { mark = c; width = size }
+            } else if c == mark && size >= width && std.text.trim_view(line[pad + size..]).is_empty() { mark = 0 }
+            continue
+        }
+        if mark != 0 || c != '#' { continue }
+        let level = run_of(line, pad, '#')
+        let rest = line[pad + level..]
+        if level > 6 || !(rest.is_empty() || rest.byte(0) == ' ' || rest.byte(0) == '\t') { continue }
+        let title = std.text.trim_view(rest).to_owned()
+        // A closing run of # belongs to the mark, not to the title.
+        let hi = title.len()
+        while hi > 0 && title.byte(hi - 1) == '#' { hi -= 1 }
+        if hi == 0 { title = "" } else if hi < title.len() && bcode.util.is_space(title.byte(hi - 1)) { title = title[..hi].trim().clone() }
+        out.push(Heading { line: n, level, title })
+    }
+    move out
+}
+
+/// The anchor that GitHub gives a heading: lower case, no punctuation, a dash for each space.
+fn slug(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if c == ' ' || c == '-' { out.push_byte('-') } else if bcode.util.is_word(c) { out.push_byte(bcode.util.low(c)) }
+    }
+    bcode.util.text(out)
+}
+
+priv fn is_markdown(path: str) -> bool {
+    let ext = bcode.util.ext(path)
+    for x in [".md", ".markdown", ".mdx", ".mdc", ".mkd"] { if ext == x { return true } }
+    false
+}
+
+/// The names that are most like `want`, for an error that saves a second look.
+priv fn near(want: str, names: Vec<str>) -> str {
+    let key = slug(want)
+    let list: Vec<str> = []
+    for close in [true, false] {
+        for name in names {
+            let have = slug(name)
+            if list.len() >= 8 { break }
+            if name == "" || list.contains(name) || close != (key != "" && have != "" && (have.contains(key) || key.contains(have))) { continue }
+            list.push(clip(name, 64))
+        }
+    }
+    if list.is_empty() { "" } else { " Try: ${std.text.join(list, ", ")}" }
+}
+
+/// The heading `want` up to the next heading of the same or a higher level. `want` is a title, a title with its `#`
+/// marks, or an anchor, where `build-1` is the second `Build`.
+fn section_lines(path: str, data: str, want: str) -> (u64, u64) fails { bgit.GitError } {
+    if !is_markdown(path) { fail bgit.bad_args("a section needs a Markdown file") }
+    let list = headings(data)
+    let level = run_of(want, 0, '#')
+    let title = want[level..].trim().clone()
+    // "## Build" asks for a level too. "#build" is an anchor.
+    let exact = level > 0 && level < want.len() && want.byte(level) == ' '
+    let found = list.len()
+    for i in 0..list.len() { if list[i].title == title && (!exact || list[i].level == level) { found = i; break } }
+    if found == list.len() {
+        let seen: Map<str, u64> = Map.new()
+        let key = slug(title)
+        for i in 0..list.len() {
+            let base = slug(list[i].title)
+            let turn: u64 = seen.get(base) ?? 0
+            seen.insert(base.clone(), turn + 1)
+            let anchor = if turn == 0 { move base } else { "$base-$turn" }
+            if key != "" && anchor == key && (!exact || list[i].level == level) { found = i; break }
+        }
+    }
+    if found == list.len() { fail bgit.bad_args("no section ${quoted(clip(want, 64))}.${near(title, [h.title.clone() for h in list])}") }
+    let end = std.num.max(bcode.code.line_count(data), list[found].line)
+    for h in list[found + 1..] { if h.level <= list[found].level { end = h.line - 1; break } }
+    (list[found].line, end)
+}
+
+priv fn leaf(name: str) -> str { let at = name.rfind(".") ?? return name.clone(); name[at + 1..].clone() }
+
+/// The declarations that `want` names: the full name, `Parent.name`, or the last part of a dotted name. The best kind of
+/// match wins, and every declaration of that kind is given, because an overload cannot be told apart by name.
+fn named_symbols(syms: Vec<bcode.code.Sym>, want: str) -> Vec<bcode.code.Sym> {
+    for kind in 0u64..3 {
+        let out: Vec<bcode.code.Sym> = []
+        for s in syms {
+            let hit = match kind {
+                0 => s.name == want
+                1 => s.parent != "" && want == "${s.parent}.${s.name}"
+                _ => !want.contains(".") && s.name.contains(".") && leaf(s.name) == want
+            }
+            if !hit || s.start == 0 || s.end < s.start { continue }
+            // A constructor inside a class of the same name is already part of it.
+            let inside = for o in out { if o.start <= s.start && s.end <= o.end { break true } } else { false }
+            if !inside && out.len() < 16 { out.push(s.clone()) }
+        }
+        if !out.is_empty() { return move out }
+    }
+    []
+}
+
+fn symbol_lines(p: Policy, path: str, data: str, want: str) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { bgit.GitError } {
+    let lang = language(path)
+    if lang == "text" { fail bgit.bad_args("no symbols for this kind of file. Use a line range, or a section for Markdown") }
+    let syms = symbols(p, lang, data)
+    let found = named_symbols(syms, want)
+    if found.is_empty() { fail bgit.bad_args("no symbol ${quoted(clip(want, 64))}.${near(want, [s.name.clone() for s in syms])}") }
+    [(s.start, s.end) for s in found]
+}
+
+/// A plain query for the lines of one target. The caller sets `arg` to the real path of the file.
+fn target_query(q: Query, t: Target) -> Query {
+    let one = Query { op: "read", arg: t.path.clone(), rev: q.rev.clone(), symbol: t.symbol.clone(), section: t.section.clone(), start: t.start, end: t.end, slices: t.slices.clone(), json: q.json }
+    move one
+}
+
+/// The ranges to read, and the JSON keys that tell what was asked for.
+fn selection(p: Policy, q: Query, data: str) -> (Vec<(u64, u64)>, str) needs { std.sys.Fs } fails { bgit.GitError } {
+    if q.symbol != "" {
+        let list = symbol_lines(p, q.arg, data, q.symbol)?
+        let n = list.len()
+        return (move list, "\"symbol\":${quoted(q.symbol)},\"matches\":$n,")
+    }
+    if q.section != "" { return ([section_lines(q.arg, data, q.section)?], "\"section\":${quoted(q.section)},") }
+    (ranges(q)?, "")
+}
+
+/// Which text of a failure may be shown: usage errors, and the fixed notices that name no path.
+fn failure_text(code: bgit.Code, message: str) -> str { if code is .BadArgs || code is .Refused && read_notice(message) { message.clone() } else { "" } }
+
+struct Piece { path: str, extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "" }
+
+/// Shares of `cap`: small wants are met in full, and the large ones split the rest evenly.
+fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
+    let out = Vec.filled(wants.len(), 0u64)
+    let order = [i for i in 0..wants.len()]
+    order.sort_by { a, b => if wants[a] != wants[b] { wants[a].cmp(wants[b]) } else { a.cmp(b) } }
+    let left = cap
+    for k in 0..order.len() {
+        let give = std.num.min(wants[order[k]], left / (order.len() - k))
+        out[order[k]] = give
+        left -= give
+    }
+    move out
+}
+
+/// Several targets in one answer, in the order they were asked for. One that fails says so in its place and the others
+/// are still read. A file that is named twice is read once.
+fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if q.targets.len() > MAX_TARGETS { fail bgit.bad_args("at most $MAX_TARGETS targets") }
+    let texts: Vec<str> = []
+    let known: Map<str, u64> = Map.new()
+    let held: u64 = 0
+    let pieces: Vec<Piece> = []
+    for t in q.targets {
+        let one = Piece { path: t.path.clone() }
+        try {
+            if t.path == "" { fail bgit.bad_args("missing path") }
+            let path = working_path(p, t.path, q.rev)?
+            let at = if known.get_view(path) is .Some(i) { i } else { texts.len() }
+            if at == texts.len() {
+                let data = source(p, path, q.rev, MAX_READ)?
+                if held + data.len() > MAX_BATCH { fail bgit.bad_args("batch over ${MAX_BATCH / 1048576} MiB. Read this file by itself") }
+                held += data.len()
+                texts.push(move data)
+                known.insert(path.clone(), at)
+            }
+            let ask = target_query(q, t)
+            ask.arg = path.clone()
+            let (want, extra) = selection(p, ask, texts[at])?
+            one.want = move want
+            one.file = at
+            one.extra = "${resolved_key(p, t.path, path)}$extra"
+            let whole = page(one.want, texts[at], cap)
+            one.size = if whole.cut { cap } else { whole.body.len() }
+        } catch { bgit.GitError { code, message } => {
+            one.error = code.slug()
+            one.why = failure_text(code, message)
+            failed += 1
+        } }
+        pieces.push(move one)
+    }
+    let budget = shares([one.size for one in pieces], cap)
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let cut = false
+    for i in 0..pieces.len() {
+        let one = pieces[i]
+        if one.error != "" {
+            let why = if one.why == "" { one.error.clone() } else { one.why.clone() }
+            rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":${quoted(one.error)},\"message\":${quoted(why)}}" } else { "==> ${one.path} <==\n[error: $why]\n" })
+            continue
+        }
+        let part = page(one.want, texts[one.file], budget[i])
+        used += part.body.len()
+        if part.cut { cut = true }
+        if q.json { rows.push(page_json(one.path, one.extra, part)); continue }
+        let spans = std.text.join(["${s.0}..${s.1}" for s in part.spans], ",")
+        let row = "==> ${one.path}${if spans == "" { "" } else { ":$spans" }} <==\n${part.body}"
+        if !row.ends_with("\n") { row.push("\n") }
+        if part.cut { row.push(READ_CUT) }
+        rows.push(move row)
+    }
+    if !q.json { return std.text.join(rows, "\n") }
+    "{\"files\":[${std.text.join(rows, ",")}],\"count\":${pieces.len()},\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut}"
+}
+
+/// `read` of one target, with the file it leads to when that has another name.
+fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = working_path(p, q.arg, q.rev)?
+    let data = source(p, path, q.rev, MAX_READ)?
+    let request = q.clone()
+    let asked = rel_arg(p, q.arg)
+    request.arg = path.clone()
+    let (want, extra) = selection(p, request, data)?
+    if q.symbol != "" || q.section != "" { request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",") }
+    request.arg = move asked
+    read_answer(request, "${resolved_key(p, q.arg, path)}$extra", data, cap)?
+}
+
+test "Markdown headings, anchors and code fences" {
+    let doc = "# Top\nintro\n\n## Build ##\none\n```sh\n# not a heading\n```\n### Deep `x` & y\ntwo\n## Build\nthree\n~~~\n## no\n```\n~~~\n   ## Last #hash\nend\n    ## indented code\n#nospace\n"
+    assert [h.title.clone() for h in headings(doc)] == ["Top", "Build", "Deep `x` & y", "Build", "Last #hash"]
+    assert section_lines("a.md", doc, "Build")? == (4, 10)
+    assert section_lines("a.md", doc, "build-1")? == (11, 16) && section_lines("a.md", doc, "#build")? == (4, 10)
+    assert section_lines("a.md", doc, "deep-x--y")? == (9, 10) && section_lines("a.md", doc, "### Deep `x` & y")? == (9, 10)
+    assert section_lines("a.md", doc, "top")? == (1, 20) && section_lines("a.md", doc, "Last #hash")? == (17, 20)
+    for bad in ["not a heading", "no", "", "# Build", "build-2"] { assert (try section_lines("a.md", doc, bad)) is .Err(_) }
+    assert (try section_lines("a.txt", doc, "Top")) is .Err(_)
+    let why = try { let _ = section_lines("a.md", doc, "buil")?; "" } catch { bgit.GitError { message, .. } => message.clone() }
+    assert why == "no section \"buil\". Try: Build, Top, Deep `x` & y, Last #hash"
+}
+
+test "symbols by full, parent and last name" {
+    let syms = parse_symbols("python", "class A:\n    def go(self):\n        pass\nclass B:\n    def go(self): pass\ndef free(): pass\n")
+    assert [(s.start, s.end) for s in named_symbols(syms, "go")] == [(2, 3), (5, 5)]
+    assert [(s.start, s.end) for s in named_symbols(syms, "B.go")] == [(5, 5)] && named_symbols(syms, "A")[0].end == 3
+    assert named_symbols(syms, "GO").is_empty() && named_symbols(syms, "C.go").is_empty()
+    let own = parse_symbols("blood", "pub fn Rows.add(mut r: Rows) {\n}\nfn add() {}\n")
+    assert named_symbols(own, "add")[0].start == 3 && named_symbols(own, "Rows.add")[0].start == 1
+    assert [s.name.clone() for s in named_symbols(parse_symbols("blood", "fn A.x() {}\nfn B.x() {}\n"), "x")] == ["A.x", "B.x"]
+}
+
+test "a batch budget meets small wants first" {
+    assert shares([10, 100, 1000], 300) == [10, 100, 190] && shares([500, 500], 300) == [150, 150]
+    assert shares([], 5) == [] && shares([7, 0], 5) == [5, 0]
+}

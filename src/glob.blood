@@ -179,6 +179,53 @@ fn in_class(g: Glob, from: u64, to: u64, neg: bool, c: u8) -> bool {
     hit != neg
 }
 
+/// `at` and every state behind it that needs no input, one bit each. For patterns under 64 tokens.
+fn enter(toks: Vec<Tok>, at: u64) -> u64 {
+    let on: u64 = 0
+    let i = at
+    loop {
+        on |= 1u64 << i
+        if i == toks.len() || !(toks[i] is .Star | .All | .Deep) { return on }
+        i += 1
+    }
+}
+
+/// `walk_long` for patterns under 64 tokens: two words on the stack hold all states, so a match allocates nothing.
+/// `on` holds the states that may start their token, `deep` those inside a `**/`.
+fn walk(g: Glob, s: Seq, path: str) -> bool {
+    let n = s.toks.len()
+    if n >= 64 { return walk_long(g, s, path) }
+    let on = enter(s.toks, 0)
+    let deep: u64 = 0
+    for k in 0..path.len() {
+        let c = std.text.byte(path, k)
+        if g.fold { c = bcode.util.low(c) }
+        let next: u64 = 0
+        let inside: u64 = 0
+        let left = on | deep
+        while left != 0 {
+            let i = left.trailing_zeros()
+            left &= left - 1
+            if i == n { continue }
+            match s.toks[i] {
+                .Lit(x) => if x == c { next |= enter(s.toks, i + 1) }
+                .One => if c != '/' { next |= enter(s.toks, i + 1) }
+                .Class { from, to, neg } => if in_class(g, from, to, neg, c) { next |= enter(s.toks, i + 1) }
+                .Star => if c != '/' { next |= enter(s.toks, i) }
+                .All => next |= enter(s.toks, i)
+                .Deep => {
+                    inside |= 1u64 << i
+                    if c == '/' { next |= enter(s.toks, i + 1) }
+                }
+            }
+        }
+        if next | inside == 0 { return false }
+        on = next
+        deep = inside
+    }
+    on & (1u64 << n) != 0
+}
+
 /// Marks: bit 0 of a state is "may start this token", bit 1 is "inside this `**/`".
 fn spread(toks: Vec<Tok>, mut marks: Vec<u8>) {
     for i in 0..toks.len() {
@@ -187,15 +234,17 @@ fn spread(toks: Vec<Tok>, mut marks: Vec<u8>) {
     }
 }
 
-fn walk(g: Glob, s: Seq, path: str) -> bool {
+/// For 64 tokens or more. Two buffers serve the whole path.
+fn walk_long(g: Glob, s: Seq, path: str) -> bool {
     let n = s.toks.len()
     let now: Vec<u8> = Vec.filled(n + 1, 0u8)
+    let next: Vec<u8> = Vec.filled(n + 1, 0u8)
     now[0] = 1
     spread(s.toks, mut now)
     for k in 0..path.len() {
         let c = std.text.byte(path, k)
         if g.fold { c = bcode.util.low(c) }
-        let next: Vec<u8> = Vec.filled(n + 1, 0u8)
+        for i in 0..=n { next[i] = 0 }
         let live = false
         for i in 0..n {
             let m = now[i]
@@ -218,7 +267,7 @@ fn walk(g: Glob, s: Seq, path: str) -> bool {
         for i in 0..n {
             if (next[i] & 1) != 0 && (s.toks[i] is .Star | .All | .Deep) { next[i + 1] = next[i + 1] | 1 }
         }
-        now = move next
+        std.mem.swap(mut now, mut next)
     }
     (now[n] & 1) != 0
 }
@@ -270,6 +319,23 @@ test "glob forms" {
     assert hit("**/node_modules", "a/node_modules") && !hit("**/node_modules", "a/node_modules/x")
     assert hit("**/id_rsa*", "k/id_rsa.pub") && hit("a*b*c", "axxbyyc") && !hit("a*b*c", "axxbyy")
     assert hit("**/a/**/b", "x/a/b") && hit("**/a/**/b", "a/y/z/b") && !hit("**/a/**/b", "xa/b")
+}
+
+test "the stack matcher and the long matcher agree" {
+    let paths = ["", "a", "a/b", "a/b/c.py", "src/x/y/a.ts", "srcx/a.ts", "axxbyyc", "a/y/z/b", "x/d.md", "node_modules/x", "é/ü.md", "a//b", "/a", "a/", "ABC/d.PY"]
+    for fold in [false, true] {
+        for pat in ["**", "**/*", "*", "a*b*c", "src/**/a.ts", "**/a/**/b", "a/**", "**/[!a-c]*.md", "[a-c]*/?*", "**/?.md", "*/", "**/*.p[yY]", "a?b", "**/**/b", "{a,x}/**/*", "?"] {
+            let g = compile(pat, fold)?
+            for path in paths { for s in g.seqs { assert walk(g, s, path) == walk_long(g, s, path) } }
+        }
+    }
+    let long: str = ""
+    for _ in 0..40 { long.push("a*") }
+    let g = compile(long, false)?
+    assert g.seqs[0].toks.len() == 80
+    let text: str = ""
+    for _ in 0..40 { text.push("ab") }
+    assert g.matches(text) && !g.matches(text[2..]) && !g.matches("$text/x")
 }
 
 test "bad globs" {

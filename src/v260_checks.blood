@@ -1,0 +1,405 @@
+namespace bcode
+
+// The features and the borders of 2.6.0. Each check runs as a test and as a torture check.
+
+fn json_of(p: Policy, args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    std.json.Value.parse_bytes(execute(p, options(args)?.q)?) ?? fail bgit.bad_args("no JSON")
+}
+
+fn item(v: std.json.Value, key: str, at: u64) -> std.json.Value {
+    let list = v.get(key) ?? return std.json.Value.Null
+    list.at(at) ?? std.json.Value.Null
+}
+
+fn count_of(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 999999 } else { 999999 } }
+
+fn refusal(p: Policy, name: str, why: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    for tool in ["code_read", "code_outline"] {
+        let reply = rpc_tool(p, tool, "{\"path\":${quoted(name)}}")
+        if !reply.contains("\"isError\":true") || !reply.contains("\"text\":${quoted(why)}") || reply.contains(MARK) { return false }
+    }
+    // One bad target of a batch says the same, and the good one is still read.
+    let batch = rpc_tool(p, "code_read", "{\"slices\":[{\"path\":${quoted(name)}},{\"path\":\"docs/guide.md\"}]}")
+    batch.contains(why) && batch.contains("inside text") && !batch.contains(MARK)
+}
+
+// A link is as good as the file it leads to, and never better.
+fn link_read_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/repo"
+    let p = Policy { root: root.clone() }
+    for dir in ["docs", "deep/er", ".git", ".ssh", ".aws", ".gnupg"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    std.sys.Fs.make_dir_all("$base/outside")?
+    std.sys.write_text("$root/docs/guide.md", "# Guide\ninside text\n")?
+    std.sys.write_text("$base/outside/visible.md", MARK)?
+    for link in [("docs/guide.md", "in.md"), ("docs", "folder"), ("in.md", "chain.md"), ("$root/docs/guide.md", "full.md"), ("../../docs/guide.md", "deep/er/up.md"), ("$base/outside/back.md", "round.md")] {
+        std.sys.Fs.symlink(link.0, "$root/${link.1}")?
+    }
+    std.sys.Fs.symlink("$root/docs/guide.md", "$base/outside/back.md")?
+    for name in ["in.md", "folder/guide.md", "chain.md", "full.md", "deep/er/up.md", "round.md", "./in.md", "$root/in.md"] {
+        let v = json_of(p, ["read", name.clone(), "--json"])?
+        if field(v, "content") != "# Guide\ninside text\n" || field(v, "resolved_path") != "docs/guide.md" { return false }
+        if !rpc_tool(p, "code_read", "{\"path\":${quoted(name)},\"section\":\"guide\"}").contains("inside text") { return false }
+        if !execute(p, Query { op: "outline", arg: name.clone() })?.contains("total_lines") { return false }
+    }
+    if execute(p, Query { op: "read", arg: "docs/guide.md" })?.contains("resolved_path") { return false }
+    // A search in a linked folder names the real files, once.
+    if execute(p, options(["search", "inside", "folder", "docs", "-l"])?.q)? != "docs/guide.md" { return false }
+    // Out of the root, by a file, a folder and two hops.
+    for link in [("../outside/visible.md", "out.md"), ("$base/outside", "away"), ("out.md", "out2.md")] { std.sys.Fs.symlink(link.0, "$root/${link.1}")? }
+    for name in ["out.md", "away/visible.md", "out2.md"] { if !refusal(p, name, READ_LINK) { return false } }
+    // Into every kind of secret, also through another link and through a folder.
+    let n: u64 = 0
+    for secret in [".env", ".env.local", ".ssh/id_rsa", ".ssh/config", ".aws/credentials", ".gnupg/ring", "docs/server.key", "docs/cert.PEM", "docs/credentials.json", ".git/config", "bcode.toml"] {
+        n += 1
+        std.sys.write_text("$root/$secret", MARK)?
+        std.sys.Fs.symlink(secret, "$root/plain$n.md")?
+        std.sys.Fs.symlink("plain$n.md", "$root/twice$n.md")?
+        if !refusal(p, "plain$n.md", READ_OPAQUE) || !refusal(p, "twice$n.md", READ_OPAQUE) { return false }
+        if !denied(p, options(["search", MARK, "plain$n.md"])?.q) { return false }
+    }
+    std.sys.Fs.symlink(".aws", "$root/cloud")?
+    std.sys.Fs.symlink("nowhere", "$root/dangling")?
+    std.sys.Fs.symlink("ring_b", "$root/ring_a")?
+    std.sys.Fs.symlink("ring_a", "$root/ring_b")?
+    for name in ["cloud/credentials", "dangling", "ring_a"] { if !refusal(p, name, READ_OPAQUE) { return false } }
+    // Scans list no link at all.
+    if execute(p, Query { op: "glob", arg: "*.md", json: false })? != "docs/guide.md" { return false }
+    link_race_check(p)?
+}
+
+// The link flips between a public file and a secret while it is read.
+priv fn flip(root: str) -> bool needs { std.sys.Fs } {
+    for i in 0..300 {
+        std.sys.Fs.symlink(if i % 2 == 0 { ".env" } else { "docs/guide.md" }, "$root/next") ?? return false
+        std.sys.Fs.rename("$root/next", "$root/flip.md") ?? return false
+    }
+    true
+}
+
+priv fn link_race_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.symlink("docs/guide.md", "${p.root}/flip.md")?
+    let safe = true
+    scope {
+        let writer = fork { flip(p.root) }
+        for _ in 0..300 {
+            let body = execute(p, Query { op: "read", arg: "flip.md" }) ?? continue
+            if body.contains(MARK) || !body.contains("inside text") { safe = false }
+        }
+        if !std.tasks.Task.join_ok(move writer) { safe = false }
+    }
+    safe
+}
+
+// `paths` narrows a scan to files and folders, never to names that only start alike.
+fn paths_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    for dir in ["src/deep", "srcx", "lib", "gen"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+    for file in ["src/a.ts", "src/deep/b.ts", "src/deep/c.js", "srcx/d.ts", "lib/a.ts", "lib/z.ts", "gen/out.ts", "top.ts", "src/deep/no.log"] { std.sys.write_text("$root/$file", "function hit() {}\n")? }
+    std.sys.write_text("$root/.gitignore", "gen/\n")?
+    std.sys.write_text("$root/src/.gitignore", "*.log\n")?
+    std.sys.write_text("$root/src/.env", "hit $MARK")?
+    let cases: Vec<(Vec<str>, str)> = [
+        (["src"], "src/a.ts\nsrc/deep/b.ts\nsrc/deep/c.js"), (["./src/deep/"], "src/deep/b.ts\nsrc/deep/c.js"), (["$root/lib"], "lib/a.ts\nlib/z.ts"),
+        (["src/deep/b.ts", "lib/a.ts"], "lib/a.ts\nsrc/deep/b.ts"), (["src", "src/deep", "src/a.ts"], "src/a.ts\nsrc/deep/b.ts\nsrc/deep/c.js"),
+        (["gen"], "gen/out.ts"), (["."], "lib/a.ts\nlib/z.ts\nsrc/a.ts\nsrc/deep/b.ts\nsrc/deep/c.js\nsrcx/d.ts\ntop.ts"),
+    ]
+    for one in cases {
+        let q = Query { op: "search", arg: "hit", paths: one.0.clone(), files_only: true, json: false }
+        if execute(p, q)? != one.1 { return false }
+        q.op = "glob"
+        q.arg = "*.?s"
+        if execute(p, q)? != one.1 { return false }
+        let list = std.json.encode(one.0)
+        let reply = rpc_tool(p, "code_search", "{\"pattern\":\"hit\",\"paths\":$list,\"files_only\":true}")
+        for file in one.1.split("\n") { if !reply.contains(file) { return false } }
+        if !reply.contains("\\\"total\\\":${one.1.split("\n").len()},") { return false }
+    }
+    // Both filters have to agree.
+    let both = Query { op: "search", arg: "hit", paths: ["src", "lib"], globs: ["*.ts", "!z.ts"], files_only: true, json: false }
+    if execute(p, both)? != "lib/a.ts\nsrc/a.ts\nsrc/deep/b.ts" { return false }
+    both.globs = ["!deep"]
+    if execute(p, both)? != "lib/a.ts\nlib/z.ts\nsrc/a.ts" { return false }
+    // The CLI spellings: more words, --path, and both.
+    let spellings: Vec<Vec<str>> = [["search", "hit", "src/deep", "lib/a.ts", "-l"], ["search", "--path", "src/deep", "hit", "--path=lib/a.ts", "-l"], ["search", "hit", "lib/a.ts", "-l", "--path", "src/deep"]]
+    for args in spellings {
+        if execute(p, options(args)?.q)? != "lib/a.ts\nsrc/deep/b.ts\nsrc/deep/c.js" { return false }
+    }
+    let pack = execute(p, options(["pack", "--task", "hit", "--path", "lib"])?.q)?
+    if !pack.contains("lib/a.ts") || pack.contains("src/") { return false }
+    // A wrong path is an error and not an empty answer. An empty list is no path at all.
+    for bad in ["missing", "../outside", "/etc", "src/.env", "src/a.ts/x", ""] {
+        if !denied(p, Query { op: "search", arg: "hit", paths: [bad.clone()] }) { return false }
+    }
+    bad_request(p, "code_search", r#"{"pattern":"hit","paths":[7]}"#) && rpc_tool(p, "code_search", r#"{"pattern":"hit","paths":[]}"#).contains("top.ts")
+}
+
+// The same scope over the tree of a commit.
+fn ref_paths_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.git/refs/heads")?
+    let file = put_object(root, "blob", OLD)?
+    let inner = put_object(root, "tree", one_entry("100644", "a.blood", file))?
+    let tree = one_entry("40000", "lib", inner)
+    tree.push_bytes(one_entry("100644", "library.blood", file))
+    tree.push_bytes(one_entry("40000", "src", inner))
+    commit_tree(root, tree)?
+    let p = Policy { root: root.clone() }
+    let q = Query { op: "search", arg: "old_value", rev: "HEAD", paths: ["lib"], files_only: true, json: false }
+    if execute(p, q)? != "lib/a.blood" { return false }
+    q.paths = ["src/a.blood", "library.blood"]
+    if execute(p, q)? != "library.blood\nsrc/a.blood" { return false }
+    // Historical files take the same selectors.
+    let v = json_of(p, ["read", "lib/a.blood", "--symbol", "old_value", "library.blood", "--start", "2", "--end", "2", "--ref", "HEAD", "--json"])?
+    q.paths = ["../lib"]
+    field(item(v, "files", 0), "content") == OLD && field(item(v, "files", 1), "content") == "    23\n" && denied(p, q)
+}
+
+const APP: str = "import x\n\nclass App {\n  start() {\n    return 1\n  }\n  stop() {}\n}\n\nexport function helper() {\n  return 2\n}\n"
+const DOC: str = "# Top\n\nintro\n\n## Build it\n\nsteps\n\n### Deep\n\nmore\n\n## Next\n\nend\n"
+
+fn batch_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.write_text("$root/src/app.ts", APP)?
+    std.sys.write_text("$root/doc.md", DOC)?
+    std.sys.write_text("$root/.env", MARK)?
+    // One target keeps the plain answer and gains the name of what was asked for.
+    let one = json_of(p, ["read", "src/app.ts", "--symbol", "App.start", "--json"])?
+    if field(one, "content") != "  start() {\n    return 1\n  }\n" || field(one, "symbol") != "App.start" || count_of(one, "matches") != 1 || count_of(one, "total_lines") != 12 { return false }
+    if execute(p, options(["read", "doc.md", "--section", "## Build it"])?.q)? != "## Build it\n\nsteps\n\n### Deep\n\nmore\n\n" { return false }
+    if execute(p, options(["read", "doc.md", "--section=next"])?.q)? != "## Next\n\nend\n" { return false }
+    let args: Vec<str> = ["read", "src/app.ts", "--symbol", "helper", "doc.md", "--section", "Deep", "src/app.ts", "--slices", "1..1,3..3", "doc.md", "--start", "15", "--json"]
+    let v = json_of(p, args)?
+    let want = ["export function helper() {\n  return 2\n}\n", "### Deep\n\nmore\n\n", "import x\nclass App {\n", "end\n"]
+    if count_of(v, "count") != 4 || count_of(v, "errors") != 0 || flag(v, "truncated") { return false }
+    for i in 0..want.len() { if field(item(v, "files", i), "content") != want[i] { return false } }
+    // MCP names the same targets in `slices`. A slice without a path takes the one of the call.
+    let call = r#"{"path":"src/app.ts","slices":[{"symbol":"helper"},{"path":"doc.md","section":"Deep"},{"start_line":1,"end_line":1}]}"#
+    let reply = rpc_tool(p, "code_read", call)
+    for text in ["return 2", "### Deep", "import x", "\\\"count\\\":3"] { if !reply.contains(text) { return false } }
+    // Ranges alone stay one file.
+    let plain = rpc_tool(p, "code_read", r#"{"path":"doc.md","slices":[{"start_line":1,"end_line":1},{"start_line":3,"end_line":3}]}"#)
+    if !plain.contains("\\\"total_lines\\\":15") || plain.contains("\\\"files\\\"") { return false }
+    // A failure stays in its place, names no secret and does not stop the rest.
+    let mixed = json_of(p, ["read", ".env", "doc.md", "--end", "1", "absent", "src/app.ts", "--symbol", "nope", "doc.md", "--section", "nope", "--json"])?
+    if count_of(mixed, "errors") != 4 || field(item(mixed, "files", 1), "content") != "# Top\n" || field(item(mixed, "files", 0), "message") != READ_OPAQUE ||
+        field(item(mixed, "files", 2), "message") != READ_MISSING || !field(item(mixed, "files", 3), "message").contains("Try: App") || !field(item(mixed, "files", 4), "message").contains("Try: Top") { return false }
+    let text = execute(p, options(["read", "doc.md", "--end", "1", ".env", "src/app.ts", "--symbol", "helper"])?.q)?
+    if text != "==> doc.md:1..1 <==\n# Top\n\n==> .env <==\n[error: $READ_OPAQUE]\n\n==> src/app.ts:10..12 <==\nexport function helper() {\n  return 2\n}\n" { return false }
+    // Every budget holds, whole lines only, and a large file leaves room for the small ones.
+    let large: str = ""
+    for i in 0..400 { large.push("line $i\n") }
+    std.sys.write_text("$root/large.txt", large)?
+    for cap in [1u64, 7, 40, 200, 1000] {
+        args = ["read", "large.txt", "doc.md", "--end", "1", "large.txt", "--start", "300", "--max-tokens", "$cap", "--json"]
+        let part = json_of(p, args)?
+        if count_of(part, "tokens") > cap || !flag(part, "truncated") { return false }
+        if cap >= 40 && (field(item(part, "files", 1), "content") != "# Top\n" || !large.starts_with(field(item(part, "files", 0), "content"))) { return false }
+    }
+    let clashes: Vec<Vec<str>> = [["read", "a", "--symbol", "x", "--start", "1"], ["read", "a", "--section", "x", "--symbol", "y"], ["read", "a", "--symbol", "x", "--symbol", "y"], ["read", "--symbol", "x"]]
+    for bad in clashes { if complaint(bad) == "" { return false } }
+    for bad in [r#"{"slices":[{"symbol":"x"}]}"#, r#"{"path":"doc.md","slices":[{}]}"#, r#"{"path":"doc.md","slices":[{"symbol":"x","section":"y"}]}"#, r#"{"path":"doc.md","symbol":"x","section":"y"}"#,
+                r#"{"path":"doc.md","symbol":"x","slices":"1..2"}"#, r#"{"path":"doc.md","start_line":2,"section":"Top"}"#, r#"{"path":"doc.md","slices":[{"path":7}]}"#, r#"{}"#] {
+        let reply = rpc_tool(p, "code_read", bad)
+        if !reply.contains("bad_args") { return false }
+    }
+    let many = Query { op: "read", arg: "doc.md" }
+    for _ in 0..65 { many.targets.push(Target { path: "doc.md" }) }
+    denied(p, many)
+}
+
+fn stats_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let p = Policy { root: root.clone() }
+    std.sys.Fs.make_dir_all("$root/src")?
+    for i in 0..3 { std.sys.write_text("$root/src/f$i.ts", "12345")? }
+    std.sys.write_text("$root/README.md", "0123456789")?
+    std.sys.write_text("$root/Makefile", "x")?
+    std.sys.write_text("$root/.env", MARK)?
+    std.sys.write_text("$root/src/site.pem", MARK)?
+    let all = execute(p, options(["glob", "--stats", "--json"])?.q)?
+    if all != r#"{"files":5,"bytes":26,"extensions":[{"extension":".ts","files":3,"bytes":15},{"extension":".md","files":1,"bytes":10},{"extension":"","files":1,"bytes":1}],"other":{"extensions":0,"files":0,"bytes":0}}"# { return false }
+    if execute(p, options(["glob", "*.ts", "--stats"])?.q)? != "3 files, 15 B\n.ts  3 files, 15 B" { return false }
+    if !rpc_tool(p, "code_glob", r#"{"pattern":"*","paths":["src"],"stats":true}"#).contains(r#"\"files\":3,\"bytes\":15"#) { return false }
+    for i in 0..14 { std.sys.write_text("$root/x.e$i", "ab")? }
+    let v = json_of(p, ["glob", "*", "--stats", "--json"])?
+    let other = v.get("other") ?? return false
+    let shown = v.get("extensions") ?? return false
+    count_of(v, "files") == 19 && shown.len() == TOP_KINDS && count_of(other, "extensions") == 7 && count_of(other, "files") == 7 && complaint(["search", "x", "--stats"]) != ""
+}
+
+fn dependency_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/app"
+    let store = "$base/store"
+    let site = "$root/.venv/lib/python3.12/site-packages"
+    let p = Policy { root: root.clone(), store: store.clone() }
+    let hash = std.enc.hex_32(std.hash.blake3("package"))
+    let lost = std.enc.hex_32(std.hash.blake3("moved"))
+    for dir in ["$store/$hash/src", "$base/outside", "$root/node_modules/web/lib", "$root/node_modules/web/node_modules/inner", "$root/node_modules/@org/kit", "$site/yaml", "$site/PyYAML-6.0.dist-info"] { std.sys.Fs.make_dir_all(dir)? }
+    let entry = "    LockedDep {\n      name: \"NAME\"\n      url: \"https://example.org/x.git\"\n      version: \"1.2.0\"\n      commit: \"0123456789abcdef\"\n      hash: \"blake3:HASH\"\n    }\n"
+    std.sys.write_text("$root/package.lock", "Lock {\n  deps: [\n${entry.replace("NAME", "tool").replace("HASH", hash)}${entry.replace("NAME", "gone").replace("HASH", lost)}${entry.replace("NAME", "sly").replace("HASH", "../outside")}  ]\n}\n")?
+    std.sys.write_text("$store/$hash/src/lib.blood", "/// Doc.\npub fn Box.open(b: Box) -> u64\n    needs { S }\n{\n    1\n}\n")?
+    std.sys.write_text("$store/$hash/src/lib_tests.blood", "fn open() {}\n")?
+    std.sys.write_text("$store/$hash/secret.key", "fn open() { $MARK }\n")?
+    std.sys.write_text("$base/outside/leak.blood", "fn open() { $MARK }\n")?
+    std.sys.write_text("$base/outside/leak.js", "function leak() { $MARK }\n")?
+    std.sys.Fs.symlink("$base/outside", "$store/$lost")?
+    std.sys.Fs.symlink("$base/outside/leak.blood", "$store/$hash/src/open.blood")?
+    std.sys.Fs.symlink("$base/outside", "$root/node_modules/evil")?
+    std.sys.Fs.symlink("$base/outside/leak.js", "$root/node_modules/web/leak.js")?
+    std.sys.Fs.symlink("web", "$root/node_modules/alias")?
+    std.sys.write_text("$root/node_modules/web/package.json", "{\"version\":\"4.5.6\"}")?
+    std.sys.write_text("$root/node_modules/web/lib/a.js", "export class View {\n  draw() {\n    return 1\n  }\n}\n")?
+    std.sys.write_text("$root/node_modules/web/.gitignore", "lib\n")?
+    std.sys.write_text("$root/node_modules/web/node_modules/inner/a.js", "class View { $MARK }\n")?
+    std.sys.write_text("$root/node_modules/web/.env.js", MARK)?
+    std.sys.write_text("$root/node_modules/@org/kit/index.ts", "export function boot(): void {}\n")?
+    std.sys.write_text("$site/PyYAML-6.0.dist-info/top_level.txt", "yaml\n_yaml\n../../x\n")?
+    std.sys.write_text("$site/yaml/__init__.py", "def safe_load(stream):\n    return stream\n")?
+    std.sys.write_text("$site/six.py", "def b(s): return s\n")?
+    std.sys.write_text("$root/.gitignore", "node_modules\n.venv\n")?
+    // Blood: from the lock file to the store, the whole signature and body, tests last.
+    let blood = json_of(p, ["dependency", "tool", "--symbol", "open", "--json"])?
+    let first = item(blood, "matches", 0)
+    if count_of(blood, "total") != 2 || field(first, "path") != "src/lib.blood" || field(item(blood, "matches", 1), "path") != "src/lib_tests.blood" { return false }
+    let full = json_of(p, ["dependency", "tool", "--symbol", "Box.open", "--json"])?
+    let own = item(full, "matches", 0)
+    if field(own, "content") != "pub fn Box.open(b: Box) -> u64\n    needs { S }\n{\n    1\n}\n" || field(own, "path") != "src/lib.blood" || field(own, "version") != "1.2.0" ||
+        field(own, "ecosystem") != "blood" || count_of(own, "start_line") != 2 || field(first, "ecosystem") != "blood" { return false }
+    // Node: ignore files and nested packages of the package do not count, and a link inside node_modules does.
+    for name in ["web", "alias"] {
+        let node = json_of(p, ["dependency", name.clone(), "--symbol", "View.draw", "--json"])?
+        if count_of(node, "total") != 1 || field(item(node, "matches", 0), "version") != "4.5.6" || field(item(node, "matches", 0), "content") != "  draw() {\n    return 1\n  }\n" { return false }
+    }
+    let class = json_of(p, ["dependency", "web", "--symbol", "View", "--json"])?
+    if count_of(class, "total") != 1 || !rpc_tool(p, "code_dependency", r#"{"package":"@org/kit","symbol":"boot"}"#).contains("export function boot()") { return false }
+    // Python: the name to install and the name to import, a folder and a single file.
+    for name in ["PyYAML", "pyyaml", "yaml"] {
+        let text = execute(p, options(["dependency", name.clone(), "--symbol", "safe_load"])?.q)?
+        if !text.contains("(python) __init__.py:1..2 <==\ndef safe_load(stream):\n    return stream\n") { return false }
+    }
+    if !execute(p, options(["dependency", "six", "--symbol", "b"])?.q)?.contains("six.py:1..1") { return false }
+    // Nothing outside a package, and no secret in it.
+    let wrong: Vec<Vec<str>> = [["dependency", "evil", "--symbol", "leak"], ["dependency", "web", "--symbol", "leak"], ["dependency", "gone", "--symbol", "open"], ["dependency", "sly", "--symbol", "open"],
+                 ["dependency", "../outside", "--symbol", "leak"], ["dependency", "web/lib", "--symbol", "View"], ["dependency", "/etc", "--symbol", "x"], ["dependency", "absent", "--symbol", "x"], ["dependency", "web"]]
+    for args in wrong {
+        let q = options(args)?.q
+        let why = try { let _ = execute(p, q)?; "" } catch { bgit.GitError { message, .. } => message.clone() }
+        if why == "" || why.contains(MARK) || why.contains(base) { return false }
+    }
+    for body in [execute(p, options(["dependency", "tool", "--symbol", "open", "--json"])?.q)?, execute(p, options(["dependency", "web", "--symbol", "View", "--json"])?.q)?] {
+        if body.contains(MARK) || body.contains(base) { return false }
+    }
+    // The budget cuts at a line and says so.
+    let cut = json_of(p, ["dependency", "web", "--symbol", "View", "--max-tokens", "25", "--json"])?
+    flag(cut, "truncated") && field(item(cut, "matches", 0), "content") == "export class View {\n"
+}
+
+fn worktrees_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    linked_fixture(base)?
+    let git = "$base/main/.git"
+    let head = std.sys.Fs.read_text("$git/refs/heads/main") ?? return false
+    let id = head.trim().clone()
+    let q = Query { op: "git", arg: "worktrees" }
+    let side = Policy { root: "$base/side" }
+    let v = std.json.Value.parse_bytes(execute(side, q)?) ?? return false
+    let main = item(v, "worktrees", 0)
+    let linked = item(v, "worktrees", 1)
+    if count_of(v, "count") != 2 || field(main, "path") != "$base/main" || !flag(main, "main") || flag(main, "current") || field(main, "head") != id || field(main, "branch") != "main" ||
+        field(linked, "path") != "$base/side" || !flag(linked, "current") || flag(linked, "main") || flag(linked, "locked") || flag(linked, "prunable") { return false }
+    // Detached and locked, then gone from the disk.
+    std.sys.Fs.make_dir_all("$git/worktrees/lost")?
+    std.sys.write_text("$git/worktrees/lost/HEAD", "$id\n")?
+    std.sys.write_text("$git/worktrees/lost/commondir", "../..\n")?
+    std.sys.write_text("$git/worktrees/lost/gitdir", "$base/lost/.git\n")?
+    std.sys.write_text("$git/worktrees/side/locked", "on a USB disk\n")?
+    let text = execute(side, Query { op: "git", arg: "worktrees", json: false })?
+    if text != "$base/main  ${id[..10]} [main]\n$base/lost  ${id[..10]} (detached HEAD) prunable\n$base/side  ${id[..10]} [main] locked: on a USB disk\n" { return false }
+    // The main checkout gives the same list and marks itself.
+    let v = std.json.Value.parse_bytes(execute(Policy { root: "$base/main" }, q)?) ?? return false
+    let lost = item(v, "worktrees", 1)
+    if !flag(item(v, "worktrees", 0), "current") || flag(item(v, "worktrees", 2), "current") || !flag(lost, "detached") || !flag(lost, "prunable") ||
+        field(lost, "prune_reason") == "" || field(item(v, "worktrees", 2), "lock_reason") != "on a USB disk" { return false }
+    // A linked admin file is refused, and so are arguments that the action does not take.
+    for bad in [Query { op: "git", arg: "worktrees", args: ["HEAD"] }, Query { op: "git", arg: "worktrees", rev: "HEAD" }, Query { op: "git", arg: "worktrees", paths: ["mod.blood"] }] { if !denied(side, bad) { return false } }
+    std.sys.Fs.remove("$git/worktrees/lost/gitdir")?
+    std.sys.Fs.symlink("$git/config", "$git/worktrees/lost/gitdir")?
+    denied(side, q) && rpc_tool(Policy { root: "$base/none" }, "git_inspect", r#"{"action":"worktrees"}"#).contains("\"isError\":true")
+}
+
+test "v260 links inside the root are read and escapes and secrets refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-links-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert link_read_check(canonical(dir.path())?)?
+    }
+}
+
+test "v260 paths scope search, glob and pack" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-paths-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        assert paths_check("$base/now")?
+        assert ref_paths_check("$base/then")?
+    }
+}
+
+test "v260 batch reads with symbols and sections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-batch-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert batch_check(canonical(dir.path())?)?
+    }
+}
+
+test "v260 glob statistics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-stats-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert stats_check(canonical(dir.path())?)?
+    }
+}
+
+test "v260 dependency symbols stay in their package" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-deps-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert dependency_check(canonical(dir.path())?)?
+    }
+}
+
+test "v260 worktrees with locks, detached heads and lost folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-worktrees-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert worktrees_check(canonical(dir.path())?)?
+    }
+}
+
+test "v260 a batch with a failed path exits 2 and prints the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-exit-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())?
+        std.sys.write_text("$root/a.txt", "good\n")?
+        for paths in [("absent", 2u8), ("a.txt", 0u8)] {
+            provide { std.sys.Stdio.Capture } {
+                let bytes = std.sync.Atomic.new(0u64)
+                assert run_counted(["read", "a.txt", paths.0.clone(), "--repo", root.clone()], bytes) == paths.1
+                assert std.sys.Stdio.Capture.stdout_text()?.starts_with("==> a.txt:1..1 <==\ngood\n\n==> ${paths.0}")
+            }
+        }
+    }
+}
+
+/// The torture run gives each check its own folder.
+fn v260_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    for name in ["links", "deps", "worktrees"] { std.sys.Fs.make_dir_all("$base/v260/$name")? }
+    let at = "$base/v260"
+    [("links inside the root, escapes, secrets and swaps", link_read_check("$at/links")?),
+     ("paths scope search, glob and pack", paths_check("$at/paths")? && ref_paths_check("$at/ref_paths")?),
+     ("batch reads with symbols, sections and budgets", batch_check("$at/batch")?),
+     ("glob statistics", stats_check("$at/stats")?),
+     ("dependency symbols in Blood, Node and Python packages", dependency_check("$at/deps")?),
+     ("worktrees with locks and lost folders", worktrees_check("$at/worktrees")?),
+     ("literal prefilter parity with and without case", prefilter_check())]
+}

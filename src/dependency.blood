@@ -1,0 +1,215 @@
+namespace bcode
+
+// `dependency PKG --symbol NAME`: the declaration of a name in an installed package, without a guess about where the
+// package lies. The package folder becomes the root of its own policy. Every read below it passes the same fence and the
+// same pinned reader as a checkout, so no link and no ".." in a package leads out of it.
+
+/// One installed copy of a package.
+struct Package {
+    kind: str
+    version: str
+    /// Where it was found, without a path outside the checkout.
+    origin: str
+    /// The canonical folder, and the one module in it when the package is a single file.
+    root: str
+    only: str = ""
+}
+
+/// "name" or "@scope/name". Nothing that could be a path to somewhere else.
+fn package_name(name: str) -> bool {
+    if name == "" || name.len() > 214 { return false }
+    let parts = name.split("/")
+    if parts.len() > 2 || (parts.len() == 2) != name.starts_with("@") { return false }
+    for i in 0..parts.len() {
+        let part = if i == 0 && parts.len() == 2 { parts[0][1..].clone() } else { parts[i].clone() }
+        if part == "" || part.starts_with(".") { return false }
+        for k in 0..part.len() {
+            let c = part.byte(k)
+            if c >= 128 || !(bcode.util.is_word(c) || c == '-' || c == '.') { return false }
+        }
+    }
+    true
+}
+
+/// The string after `key: "` in one entry of a lock file.
+priv fn lock_field(block: str, key: str) -> str {
+    let lead = "\n      $key: \""
+    let at = (block.find(lead) ?? return "") + lead.len()
+    let end = block.find_from("\"", at) ?? return ""
+    block[at..end].clone()
+}
+
+/// A package that `package.lock` names lies in the store of Blood under the hash of its content.
+priv fn blood_packages(p: Policy, name: str, mut out: Vec<Package>) needs { std.sys.Fs } {
+    if p.store == "" { return }
+    let lock = working(p, "package.lock") ?? return
+    let store = canonical(p.store) ?? return
+    for block in lock.split("LockedDep {") {
+        if lock_field(block, "name") != name { continue }
+        let hash = lock_field(block, "hash")
+        if !hash.starts_with("blake3:") || hash.len() != 71 { continue }
+        let id = hash[7..].clone()
+        let hex = for i in 0..id.len() { let c = id.byte(i); if !(bcode.util.is_digit(c) || (c >= 'a' && c <= 'f')) { break false } } else { true }
+        if !hex { continue }
+        let root = canonical("$store/$id") ?? continue
+        // An entry that is a link leads out of the store.
+        if root != "$store/$id" { continue }
+        out.push(Package { kind: "blood", version: lock_field(block, "version"), origin: "package.lock ${clip(lock_field(block, "commit"), 12)}", root })
+    }
+}
+
+/// The canonical folder behind `rel`, when it stays in the checkout and passes the fence.
+priv fn inner_folder(p: Policy, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if !allowed(p, rel) { return .None }
+    let top = root_join(p.root)
+    let real = std.sys.Fs.resolve("$top$rel") ?? return .None
+    if !real.starts_with(top) || !allowed(p, real[top.len()..]) { return .None }
+    let st = std.sys.Fs.lstat(real) ?? return .None
+    if st.kind is .Dir { .Some(real) } else { .None }
+}
+
+priv fn node_packages(p: Policy, name: str, mut out: Vec<Package>) needs { std.sys.Fs } {
+    let rel = "node_modules/$name"
+    let .Some(root) = inner_folder(p, rel) else { return }
+    let own = Policy { root: root.clone(), deny: p.deny.clone() }
+    let version: str = ""
+    if (try working(own, "package.json")) is .Ok(text) {
+        if (try std.json.Value.parse_bytes(text)) is .Ok(v) { version = clip(field(v, "version"), 64) }
+    }
+    out.push(Package { kind: "node", version, origin: rel, root })
+}
+
+/// Python compares project names without case and takes "-", "_" and "." for one another.
+priv fn python_name(name: str) -> str { bcode.util.lower(name).replace("-", "_").replace(".", "_") }
+
+priv fn python_packages(p: Policy, name: str, mut out: Vec<Package>) needs { std.sys.Fs } {
+    let want = python_name(name)
+    for venv in [".venv", "venv"] {
+        let .Some(lib) = inner_folder(p, "$venv/lib") else { continue }
+        for python in std.sys.Fs.list(lib) ?? [] {
+            if !python.name.starts_with("python") { continue }
+            let rel = "$venv/lib/${python.name}/site-packages"
+            let .Some(site) = inner_folder(p, rel) else { continue }
+            let own = Policy { root: site.clone(), deny: p.deny.clone() }
+            let entries = std.sys.Fs.list(site) ?? continue
+            let modules: Vec<str> = [name.clone()]
+            let version: str = ""
+            for e in entries {
+                if !e.name.ends_with(".dist-info") { continue }
+                let stem = e.name[..e.name.len() - 10].clone()
+                let dash = stem.find("-") ?? continue
+                if python_name(stem[..dash].clone()) != want { continue }
+                version = clip(stem[dash + 1..].clone(), 64)
+                // The name to import can differ from the name to install.
+                for line in (working(own, "${e.name}/top_level.txt") ?? "").lines() { if package_name(line.trim()) { modules.push(line.trim().clone()) } }
+            }
+            let taken: Vec<str> = []
+            for module in modules {
+                for e in entries {
+                    let file = e.name.ends_with(".py")
+                    let base = if file { e.name[..e.name.len() - 3].clone() } else { e.name.clone() }
+                    if python_name(base) != python_name(module) || taken.contains(e.name) { continue }
+                    taken.push(e.name.clone())
+                    if file { out.push(Package { kind: "python", version: version.clone(), origin: "$rel/${e.name}", root: site.clone(), only: e.name.clone() }) }
+                    else if inner_folder(p, "$rel/${e.name}") is .Some(root) { out.push(Package { kind: "python", version: version.clone(), origin: "$rel/${e.name}", root: root.clone() }) }
+                }
+            }
+        }
+    }
+}
+
+struct Declared { package: u64, path: str, sym: bcode.code.Sym, signature: str, page: Page }
+
+/// The declarations of `want` in one package, and how many source files were looked at and skipped.
+priv fn declarations(p: Policy, at: u64, one: Package, want: str, cap: u64, mut looked: u64, mut skipped: u64, mut out: Vec<Declared>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
+{
+    let own = Policy { root: one.root.clone(), deny: p.deny.clone(), cache: p.cache.clone() }
+    let paths: Vec<str> = if one.only != "" { [one.only.clone()] } else { [f.path.clone() for f in checkout_files(own, Filters {}, Walk { stat: false, ignore: false, nested: false })?] }
+    let files = [path.clone() for path in paths if language(path) != "text" && !path.ends_with(".min.js")]
+    let last = leaf(want)
+    let round = std.tasks.par_map(make_chunks(files.len(), std.tasks.Tasks.width() * 3)) { span =>
+        let part: Vec<Declared> = []
+        let missed: u64 = 0
+        for index in span.0..span.1 {
+            let path = files[index]
+            let data = try { working(own, path)? } catch { bgit.GitError { .. } => { missed += 1; continue } }
+            if !data.contains(last) { continue }
+            let found = named_symbols(symbols(own, language(path), data), want)
+            if found.is_empty() { continue }
+            let lines = std.text.lines_views(data)
+            for sym in found {
+                part.push(Declared { package: at, path: path.clone(), signature: signature(lines, sym), page: page([(sym.start, sym.end)], data, cap), sym: sym.clone() })
+            }
+        }
+        (move part, missed)
+    }
+    looked += files.len()
+    for part in move round {
+        let (list, missed) = move part
+        skipped += missed
+        out.append_move(move list)
+    }
+}
+
+/// Tests and examples repeat the names of the code that they use.
+priv fn aside(path: str) -> bool {
+    let s = bcode.util.lower(path)
+    for word in ["test", "example", "bench", "fixture"] { if s.contains(word) { return true } }
+    false
+}
+
+fn dependency_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    if !package_name(q.arg) { fail bgit.bad_args("invalid package name. Use NAME or @SCOPE/NAME") }
+    if q.symbol == "" { fail bgit.bad_args("missing symbol. Use bcode dependency PKG --symbol NAME") }
+    let packages: Vec<Package> = []
+    blood_packages(p, q.arg, mut packages)
+    node_packages(p, q.arg, mut packages)
+    python_packages(p, q.arg, mut packages)
+    if packages.is_empty() { fail bgit.bad_args("package ${q.arg} is not installed here (looked in package.lock, node_modules, .venv and venv)") }
+    let found: Vec<Declared> = []
+    let looked: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..packages.len() { declarations(p, i, packages[i], q.symbol, cap, mut looked, mut skipped, mut found)? }
+    let missed = if skipped > 0 { ", $skipped skipped" } else { "" }
+    if found.is_empty() { fail bgit.bad_args("no symbol ${quoted(clip(q.symbol, 64))} in package ${q.arg} ($looked source files$missed)") }
+    found.sort_by { a, b =>
+        let x = aside(a.path)
+        if x != aside(b.path) { return if x { .Greater } else { .Less } }
+        if a.package != b.package { return a.package.cmp(b.package) }
+        if a.path != b.path { a.path.cmp(b.path) } else { a.sym.start.cmp(b.sym.start) }
+    }
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let cut = false
+    for d in found {
+        if rows.len() >= q.limit || used >= cap { cut = true; break }
+        let from = packages[d.package]
+        // A body that does not fit whole is cut at a line, and the signature still tells what it is.
+        let part = page([(1, std.u64.MAX)], d.page.body, cap - used)
+        let short = part.cut || d.page.cut
+        if short { cut = true }
+        used += part.body.len()
+        if q.json {
+            rows.push("{\"ecosystem\":\"${from.kind}\",\"version\":${quoted(from.version)},\"origin\":${quoted(from.origin)},\"path\":${quoted(d.path)},\"kind\":${quoted(d.sym.kind)},\"name\":${quoted(d.sym.name)},\"parent\":${quoted(d.sym.parent)},\"start_line\":${d.sym.start},\"end_line\":${d.sym.end},\"signature\":${quoted(d.signature)},\"content\":${quoted(part.body)},\"truncated\":$short}")
+        } else {
+            let row = "==> ${q.arg}${if from.version == "" { "" } else { "@${from.version}" }} (${from.kind}) ${d.path}:${d.sym.start}..${d.sym.end} <==\n${part.body}"
+            if !row.ends_with("\n") { row.push("\n") }
+            if short { row.push(DEPENDENCY_CUT) }
+            rows.push(move row)
+        }
+    }
+    if !q.json {
+        let text = std.text.join(rows, "\n")
+        if rows.len() < found.len() { text.push("[truncated: ${rows.len()} of ${found.len()} declarations shown. Adjust --max-tokens N.]\n") }
+        return text
+    }
+    "{\"package\":${quoted(q.arg)},\"symbol\":${quoted(q.symbol)},\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"total\":${found.len()},\"files\":$looked,\"skipped_files\":$skipped,\"tokens\":$used,\"truncated\":$cut}"
+}
+
+const DEPENDENCY_CUT: str = "[truncated: adjust --max-tokens N to see the whole declaration.]\n"
+
+test "package names are names and never paths" {
+    for good in ["bsafe", "left-pad", "@scope/name", "ruamel.yaml", "PyYAML", "_x"] { assert package_name(good) }
+    for bad in ["", "..", ".", "a/b", "@a", "@a/", "@/b", "@a/../b", "@a/b/c", "/etc", "a\\b", "a b", "../x", ".hidden", "@.x/y", "é"] { assert !package_name(bad) }
+}

@@ -1,6 +1,7 @@
 namespace bcode
 
-struct Doc { declared: Vec<bool>, titled: Vec<bool>, phrase: bool, path: str, size: u64, tf: Vec<u64>, line: u64, score: f64 = 0.0 }
+/// `part` is the text that a pack shows of the file, cut from the same read that was ranked.
+struct Doc { declared: Vec<bool>, titled: Vec<bool>, phrase: bool, path: str, size: u64, tf: Vec<u64>, part: str, score: f64 = 0.0 }
 struct Corpus { phrase: str, terms: Vec<str>, docs: Vec<Doc> = [], df: Vec<u64>, bytes: u64 = 0, count: u64 = 0 }
 
 fn corpus(task: str) -> Corpus {
@@ -41,14 +42,14 @@ fn has_part(file: str, term: str) -> bool {
     false
 }
 
-fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs } {
+/// Weigh one file against the task. It only reads the corpus, so workers can share it.
+fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> needs { std.sys.Fs } {
     let s = bcode.util.lower(data)
     let tf = Vec.with_capacity<u64>(c.terms.len())
     let lower_path = bcode.util.lower(path)
     let first = s.len()
     let found = false
-    for i in 0..c.terms.len() {
-        let term = c.terms[i]
+    for term in c.terms {
         let freq: u64 = if lower_path.contains(term) { 4 } else { 0 }
         let at: u64 = 0
         while at < s.len() && freq < 128 {
@@ -57,24 +58,75 @@ fn index_doc(p: Policy, mut c: Corpus, path: str, data: str) needs { std.sys.Fs 
             freq += 1
             at = hit + term.len()
         }
-        if freq > 0 { found = true; c.df[i] += 1 }
+        if freq > 0 { found = true }
         tf.push(freq)
     }
-    c.bytes += s.len()
-    c.count += 1
-    if !found { return }
-    let phrase = s.find(c.phrase) ?? s.len()
+    if !found { return .None }
+    // A phrase can only stand where a term stands.
+    let phrase = if first < s.len() { s.find(c.phrase) ?? s.len() } else { s.len() }
     if phrase < s.len() { first = phrase }
-    let line: u64 = 1
-    if first < s.len() { for i in 0..first { if s.byte(i) == '\n' { line += 1 } } }
+    let line = 1 + (if first < s.len() { std.bytes.count_byte(s[..first], '\n') } else { 0 })
     let declared = Vec.filled(c.terms.len(), false)
-    for sym in symbols(p, language(path), data) {
+    let syms = symbols(p, language(path), data)
+    for sym in syms {
         let name = bcode.util.lower(sym.name)
         for i in 0..c.terms.len() { if name == c.terms[i] { declared[i] = true } }
     }
     let file = lower_path[(lower_path.rfind("/") ?? 0)..lower_path.len()].clone()
     let titled = [has_part(file, term) for term in c.terms]
-    c.docs.push(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), tf, line })
+    let part = excerpt(path, line, syms, c.terms, data, cap)
+    .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), tf, part })
+}
+
+fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
+    c.bytes += size
+    c.count += 1
+    let .Some(d) = move doc else { return }
+    for i in 0..d.tf.len() { if d.tf[i] > 0 { c.df[i] += 1 } }
+    c.docs.push(move d)
+}
+
+/// The declaration that the terms name best, else the lines from the first hit on.
+fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> str {
+    let lines = std.text.lines_views(data)
+    let start = line
+    let end = start + 12
+    let best: u64 = 0
+    for s in syms {
+        if s.start == 0 || s.start > s.end || s.end > lines.len() { continue }
+        let score: u64 = if s.start <= line && line <= s.end { 1 } else { 0 }
+        let name = bcode.util.lower(s.name)
+        for term in terms {
+            if name == term { score += 5 }
+            else if name.contains(term) { score += 2 }
+        }
+        if score > best { start = s.start; end = s.end; best = score }
+    }
+    end = std.num.min(end, lines.len())
+    if start > end { return "" }
+    let out = "$path:$start..$end\n"
+    for i in start - 1..end {
+        out.push(lines[i])
+        out.push("\n")
+        if out.len() > cap { break }
+    }
+    move out
+}
+
+fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } {
+    let recent = activity(p, q.rev) ?? Map.new()
+    rank(mut c, recent)
+    let body: str = ""
+    let cut = partial
+    let count: u64 = 0
+    for d in c.docs {
+        if body.len() >= cap { cut = true; break }
+        if d.part.len() > cap - body.len() { cut = true }
+        body.push(clip(d.part, cap - body.len()))
+        count += 1
+    }
+    if !q.json { return body }
+    "{\"content\":${quoted(body)},\"count\":$count,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut}"
 }
 
 fn rank(mut c: Corpus, recent: Map<str, u64>) {
@@ -117,10 +169,10 @@ test "implementation and relevant references precede generic helpers" {
     provide { std.sys.Host } {
         let p = Policy { root: "." }
         let c = corpus("fix resolve_item and add tests")
-        index_doc(p, mut c, "test_helpers.blood", "fn tests() { add() }")
-        index_doc(p, mut c, "main.blood", "fn main() { resolve_item() }")
-        index_doc(p, mut c, "items.blood", "fn resolve_item() {}")
-        index_doc(p, mut c, "items_test.blood", "test \"lookup\" { resolve_item() }")
+        for file in [("test_helpers.blood", "fn tests() { add() }"), ("main.blood", "fn main() { resolve_item() }"),
+                     ("items.blood", "fn resolve_item() {}"), ("items_test.blood", "test \"lookup\" { resolve_item() }")] {
+            c.add(file.1.len(), weigh(p, c, file.0, file.1, 8192))
+        }
         rank(mut c, Map.new())
         assert c.docs.len() == 3 && c.docs[0].path == "items.blood" && c.docs[1].path == "main.blood"
     }
@@ -130,168 +182,12 @@ test "a rare filename word outranks a helper named after a common word" {
     provide { std.sys.Host } {
         let p = Policy { root: "." }
         let c = corpus("map widget command to receipt")
-        index_doc(p, mut c, "tests/test_install.py", "def command(self): return receipt\n")
-        index_doc(p, mut c, "tools/run.py", "def receipt(): return command\n")
-        index_doc(p, mut c, "lib/widget_form.py", "def canonical(argv): return command\n")
-        index_doc(p, mut c, "docs/guide.md", "The command writes a receipt.\n")
+        for file in [("tests/test_install.py", "def command(self): return receipt\n"), ("tools/run.py", "def receipt(): return command\n"),
+                     ("lib/widget_form.py", "def canonical(argv): return command\n"), ("docs/guide.md", "The command writes a receipt.\n")] {
+            c.add(file.1.len(), weigh(p, c, file.0, file.1, 8192))
+        }
         rank(mut c, Map.new())
-        assert c.docs[0].path == "lib/widget_form.py"
+        assert c.docs[0].path == "lib/widget_form.py" && c.docs[0].part == "lib/widget_form.py:1..1\ndef canonical(argv): return command\n"
         assert has_part("/btest_form.py", "btest") && !has_part("/subtests.py", "tests") && has_part("/a-b.test.ts", "test")
     }
-}
-
-fn excerpt(p: Policy, d: Doc, terms: Vec<str>, data: str, cap: u64) -> str needs { std.sys.Fs } {
-    let lines = data.lines()
-    let start = d.line
-    let end = start + 12
-    let best: u64 = 0
-    for s in symbols(p, language(d.path), data) {
-        if s.start == 0 || s.start > s.end || s.end > lines.len() { continue }
-        let score: u64 = if s.start <= d.line && d.line <= s.end { 1 } else { 0 }
-        let name = bcode.util.lower(s.name)
-        for term in terms {
-            if name == term { score += 5 }
-            else if name.contains(term) { score += 2 }
-        }
-        if score > best { start = s.start; end = s.end; best = score }
-    }
-    end = std.num.min(end, lines.len())
-    if start > end { return "" }
-    let out = "${d.path}:$start..$end\n"
-    for i in start - 1..end {
-        out.push(lines[i])
-        out.push("\n")
-        if out.len() > cap { break }
-    }
-    move out
-}
-
-fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } {
-    let recent = activity(p, q.rev) ?? Map.new()
-    rank(mut c, recent)
-    let body: str = ""
-    let cut = partial
-    let count: u64 = 0
-    for d in c.docs {
-        if body.len() >= cap { cut = true; break }
-        let data = source(p, d.path, q.rev, MAX_FILE) ?? continue
-        let part = excerpt(p, d, c.terms, data, cap - body.len())
-        if part.len() > cap - body.len() { cut = true }
-        body.push(clip(part, cap - body.len()))
-        count += 1
-    }
-    if !q.json { return body }
-    "{\"content\":${quoted(body)},\"count\":$count,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut}"
-}
-
-// Flat DFA scans get 4 GiB. Even the weighted fallback covers nearly 100 MiB at 40 pattern bytes.
-const REGEX_FUEL: u64 = 4294967296
-
-struct Scan { rows: Rows, re: Option<regex.Matcher>, index: Corpus, fuel: u64 = REGEX_FUEL }
-
-fn collect(p: Policy, q: Query, path: str, data: str, mut scan: Scan, cap: u64) needs { std.sys.Fs } fails { bgit.GitError } {
-    if q.op == "pack" { index_doc(p, mut scan.index, path, data) }
-    else { search_file(q, path, data, scan.re, mut scan.rows, cap, mut scan.fuel)? }
-}
-
-// Keep I/O parallel but collect in path order, with one regex budget and one result limit.
-struct Input { index: u64, data: str = "", skipped: bool = false }
-
-fn skipped_text(reason: str) -> bool { reason == "invalid UTF-8" || reason == "file over ${MAX_FILE / 1048576} MiB" }
-
-fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
-{
-    let literal_only = q.op == "search" && scan.re is .None
-    let workers = std.tasks.Tasks.width() * 3
-    let base: u64 = 0
-    while base < files.len() {
-        let n = std.num.min(files.len() - base, 256u64)
-        let chunks = make_chunks(n, workers)
-        let grouped = std.tasks.par_map(chunks) { span =>
-            let part: Vec<Input> = []
-            for index in base + span.0..base + span.1 {
-                let data = try { working(p, files[index])? } catch { bgit.GitError { message, .. } => {
-                    if skipped_text(message) { part.push(Input { index, skipped: true }) }
-                    continue
-                } }
-                if !literal_only || data.contains(q.arg) { part.push(Input { index, data: move data }) }
-            }
-            move part
-        }
-        for part in grouped {
-            for item in part {
-                if item.skipped { scan.rows.skipped += 1; continue }
-                collect(p, q, files[item.index], item.data, mut scan, cap)?
-            }
-        }
-        base += n
-    }
-}
-
-fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
-    if q.op == "glob" { q.globs.push(q.arg.clone()) }
-    let glob = filters(q.globs)?
-    glob.scope = q.scope.clone()
-    let candidates: u64 = 0
-    let scan = Scan { rows: Rows {}, re: pattern(q)?, index: corpus(q.arg) }
-    if q.rev != "" {
-        let r = repository(p)?
-        defer bgit.close(move r)
-        let oid = r.resolve(q.rev)?
-        q.rev = oid.hex()
-        let (root, files) = revision_files(p, mut r, oid, glob)?
-        candidates = files.len()
-        for path in files {
-            let data = try { tree_text(mut r, root, path)? } catch { bgit.GitError { message, .. } => {
-                if skipped_text(message) { scan.rows.skipped += 1 }
-                continue
-            } }
-            collect(p, q, path, data, mut scan, cap)?
-        }
-    } else {
-        let files = checkout_files(p, glob)?
-        candidates = files.len()
-        if q.op == "glob" {
-            for path in files {
-                let row = if q.json { quoted(path) } else { path.clone() }
-                if !scan.rows.add(move row, cap) { break }
-            }
-        } else { scan_checkout(p, q, files, mut scan, cap)? }
-    }
-    if !q.json && q.op != "pack" {
-        if candidates == 0 && (!q.globs.is_empty() || q.scope != "") { notice = "0 files matched the glob" }
-        else if scan.rows.total == 0 && q.op == "search" { notice = "0 matches in $candidates files" }
-        if scan.rows.skipped > 0 { notice.push(" [${scan.rows.skipped} files skipped]") }
-    }
-    if q.op == "pack" { return pack_answer(p, q, mut scan.index, cap, scan.rows.cut) }
-    scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
-}
-
-fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
-    let notice: str = ""
-    execute_with_notice(p, q, mut notice)?
-}
-
-fn execute_with_notice(p: Policy, q: Query, mut notice: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
-    let cap = ceiling(p, q)
-    if q.op == "tree" { return tree_answer(p, q, cap)? }
-    if q.arg == "" { fail bgit.bad_args("missing argument") }
-    if q.op == "git" { return git_answer(p, q)? }
-    if q.op == "read" || q.op == "outline" {
-        let request = q.clone()
-        let prefix = root_join(p.root)
-        if q.arg.starts_with(prefix) { request.arg = q.arg[prefix.len()..].clone() }
-        while request.arg.starts_with("./") { request.arg = request.arg[2..].clone() }
-        if q.rev == "" { check_read_path(p, request.arg)? }
-        let data = source(p, request.arg, q.rev, if q.op == "read" { MAX_READ } else { MAX_FILE })?
-        if q.op == "read" { return read_answer(request, data, cap)? }
-        return outline_answer(p, request, data, cap)
-    }
-    if q.op == "glob" && q.rev != "" { fail bgit.bad_args("glob uses the checkout") }
-    if q.op == "search" || q.op == "glob" || q.op == "pack" {
-        let request = q.clone()
-        return enumerate(p, mut request, cap, mut notice)?
-    }
-    fail bgit.bad_args("unknown command")
 }

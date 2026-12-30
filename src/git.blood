@@ -45,7 +45,7 @@ fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
     w.close('}')
 }
 
-fn git_actions() -> Vec<str> { ["status", "log", "refs", "show", "diff", "diff-stat", "changed-files", "merge-base", "merge-tree"] }
+fn git_actions() -> Vec<str> { ["status", "log", "refs", "show", "diff", "diff-stat", "changed-files", "merge-base", "merge-tree", "worktrees"] }
 
 fn git_usage() -> bgit.GitError { bgit.bad_args("Expected Git action and arguments for ${std.text.join(git_actions(), ", ")}") }
 
@@ -71,13 +71,13 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
     let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "changed-files"
     if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat or changed-files") }
     if (q.arg == "status" && (!q.args.is_empty() || q.rev != "")) ||
-        (q.arg == "refs" && (q.args.len() > 1 || q.rev != "")) ||
+        (q.arg == "refs" && (q.args.len() > 1 || q.rev != "")) || (q.arg == "worktrees" && (!q.args.is_empty() || q.rev != "")) ||
         (q.arg == "log" && q.args.len() > 1) || (q.arg == "show" && (q.args.len() > 2 || q.args.len() == 2 && q.args[0].contains(":"))) {
         fail bgit.bad_args("unexpected revision arguments for git ${q.arg}")
     }
     if q.rev != "" && !q.args.is_empty() { fail bgit.bad_args("use --ref REV or revision arguments, never both") }
     if q.staged && (q.rev != "" || !q.args.is_empty()) { fail bgit.bad_args("--staged takes no revisions") }
-    if !q.paths.is_empty() && (q.arg == "refs" || q.arg == "merge-base" || q.arg == "merge-tree" ||
+    if !q.paths.is_empty() && (q.arg == "refs" || q.arg == "worktrees" || q.arg == "merge-base" || q.arg == "merge-tree" ||
         q.arg == "show" && (q.paths.len() != 1 || q.args.len() > 1 || q.rev.contains(":") || (!q.args.is_empty() && q.args[0].contains(":")))) {
         fail bgit.bad_args("unsupported or ambiguous paths for git ${q.arg}")
     }
@@ -114,6 +114,10 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
         let list = r.refs(folder)?
         if q.json { bgit.render.refs_json(r.head()?, list, mut w) }
         if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.refs_text(list, mut w.b) }
+    } else if q.arg == "worktrees" {
+        let list = worktrees(r)?
+        if q.json { worktrees_json(list, mut w) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { worktrees_text(list, mut w.b) }
     } else if q.arg == "show" {
         let at = a.find(":") ?? a.len()
         if at < a.len() || q.paths.len() == 1 || q.args.len() == 2 {

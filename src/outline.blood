@@ -1,0 +1,232 @@
+namespace bcode
+
+// Declarations by line: the parsers behind outline, pack and symbol reads, and their cache.
+
+// Track braces across lines, skipping comments and quoted text.
+fn simple(lang: str, text: str) -> Vec<bcode.code.Sym> {
+    let syms: Vec<bcode.code.Sym> = []
+    let depth: u64 = 0
+    let parens: u64 = 0
+    let block = false
+    let n: u64 = 0
+    let pending = false
+    for line in text.lines() {
+        n += 1
+        if depth == 0 && parens == 0 && !block {
+            let (kind, name) = declaration(lang, line)
+            if name != "" {
+                syms.push(bcode.code.Sym { kind, name, start: n, end: n, parent: "" })
+                pending = true
+            }
+        }
+        let quote: u8 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            i += 1
+            if block {
+                if c == '*' && i < line.len() && line.byte(i) == '/' { block = false; i += 1 }
+                continue
+            }
+            if quote != 0 {
+                if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+                continue
+            }
+            if c == '"' || c == '\'' { quote = c; continue }
+            if lang != "shell" && c == '/' && i < line.len() && line.byte(i) == '*' { block = true; i += 1; continue }
+            if (lang != "shell" && c == '/' && i < line.len() && line.byte(i) == '/') ||
+               (lang == "shell" && c == '#' && (i == 1 || bcode.util.is_space(line.byte(i - 2)))) { break }
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+            // C writes long parameter lists over several lines.
+            if lang == "c" && c == '(' { parens += 1 }
+            if lang == "c" && c == ')' && parens > 0 { parens -= 1 }
+        }
+        if pending {
+            let last = syms.len() - 1
+            syms[last].end = n
+            if depth == 0 && parens == 0 && (lang != "sql" || line.contains(";")) && !(lang == "c" && line.trim().ends_with(")")) { pending = false }
+        }
+    }
+    move syms
+}
+
+/// Behind the string that opens at `at`. `${...}` holds code, and that can hold strings again. No real file nests them
+/// deeply, so `depth` keeps a hostile one off the stack.
+priv fn blood_string(b: [u8], at: u64, mut n: u64, depth: u64) -> u64 {
+    if depth > 32 { return b.len() }
+    let i = at + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\n' { n += 1 }
+        if c == '\\' { i += 1 }
+        else if c == '"' { return i }
+        else if c == '$' && i < b.len() && b[i] == '{' {
+            let braces: u64 = 1
+            i += 1
+            while i < b.len() && braces > 0 {
+                let d = b[i]
+                if d == '"' { i = blood_string(b, i, mut n, depth + 1); continue }
+                if d == '\'' { i = blood_char(b, i); continue }
+                i += 1
+                if d == '\n' { n += 1 }
+                if d == '{' { braces += 1 }
+                if d == '}' { braces -= 1 }
+            }
+        }
+    }
+    b.len()
+}
+
+/// Behind the character literal that opens at `at`.
+priv fn blood_char(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i < b.len() && b[i] == '\\' { i += 2 }
+    let end = std.num.min(i + 12, b.len())
+    while i < end && b[i] != '\'' && b[i] != '\n' { i += 1 }
+    if i < end && b[i] == '\'' { i + 1 } else { at + 1 }
+}
+
+/// Behind the raw string `r"..."` or `r#"..."#` that starts at `at`, or `at` when none does.
+priv fn blood_raw(b: [u8], at: u64, mut n: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && b[i] == '#' { i += 1 }
+    let marks = i - at - 1
+    if i >= b.len() || b[i] != '"' || (at > 0 && bcode.util.is_word(b[at - 1])) { return at }
+    i += 1
+    while i < b.len() {
+        if b[i] == '\n' { n += 1 }
+        i += 1
+        if b[i - 1] != '"' { continue }
+        let same: u64 = 0
+        while same < marks && i + same < b.len() && b[i + same] == '#' { same += 1 }
+        if same == marks { return i + marks }
+    }
+    b.len()
+}
+
+/// Blood starts each top-level item in the first column, and what belongs to it is indented or starts with a bracket. So
+/// a declaration reaches to the last code before the next item, also when `needs`, `fails` or the body stand on lines of
+/// their own.
+fn blood_outline(text: str) -> Vec<bcode.code.Sym> {
+    let b: [u8] = text
+    let syms: Vec<bcode.code.Sym> = []
+    let depth: u64 = 0
+    let open = false
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if (i == 0 || b[i - 1] == '\n') && depth == 0 && (c == '@' || bcode.util.is_word(c)) {
+            let (kind, name) = declaration("blood", text[i..std.bytes.find_byte(b, i, b.len(), '\n')])
+            open = name != ""
+            if open { syms.push(bcode.code.Sym { kind, name, start: n, end: n, parent: "" }) }
+        }
+        if c == '\n' { n += 1; i += 1; continue }
+        if bcode.util.is_space(c) { i += 1; continue }
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '/' { i = std.bytes.find_byte(b, i, b.len(), '\n'); continue }
+        let next = i + 1
+        if c == '"' { next = blood_string(b, i, mut n, 0) }
+        else if c == '\'' { next = blood_char(b, i) }
+        else if c == 'r' { next = std.num.max(blood_raw(b, i, mut n), i + 1) }
+        else if c == '{' || c == '(' || c == '[' { depth += 1 }
+        else if (c == '}' || c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if open { syms[syms.len() - 1].end = n }
+        i = next
+    }
+    move syms
+}
+
+fn parse_symbols(lang: str, data: str) -> Vec<bcode.code.Sym> {
+    if lang == "text" { return [] }
+    let src = bcode.code.clean(data)
+    if lang == "python" { return bcode.py.outline(src).syms }
+    if lang == "vue" { return bcode.vue.outline(src).syms }
+    if lang == "typescript" || lang == "javascript" || lang == "tsx" { return bcode.js.outline(src, lang).syms }
+    if lang == "blood" { return blood_outline(bcode.util.text(src)) }
+    simple(lang, bcode.util.text(src))
+}
+
+// The cache holds what a parse gives again at any time, so an entry has to be whole or absent, never durable. The rename
+// publishes a complete file. There is no flush: after a power loss the content may be missing or zero, and the digest in
+// front of it turns that into a miss. F_FULLFSYNC would cost a parse many times its own time.
+fn publish(dir: str, key: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+    let st = std.sys.Fs.lstat(dir)?
+    if !(st.kind is .Dir) || (st.mode & 511) != 448 { return }
+    let file = std.sys.AtomicFile.create("$dir/$key", 384)?
+    let entry = std.bytes.Bytes.with_capacity(DIGEST + data.len())
+    entry.push_bytes(std.hash.blake3(data))
+    entry.push_bytes(data)
+    if (try file.write_all(entry)) is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    std.sys.AtomicFile.commit_with(move file, .None)?
+}
+
+const DIGEST: u64 = 32
+
+/// The entries of a cache file, or `.None` when its digest does not fit its content.
+fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
+    if raw.len() <= DIGEST || raw[..DIGEST] != std.hash.blake3(raw[DIGEST..]) { return .None }
+    bcode.code.unpack_syms(raw[DIGEST..])
+}
+
+fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
+    if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
+    let key = "v4-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
+    if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
+    cache_miss(p, key, lang, data)
+}
+
+fn cache_miss(p: Policy, key: str, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
+    let entries = parse_symbols(lang, data)
+    publish(p.cache, key, bcode.code.pack_syms(entries)) ?? return entries
+    move entries
+}
+
+const BLOOD_SAMPLE: str = r##"@derive(Copy)
+struct A { x: u64 }
+
+/// About b.
+priv fn b(x: u64)
+    -> u64
+    needs { std.sys.Fs, std.sys.Env } fails { E }
+{
+    let s = "}${if x > 0 { "}" } else { "{" }}"
+    let q = '}'
+    x
+}
+
+const H: str = r#"fn no() {
+}"#
+layer L(t: u64): S needs { S } {
+    fn inner() { 1 }
+    ..
+}
+test "fn t" {
+}
+fn last() { r#test.x() } // }
+"##
+
+test "a Blood declaration reaches to its last line" {
+    let src = BLOOD_SAMPLE
+    assert [(s.name.clone(), s.start, s.end) for s in blood_outline(src)] == [("A", 2, 2), ("b", 5, 12), ("H", 14, 15), ("L", 16, 19), ("last", 22, 22)]
+}
+
+test "a C signature over several lines keeps its body" {
+    let syms = simple("c", "int add(int a,\n        int b)\n{\n    return a + b;\n}\nint one(void) { return 1; }\n")
+    assert [(s.name.clone(), s.start, s.end) for s in syms] == [("add", 1, 5), ("one", 6, 6)]
+}
+
+test "a cache entry with lost content is a miss" {
+    let body = bcode.code.pack_syms(blood_outline("fn a() {}\n"))
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(std.hash.blake3(body))
+    raw.push_bytes(body)
+    assert (cached_symbols(raw) ?? []).len() == 1
+    assert cached_symbols(Vec.filled(raw.len(), 0u8)) is .None && cached_symbols(raw.view_of()[..raw.len() - 1]) is .None && cached_symbols([]) is .None
+}

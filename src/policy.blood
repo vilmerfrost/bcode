@@ -6,6 +6,8 @@ struct Policy {
     deny: Vec<str> = [".git", "bcode.toml", ".blood"]
     budget: u64 = 8192
     cache: str = ""
+    /// Where Blood keeps fetched packages. Only `dependency` reads there, one locked package at a time.
+    store: str = ""
 }
 
 fn canonical(path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
@@ -29,7 +31,8 @@ fn context_number(s: str) -> u64 fails { bgit.GitError } {
 fn fence(p: Policy) -> bsafe.fence.FencePolicy { bsafe.fence.FencePolicy { extra_deny_globs: p.deny.clone() } }
 
 struct FastFence {
-    fp: bsafe.fence.FencePolicy
+    /// The patterns are compiled once, so a check of one more path allocates nothing for them.
+    fence: bsafe.fence.CompiledFence
     deny_exact: Vec<str>
     complex_deny: bool
 }
@@ -88,7 +91,7 @@ fn fast_fence(p: Policy) -> FastFence {
             if !deny_exact.contains(low) { deny_exact.push(move low) }
         }
     }
-    FastFence { fp: fence(p), deny_exact, complex_deny }
+    FastFence { fence: bsafe.fence.CompiledFence.new(fence(p)), deny_exact, complex_deny }
 }
 
 /// Folders that are allowed themselves but hold fenced children in `bsafe.fence`.
@@ -120,7 +123,7 @@ const FENCE_CRED_EXTS: [str; 15] = [
 priv fn fast_allowed(ff: FastFence, name: str, path: str, watch: bool) -> bool {
     let n = name.len()
     if n == 0 || name == "." || name == ".." { return false }
-    if watch || ff.complex_deny { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+    if watch || ff.complex_deny { return ff.fence.is_allowed(path) }
     let first = name.byte(0)
     let last = name.byte(n - 1)
     let dot = n
@@ -131,7 +134,7 @@ priv fn fast_allowed(ff: FastFence, name: str, path: str, watch: bool) -> bool {
         if b >= 128 || b == ':' || b == '~' { fallback = true }
         if b == '.' { dot = i }
     }
-    if fallback { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+    if fallback { return ff.fence.is_allowed(path) }
     for d in ff.deny_exact { if eq_ascii_ci(name, d) { return false } }
     let low0 = bcode.util.low(first)
     if (low0 == 'i' && starts_ascii_ci(name, "id_")) ||
@@ -141,18 +144,18 @@ priv fn fast_allowed(ff: FastFence, name: str, path: str, watch: bool) -> bool {
        (low0 == 'k' && eq_ascii_ci(name, "kubeconfig")) ||
        (low0 == 'l' && eq_ascii_ci(name, "local.settings.json")) ||
        (low0 == 'c' && eq_ascii_ci(name, "credentials")) {
-        return bsafe.fence.check_path(ff.fp, path).is_allowed()
+        return ff.fence.is_allowed(path)
     }
     if dot < n {
         let ext = name[dot..]
         for bad in FENCE_HARD_EXTS {
-            if eq_ascii_ci(ext, bad) { return bsafe.fence.check_path(ff.fp, path).is_allowed() }
+            if eq_ascii_ci(ext, bad) { return ff.fence.is_allowed(path) }
         }
         for cred in FENCE_CRED_EXTS {
             if eq_ascii_ci(ext, cred) {
                 if has_ascii_ci(name, "credentials") ||
                    (eq_ascii_ci(ext, ".json") && (has_ascii_ci(name, "service-account") || has_ascii_ci(name, "service_account") || ends_ascii_ci(name, ".tfvars.json"))) {
-                    return bsafe.fence.check_path(ff.fp, path).is_allowed()
+                    return ff.fence.is_allowed(path)
                 }
                 break
             }
@@ -232,8 +235,15 @@ fn policy_line(raw: str) -> str {
     raw.trim().clone()
 }
 
+fn package_store() -> str needs { std.sys.Env } {
+    let own = std.os.env("BLOOD_PKG_CACHE") ?? ""
+    if own.starts_with("/") { return own }
+    let home = std.os.env("HOME") ?? ""
+    if home.starts_with("/") { "$home/.cache/blood/v1/pkgs" } else { "" }
+}
+
 fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError } {
-    let p = Policy { root: canonical(repo)? }
+    let p = Policy { root: canonical(repo)?, store: package_store() }
     let file = if config == "" { "bcode.toml" } else { config }
     let raw = config_text(p.root, file, config == "")?
     let cfg_name = bcode.util.base(file).to_owned()

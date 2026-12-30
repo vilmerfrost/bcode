@@ -26,12 +26,29 @@ priv fn public_name(fp: bsafe.fence.FencePolicy, path: str) -> bool {
     path.len() <= 4096 && !path.contains("\\") && bsafe.fence.check_path(fp, path).is_allowed()
 }
 
+/// `public_name` for one hop. Below the root only the part below it counts: the
+/// checkout itself may lie in a folder with any name.
+priv fn public_hop(fp: bsafe.fence.FencePolicy, root: str, path: str) -> bool {
+    let top = root_join(root)
+    if path == root { return true }
+    if path.starts_with(top) { return public_name(fp, path[top.len()..]) }
+    public_name(fp, path)
+}
+
+/// Where a link leads: a file or folder in the checkout, or the notice that refuses it.
+priv struct Way { rel: str = "", notice: str = "" }
+
+priv fn opaque() -> Way { Way { notice: READ_OPAQUE } }
+
 // Metadata only. Check each hop before following it, including the suffix
 // below a directory link. A final resolve alone can hide a fenced middle hop.
-priv fn link_notice(fp: bsafe.fence.FencePolicy, original: str) -> str needs { std.sys.Fs } {
+// The end has to lie in the root and to pass the policy of the checkout. The
+// caller then reads that path, never the link, so a later swap changes nothing.
+priv fn follow(p: Policy, original: str) -> Way needs { std.sys.Fs } {
+    let fp = notice_fence(p)
     let path = original.clone()
     for _ in 0..41 {
-        if !public_name(fp, path) { return READ_OPAQUE }
+        if !public_hop(fp, p.root, path) { return opaque() }
         let dir: str = "/"
         let expanded = false
         let offset: u64 = 0
@@ -40,31 +57,35 @@ priv fn link_notice(fp: bsafe.fence.FencePolicy, original: str) -> str needs { s
             if part == "" || part == "." { continue }
             if part == ".." { dir = std.path.parent(dir) ?? "/"; continue }
             let next = if dir == "/" { "/$part" } else { "$dir/$part" }
-            if !bsafe.fence.check_path(fp, next).is_allowed() { return READ_OPAQUE }
-            let st = std.sys.Fs.lstat(next) ?? return READ_OPAQUE
+            // The folders above the root are given. Everything else is checked by name.
+            if !p.root.starts_with("$next/") && !public_hop(fp, p.root, next) { return opaque() }
+            let st = std.sys.Fs.lstat(next) ?? return opaque()
             if st.kind is .Symlink {
-                let target = std.sys.Fs.read_link(next) ?? return READ_OPAQUE
+                let target = std.sys.Fs.read_link(next) ?? return opaque()
                 let base = if target.starts_with("/") { target.clone() } else { "$dir/$target" }
                 let tail = path[offset - 1..].clone()
                 path = "$base$tail"
                 expanded = true
                 break
             }
-            if st.kind is .File && st.nlink != 1 { return READ_OPAQUE }
+            if st.kind is .File && st.nlink != 1 { return opaque() }
             dir = move next
         }
         if !expanded {
-            let resolved = std.sys.Fs.resolve(original) ?? return READ_OPAQUE
-            if resolved == dir && public_name(fp, resolved) { return READ_LINK }
-            return READ_OPAQUE
+            let resolved = std.sys.Fs.resolve(original) ?? return opaque()
+            if resolved != dir || !public_hop(fp, p.root, resolved) { return opaque() }
+            let top = root_join(p.root)
+            if !resolved.starts_with(top) { return Way { notice: READ_LINK } }
+            let rel = resolved[top.len()..].clone()
+            return if allowed(p, rel) { Way { rel } } else { opaque() }
         }
     }
-    READ_OPAQUE
+    opaque()
 }
 
-// This check can only refuse. The original, unchanged path still has to
-// pass require_path and the pinned reader, including its race checks.
-fn check_read_path(p: Policy, path: str) needs { std.sys.Fs } fails { bgit.GitError } {
+/// The path to read for `path`: itself, or the file in the checkout that a link leads to. The answer proves nothing by
+/// itself. It still has to pass require_path and the pinned reader, including its race checks.
+fn check_read_path(p: Policy, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if !allowed(p, path) {
         if public_name(notice_fence(p), path) && (path.starts_with("/") || path.split("/").contains("..")) {
             fail bgit.refused(READ_OUTSIDE)
@@ -80,6 +101,25 @@ fn check_read_path(p: Policy, path: str) needs { std.sys.Fs } fails { bgit.GitEr
                 fail bgit.refused(READ_OPAQUE)
             }
         }
-        if st.kind is .Symlink { fail bgit.refused(link_notice(notice_fence(p), "${p.root}/$path")) }
+        if st.kind is .Symlink {
+            let way = follow(p, "${root_join(p.root)}$path")
+            if way.notice != "" { fail bgit.refused(way.notice) }
+            return way.rel.clone()
+        }
     }
+    path.clone()
+}
+
+/// The checked path below the root for a requested one. A revision has no links to follow: they are refused there.
+fn working_path(p: Policy, arg: str, rev: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let rel = arg.clone()
+    let prefix = root_join(p.root)
+    if rel.starts_with(prefix) { rel = rel[prefix.len()..].clone() }
+    while rel.starts_with("./") { rel = rel[2..].clone() }
+    if rev == "" { check_read_path(p, rel)? } else { move rel }
+}
+
+/// The JSON key that names the real file behind a link, or nothing.
+fn resolved_key(p: Policy, asked: str, path: str) -> str {
+    if rel_arg(p, asked) == path { "" } else { "\"resolved_path\":${quoted(path)}," }
 }

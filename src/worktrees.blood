@@ -1,0 +1,106 @@
+namespace bcode
+
+// `git worktrees`: every checkout that shares this repository, as `git worktree list` tells it. Read only: the names come
+// from the shared Git folder, and no other checkout is opened.
+
+struct Worktree {
+    path: str
+    head: str = ""
+    branch: str = ""
+    detached: bool = false
+    bare: bool = false
+    main: bool = false
+    /// The checkout that was asked.
+    current: bool = false
+    locked: bool = false
+    lock_reason: str = ""
+    prunable: bool = false
+    prune_reason: str = ""
+}
+
+/// A small admin file as one line, or `.None` without one. A link or a damaged file is an error.
+priv fn admin_line(path: str) -> Option<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(raw) = bgit.disk.admin_file(path, 65536, .One)? else { return .None }
+    .Some((std.bytes.to_str(raw) ?? fail bgit.corrupt("a worktree file is not UTF-8")).trim().replace("\n", " "))
+}
+
+priv fn head_of(gitdir: str, common: str, mut w: Worktree) needs { std.sys.Fs } {
+    let refs = bgit.refs.refs(gitdir, common)
+    // A damaged HEAD leaves the id empty. The other worktrees are still worth a list.
+    let head = refs.head() ?? return
+    if head.oid is .Some(oid) { w.head = oid.hex() }
+    if head.branch is .Some(name) { w.branch = if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() } }
+    else { w.detached = true }
+}
+
+fn worktrees(r: bgit.Repo) -> Vec<Worktree> needs { std.sys.Fs } fails { bgit.GitError } {
+    let common = r.place.common.clone()
+    let conf = bgit.config.load(common, common)?
+    let bare = conf.bare || bcode.util.base(common) != ".git"
+    let first = Worktree { path: if bcode.util.base(common) == ".git" { r.place.root.clone() } else { common.clone() }, main: true, bare, current: r.place.gitdir == common }
+    // Git shows no HEAD for a bare repository.
+    if !bare { head_of(common, common, mut first) }
+    let folder = "$common/worktrees"
+    let list = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return [first] }
+        fail bgit.io("the worktree list cannot be read")
+    } }
+    let out: Vec<Worktree> = []
+    for item in list {
+        if !(item.kind is .Dir) { continue }
+        if out.len() >= 10000 { fail bgit.too_large("more than 10000 worktrees") }
+        let admin = "$folder/${item.name}"
+        let w = Worktree { path: admin.clone(), current: admin == r.place.gitdir }
+        if admin_line("$admin/gitdir")? is .Some(to) {
+            let link = if to.starts_with("/") { to.clone() } else { std.path.normalize("$admin/$to") }
+            w.path = if link.ends_with("/.git") { link[..link.len() - 5].clone() } else { link.clone() }
+            if !(std.sys.Fs.exists(link) ?? true) { w.prunable = true; w.prune_reason = "gitdir file points to non-existent location" }
+        } else { w.prunable = true; w.prune_reason = "gitdir file does not exist" }
+        if admin_line("$admin/locked")? is .Some(why) { w.locked = true; w.lock_reason = clip(why, 256); w.prunable = false; w.prune_reason = "" }
+        head_of(admin, common, mut w)
+        out.push(move w)
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    let all: Vec<Worktree> = [first]
+    all.append_move(move out)
+    move all
+}
+
+fn worktrees_json(list: Vec<Worktree>, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("worktrees")
+    w.open('[')
+    for t in list {
+        w.open('{')
+        w.kv("path", t.path)
+        w.key("head")
+        if t.head == "" { w.null() } else { w.str(t.head) }
+        w.key("branch")
+        if t.branch == "" { w.null() } else { w.str(t.branch) }
+        w.kb("detached", t.detached)
+        w.kb("bare", t.bare)
+        w.kb("main", t.main)
+        w.kb("current", t.current)
+        w.kb("locked", t.locked)
+        if t.lock_reason != "" { w.kv("lock_reason", t.lock_reason) }
+        w.kb("prunable", t.prunable)
+        if t.prune_reason != "" { w.kv("prune_reason", t.prune_reason) }
+        w.close('}')
+    }
+    w.close(']')
+    w.kn("count", list.len())
+    w.close('}')
+}
+
+fn worktrees_text(list: Vec<Worktree>, mut out: std.bytes.Bytes) {
+    for t in list {
+        out.push_str(t.path)
+        if t.bare { out.push_str("  (bare)") } else {
+            out.push_str("  ${if t.head == "" { "0000000000" } else { t.head[..10] }}")
+            out.push_str(if t.detached { " (detached HEAD)" } else { " [${t.branch}]" })
+        }
+        if t.locked { out.push_str(if t.lock_reason == "" { " locked" } else { " locked: ${t.lock_reason}" }) }
+        if t.prunable { out.push_str(" prunable") }
+        out.push_byte('\n')
+    }
+}

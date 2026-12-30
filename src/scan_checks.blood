@@ -103,7 +103,7 @@ fn cli_scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails
         if execute(p, options(["search", a.clone(), "--json"])?.q)? != "src/a.go:2:--json -> u64" { return false }
         if options(["search", a.clone(), "-> u64"])?.q.arg != "-> u64" { return false }
     }
-    if !complaint(["search", "--oops"]).contains("-e PATTERN") || complaint(["search", "x", "src", "more"]) != "unexpected argument more" { return false }
+    if !complaint(["search", "--oops"]).contains("-e PATTERN") || options(["search", "x", "src", "more"])?.q.paths != ["src", "more"] { return false }
     let hint: str = ""
     if execute_with_notice(p, options(["search", "none"])?.q, mut hint)? != "" || hint != "0 matches in 2 files" { return false }
     if execute_with_notice(p, options(["search", "none", "-g*.txt"])?.q, mut hint)? != "" || hint != "0 files matched the glob" { return false }

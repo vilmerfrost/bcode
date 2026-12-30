@@ -90,7 +90,7 @@ fn nasty_patterns(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails
     std.perf.now_ns() - now < 30000000000
 }
 
-const DISCOVERY_LIMIT: u64 = 2400
+const DISCOVERY_LIMIT: u64 = 2900
 const LIST_REQUEST: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
 
 fn rpc_checks(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
@@ -155,7 +155,9 @@ fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tas
     total += report(19, "disabled torture exit", disabled_exit("torture-check") == 78)?
     total += report(20, "conditional Python definitions", python_check())?
     let n: u64 = 20
-    for check in agent_torture(base)? {
+    let more = agent_torture(base)?
+    more.append_move(v260_torture(base)?)
+    for check in more {
         n += 1
         total += report(n, check.0, check.1)?
     }

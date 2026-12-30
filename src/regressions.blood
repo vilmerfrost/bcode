@@ -67,8 +67,8 @@ priv fn count_read_opens(p: Policy, base: str, count: std.sync.Atomic<u64>) -> b
         for item in notice_cases(base) {
             if !denied(p, Query { op: "read", arg: item.0.clone() }) { return false }
         }
-        denied(p, Query { op: "read", arg: "local" }) && count.load(.Relaxed) == 0 &&
-            execute(p, Query { op: "read", arg: "plain" })?.contains("inside") && count.load(.Relaxed) > 0
+        denied(p, Query { op: "read", arg: "sealed_link" }) && count.load(.Relaxed) == 0 &&
+            execute(p, Query { op: "read", arg: "local" })?.contains("inside") && count.load(.Relaxed) > 0
     }
 }
 
@@ -81,6 +81,8 @@ test "read refusals never open the target" {
         let p = notice_fixture(base)?
         std.sys.write_text("${p.root}/plain", "inside")?
         std.sys.Fs.symlink("plain", "${p.root}/local")?
+        std.sys.write_text("${p.root}/sealed.txt", MARK)?
+        std.sys.Fs.symlink("sealed.txt", "${p.root}/sealed_link")?
         assert count_read_opens(p, base, count)?
     }
 }
@@ -172,7 +174,7 @@ fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs, std.
 fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
                    r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
-                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#]
+                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#, r#"{"package":"a"}"#]
     for i in 0..TOOLS.len() {
         if !bad_request(p, TOOLS[i], invalid[i]) { return false }
         let key = tool_fields(i)[0].clone()
@@ -190,14 +192,14 @@ fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
 fn slices_check() -> bool fails { bgit.GitError } {
     let q = Query { op: "read", slices: "2..3,5..6" }
     let data = "one\na\nb\nfour\nåbc\nsix\n"
-    let exact = read_answer(q, data, 2)?
-    let split = read_answer(q, data, 5)?
-    let partial = read_answer(q, data, 6)?
+    let exact = read_answer(q, "", data, 2)?
+    let split = read_answer(q, "", data, 5)?
+    let partial = read_answer(q, "", data, 6)?
     exact.contains(r#""slices":[{"start_line":2,"end_line":2}]"#) && exact.contains("\"truncated\":true") &&
         split.contains(r#""slices":[{"start_line":2,"end_line":3}]"#) &&
         partial == split && partial.contains(r#""content":"a\nb\n""#) &&
-        read_answer(q, data, 9)?.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
-        read_answer(q, "x\nå", 1)?.contains("\"slices\":[]")
+        read_answer(q, "", data, 9)?.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
+        read_answer(q, "", "x\nå", 1)?.contains("\"slices\":[]")
 }
 
 // Exercise CLI parsing and the framed MCP reply against the same pinned file.
@@ -282,8 +284,8 @@ test "only explicit config grants an outside MCP root" {
 test "MCP usage errors name the argument and the allowed ones" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
-        let paths = rpc_tool(p, "code_search", r#"{"pattern":"a","paths":["src"]}"#)
-        assert paths.contains("unknown argument paths. Allowed: pattern, glob")
+        let paths = rpc_tool(p, "code_search", r#"{"pattern":"a","path":"src"}"#)
+        assert paths.contains("unknown argument path. Allowed: pattern, glob, paths")
         assert rpc_tool(p, "code_search", r#"{"pattern":"a","regex":"true"}"#).contains("wrong type for regex, expected boolean")
         assert rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("\"isError\":true") && !rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("../x")
     }

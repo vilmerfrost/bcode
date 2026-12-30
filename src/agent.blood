@@ -187,7 +187,7 @@ fn line_flag_check() -> bool fails { bgit.GitError } {
     let plain = options(["search", "-n", "404"])?.q
     after.arg == "x" && after.limit == 7 && before.arg == "x" && before.limit == 7 && plain.arg == "404" && plain.limit == 100 &&
         options(["git", "log", "-n", "3"])?.q.limit == 3 && complaint(["search", "x", "-n", "7", "--max-matches", "8"]) == "repeated flag --max-matches" &&
-        options(["search", "-n", "x", "y"])?.q.scope == "y" && complaint(["search", "7", "x", "extra"]) == "unexpected argument extra"
+        options(["search", "-n", "x", "y"])?.q.paths == ["y"] && options(["search", "7", "x", "extra"])?.q.paths == ["x", "extra"]
 }
 
 fn agent_rpc_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
@@ -245,10 +245,15 @@ fn regex_scale_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
     let body = execute(p, q)?
     if pat.len() != 40 || !body.contains(r#""path":"z.ts""#) || !body.contains(r#""total":1,"total_is_partial":false"#) { return false }
 
-    // Lazy repetition selects PikeVM. A long literal tail makes the weighted cap reachable
-    // without an expensive match on the fixture (each file starts with 'a').
+    // Lazy repetition selects PikeVM. A long tail makes the weighted cap reachable without an
+    // expensive match on the fixture (each file starts with 'a'). A literal tail is looked up
+    // first and charges nothing. Classes prove no literal, so every line is charged.
+    let tail: str = "^z+?"
+    for _ in 0..500 { tail.push("z") }
+    q.arg = move tail
+    if !execute(p, q)?.contains(r#""total":0,"total_is_partial":false"#) { return false }
     let costly: str = "^z+?"
-    for _ in 0..500 { costly.push("z") }
+    for _ in 0..125 { costly.push("[yz]") }
     q.arg = costly.clone()
     let loud = try { let _ = execute(p, q)?; false }
         catch { bgit.GitError { code, message } => code is .BadArgs && message.contains("regex work limit exceeded") }
@@ -281,7 +286,11 @@ test "a regex work refusal discards earlier matches and names the error" {
     let re = pattern(q)?
     let failed = try { search_file(q, "f", "hit\nhit", re, mut rows, 1024, mut fuel)?; false }
         catch { bgit.GitError { code, message } => code is .BadArgs && message == REGEX_LIMIT_MESSAGE }
-    assert failed && rows.total == 1 && fuel == 0
+    assert failed && rows.total == 0 && rows.items.is_empty() && fuel == 0
+    // Two lines hold the literal, and only they are charged.
+    fuel = 8
+    search_file(q, "f", "miss\nhit\nmiss\nhit", re, mut rows, 1024, mut fuel)?
+    assert rows.total == 2 && fuel == 0
 }
 
 test "glob exclusions win regardless of order" {

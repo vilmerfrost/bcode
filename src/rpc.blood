@@ -1,23 +1,26 @@
 namespace bcode
 
-const TOOLS: [str; 7] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect", "code_tree"]
+const TOOLS: [str; 8] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect", "code_tree", "code_dependency"]
 
-// Discovery and validation use the same fields. The first field is required, except by code_tree.
+// Discovery and validation use the same fields. The first field is required, except by code_tree, and by code_read when
+// every slice names its own path.
 fn tool_fields(i: u64) -> Vec<str> {
-    let fields = ["path ref start_line end_line slices", "pattern glob regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob", "path ref start_line", "task ref budget", "action args paths staged limit ref", "path depth max_entries glob all"]
+    let fields = ["path ref start_line end_line symbol section slices", "pattern glob paths regex ref max_matches files_only ignore_case context before_context after_context", "pattern glob paths stats", "path ref start_line", "task paths ref budget", "action args paths staged limit ref", "path depth max_entries glob all", "package symbol"]
     "${fields[i]} root max_tokens".split(" ")
 }
 
 fn field_kind(key: str) -> str {
     for k in ["start_line", "end_line", "max_matches", "budget", "limit", "max_tokens", "context", "before_context", "after_context", "depth", "max_entries"] { if key == k { return "integer" } }
-    if key == "files_only" || key == "regex" || key == "staged" || key == "ignore_case" || key == "all" { return "boolean" }
+    if key == "files_only" || key == "regex" || key == "staged" || key == "ignore_case" || key == "all" || key == "stats" { return "boolean" }
     if key == "args" || key == "paths" { return "array" }
     if key == "glob" { return "string or array" }
     if key == "slices" { return "slices" }
     "string"
 }
 
-fn needs_first(i: u64) -> bool { TOOLS[i] != "code_tree" }
+fn needs_first(i: u64) -> bool { TOOLS[i] != "code_tree" && TOOLS[i] != "code_read" }
+
+const SLICE_FIELDS: str = "path symbol section start_line end_line"
 
 fn tool_list() -> str {
     let tools: Vec<str> = []
@@ -26,13 +29,16 @@ fn tool_list() -> str {
         let names = tool_fields(i)
         for key in names {
             let kind = field_kind(key)
-            let spec = if kind == "slices" { r#"{"type":["string","array"],"items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["start_line","end_line"]}}"# }
+            let spec = if kind == "slices" {
+                    let parts = ["\"$name\":{\"type\":\"${field_kind(name)}\"}" for name in SLICE_FIELDS.split(" ")]
+                    "{\"type\":[\"string\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{${std.text.join(parts, ",")}}}}"
+                }
                 else if key == "action" { "{\"enum\":${std.json.encode(git_actions())}}" }
                 else if kind == "string or array" { r#"{"type":["string","array"],"items":{"type":"string"}}"# }
                 else if kind == "array" { r#"{"type":"array","items":{"type":"string"}}"# } else { "{\"type\":\"$kind\"}" }
             props.push("\"$key\":$spec")
         }
-        let need = if needs_first(i) { ",\"required\":[\"${names[0]}\"]" } else { "" }
+        let need = if TOOLS[i] == "code_dependency" { ",\"required\":[\"package\",\"symbol\"]" } else if needs_first(i) { ",\"required\":[\"${names[0]}\"]" } else { "" }
         tools.push("{\"name\":\"${TOOLS[i]}\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$need}}")
     }
     "{\"tools\":[${std.text.join(tools, ",")}]}"
@@ -99,26 +105,38 @@ fn strings(v: std.json.Value, key: str) -> Vec<str> fails { bgit.GitError } {
     []
 }
 
-fn slice_spec(v: std.json.Value) -> str fails { bgit.GitError } {
-    let value = v.get("slices") ?? return ""
-    if value.is_null() { return "" }
-    if value.as_str() is .Some(s) { return s.clone() }
-    if !value.is_array() || value.len() == 0 || value.len() > 64 { fail bgit.bad_args("invalid slices") }
-    let parts: Vec<str> = []
+/// The slices of `code_read`. Ranges alone belong to `path` and give one file, as always. A slice with its own `path`,
+/// `symbol` or `section` makes a batch, and a slice without a `path` in it takes the one of the call.
+fn read_slices(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
+    let value = v.get("slices") ?? return
+    if value.is_null() { return }
+    if q.symbol != "" || q.section != "" { fail bgit.bad_args("use slices, symbol or section, never two. A slice can hold its own symbol or section") }
+    if value.as_str() is .Some(s) { q.slices = s.clone(); return }
+    if !value.is_array() || value.len() == 0 || value.len() > MAX_TARGETS { fail bgit.bad_args("invalid slices") }
+    let targets: Vec<Target> = []
+    let batch = false
     for i in 0..value.len() {
         let item = value.at(i) ?? fail bgit.bad_args("missing slice")
-        validate_fields(item, ["start_line", "end_line"], true)?
-        if item.len() != 2 || (item.get("end_line") ?? std.json.Value.Null).is_null() { fail bgit.bad_args("incomplete slice") }
-        let start = integer(item, "start_line", 0)?
-        let end = integer(item, "end_line", 0)?
-        parts.push("$start..$end")
+        validate_fields(item, SLICE_FIELDS.split(" "), false)?
+        let t = Target { path: field(item, "path"), symbol: field(item, "symbol"), section: field(item, "section"),
+            start: integer(item, "start_line", 0)?, end: integer(item, "end_line", 0)? }
+        let lines = t.start > 0 || t.end > 0
+        if t.path != "" || t.symbol != "" || t.section != "" { batch = true }
+        if lines && (t.start == 0 || t.end == 0) || !lines && t.path == "" && t.symbol == "" && t.section == "" { fail bgit.bad_args("incomplete slice") }
+        if (if lines { 1u64 } else { 0 }) + (if t.symbol != "" { 1u64 } else { 0 }) + (if t.section != "" { 1u64 } else { 0 }) > 1 {
+            fail bgit.bad_args("a slice takes lines, a symbol or a section, never two")
+        }
+        if !lines { t.start = 1; t.end = std.u64.MAX }
+        if t.path == "" { t.path = q.arg.clone() }
+        targets.push(move t)
     }
-    std.text.join(parts, ",")
+    if batch { q.targets = move targets; return }
+    q.slices = std.text.join(["${t.start}..${t.end}" for t in targets], ",")
 }
 
 fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let name = field(params, "name")
-    let ops = ["read", "search", "glob", "outline", "pack", "git", "tree"]
+    let ops = ["read", "search", "glob", "outline", "pack", "git", "tree", "dependency"]
     let v = params.get("arguments") ?? std.json.Value.Null
     if name == "code_tree" && v.is_null() { v = std.json.Value.parse_bytes("{}") ?? fail bgit.bad_args("missing arguments") }
     for i in 0..TOOLS.len() {
@@ -130,10 +148,18 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), globs: glob_args(v)?, regex: flag(v, "regex"), files_only: flag(v, "files_only"),
             ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
             depth: integer(v, "depth", 4)?, max_entries: integer(v, "max_entries", 200)?, all: flag(v, "all"),
-            start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, slices: slice_spec(v)?,
+            start: integer(v, "start_line", 1)?, end: integer(v, "end_line", std.u64.MAX)?, symbol: field(v, "symbol"), section: field(v, "section"), stats: flag(v, "stats"),
             limit: integer(v, "max_matches", integer(v, "limit", 100)?)?,
             budget: std.num.min(integer(v, "max_tokens", p.budget)?, integer(v, "budget", p.budget)?),
             staged: flag(v, "staged"), args: strings(v, "args")?, paths: strings(v, "paths")?
+        }
+        if q.op == "read" {
+            read_slices(v, mut q)?
+            if q.arg == "" && q.targets.is_empty() { fail bgit.bad_args("missing required argument path") }
+            let picked = q.start != 1 || q.end != std.u64.MAX
+            if (if picked { 1u64 } else { 0 }) + (if q.symbol != "" { 1u64 } else { 0 }) + (if q.section != "" { 1u64 } else { 0 }) > 1 || picked && !q.targets.is_empty() {
+                fail bgit.bad_args("use lines, symbol, section or slices, never two")
+            }
         }
         let scope = p.clone()
         let root = field(v, "root")
@@ -182,6 +208,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, mut info: CallInfo) ->
             "code_outline" => "rpc-outline",
             "code_pack" => "rpc-pack",
             "code_tree" => "rpc-tree",
+            "code_dependency" => "rpc-dependency",
             "code_check" => "rpc-check",
             "git_inspect" => "rpc-git",
             "repo_docs" => "rpc-docs",

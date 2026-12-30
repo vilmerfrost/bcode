@@ -35,7 +35,7 @@ pub fn Rules.add(mut r: Rules, raw: str, fold: bool) fails { bcode.glob.BadGlob 
         line = line[0..line.len() - 1]
         if line.ends_with("\\") { line = line[0..line.len() - 1] }
     }
-    let actual = line
+    let actual = line.clone()
     if !anchored && !actual.contains("/") && !actual.starts_with("**/") { actual = "**/$actual" }
     if actual.ends_with("/**") { actual = "$actual/*" }
     let glob = bcode.glob.compile(actual, fold)?

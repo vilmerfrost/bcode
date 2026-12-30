@@ -1,0 +1,162 @@
+namespace bcode
+
+// The driver of search, pack and glob: list the files, look at each one in a worker, and collect in path order.
+
+// Flat DFA scans get 4 GiB. Even the weighted fallback covers nearly 100 MiB at 40 pattern bytes.
+const REGEX_FUEL: u64 = 4294967296
+
+/// Files that one round reads side by side, and how much text of a commit it may hold.
+const ROUND: u64 = 256
+const ROUND_BYTES: u64 = 33554432
+
+struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64> }
+
+/// What a worker makes of one file. `data` stays only when rows are cut from it.
+struct Looked { index: u64, skipped: bool = false, data: str = "", found: Found = Found {}, doc: Option<Doc> = .None, size: u64 = 0 }
+
+fn skipped_text(reason: str) -> bool { reason == "invalid UTF-8" || reason == "file over ${MAX_FILE / 1048576} MiB" }
+
+/// The caller adds the text of a file with matches.
+priv fn look_at(p: Policy, q: Query, scan: Scan, index: u64, path: str, data: str, cap: u64) -> Option<Looked> needs { std.sys.Fs } {
+    if q.op == "pack" { return .Some(Looked { index, doc: weigh(p, scan.index, path, data, cap), size: data.len() }) }
+    let found = find_lines(q, scan.find, data, REGEX_FUEL, scan.spent)
+    if found.total == 0 { .None } else { .Some(Looked { index, found: move found }) }
+}
+
+/// Add one round to the answer. The order of the files is the order of the paths, and never that of the workers.
+priv fn collect(q: Query, files: Vec<str>, move round: Vec<Vec<Looked>>, mut scan: Scan, cap: u64) fails { bgit.GitError } {
+    // Every worker charges one counter, so the sum and this verdict are the same on every run.
+    if scan.spent.load(.Relaxed) > REGEX_FUEL { fail bgit.bad_args(REGEX_LIMIT_MESSAGE) }
+    for part in move round {
+        for item in move part {
+            if item.skipped { scan.rows.skipped += 1; continue }
+            if q.op == "pack" { scan.index.add(item.size, move item.doc); continue }
+            emit_lines(q, files[item.index], item.data, item.found, mut scan.rows, cap)
+        }
+    }
+}
+
+fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let workers = std.tasks.Tasks.width() * 3
+    let base: u64 = 0
+    while base < files.len() {
+        let n = std.num.min(files.len() - base, ROUND)
+        let round = std.tasks.par_map(make_chunks(n, workers)) { span =>
+            let part: Vec<Looked> = []
+            for index in base + span.0..base + span.1 {
+                let data = try { working(p, files[index])? } catch { bgit.GitError { message, .. } => {
+                    if skipped_text(message) { part.push(Looked { index, skipped: true }) }
+                    continue
+                } }
+                let .Some(item) = look_at(p, q, scan, index, files[index], data, cap) else { continue }
+                if q.op == "search" { item.data = move data }
+                part.push(move item)
+            }
+            move part
+        }
+        collect(q, files, move round, mut scan, cap)?
+        base += n
+    }
+}
+
+/// One reader takes the texts out of the object store. The workers then share the rest.
+fn scan_revision(p: Policy, q: Query, mut r: bgit.Repo, root: bgit.util.Oid, files: Vec<str>, mut scan: Scan, cap: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
+{
+    let workers = std.tasks.Tasks.width() * 3
+    let next: u64 = 0
+    while next < files.len() {
+        let texts: Vec<(u64, str)> = []
+        let held: u64 = 0
+        while next < files.len() && texts.len() < ROUND && held < ROUND_BYTES {
+            let index = next
+            next += 1
+            let data = try { tree_text(mut r, root, files[index])? } catch { bgit.GitError { message, .. } => {
+                if skipped_text(message) { scan.rows.skipped += 1 }
+                continue
+            } }
+            held += data.len()
+            texts.push((index, move data))
+        }
+        let round = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
+            let part: Vec<Looked> = []
+            for i in span.0..span.1 {
+                let .Some(item) = look_at(p, q, scan, texts[i].0, files[texts[i].0], texts[i].1, cap) else { continue }
+                if q.op == "search" { item.data = texts[i].1.clone() }
+                part.push(move item)
+            }
+            move part
+        }
+        collect(q, files, move round, mut scan, cap)?
+    }
+}
+
+fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    if q.op == "glob" { q.globs.push(q.arg.clone()) }
+    let glob = filters(q.globs)?
+    glob.scopes = scan_scopes(p, q.paths, q.rev)?
+    let candidates: u64 = 0
+    let scan = Scan { rows: Rows {}, find: if q.op == "search" { pattern(q)? } else { Finder { re: .None } }, index: corpus(q.arg), spent: std.sync.Atomic.new(0u64) }
+    if q.rev != "" {
+        let r = repository(p)?
+        defer bgit.close(move r)
+        let oid = r.resolve(q.rev)?
+        q.rev = oid.hex()
+        let (root, files) = revision_files(p, mut r, oid, glob)?
+        candidates = files.len()
+        scan_revision(p, q, mut r, root, files, mut scan, cap)?
+    } else if q.op == "glob" {
+        let files = checkout_files(p, glob, Walk {})?
+        candidates = files.len()
+        if q.stats { return stats_answer(files, q.json) }
+        for f in files {
+            let row = if q.json { quoted(f.path) } else { f.path.clone() }
+            if !scan.rows.add(move row, cap) { break }
+        }
+    } else {
+        // The pinned reader looks at each file anyway, so the walk leaves its size and links alone.
+        let files = [f.path.clone() for f in checkout_files(p, glob, Walk { stat: false })?]
+        candidates = files.len()
+        scan_checkout(p, q, files, mut scan, cap)?
+    }
+    if !q.json && q.op != "pack" {
+        if candidates == 0 && (!q.globs.is_empty() || !glob.scopes.is_empty()) { notice = "0 files matched the glob" }
+        else if scan.rows.total == 0 && q.op == "search" { notice = "0 matches in $candidates files" }
+        if scan.rows.skipped > 0 { notice.push(" [${scan.rows.skipped} files skipped]") }
+    }
+    if q.op == "pack" { return pack_answer(p, q, mut scan.index, cap, scan.rows.cut) }
+    scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
+}
+
+fn execute(p: Policy, q: Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let notice: str = ""
+    execute_with_notice(p, q, mut notice)?
+}
+
+fn execute_with_notice(p: Policy, q: Query, mut notice: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let failed: u64 = 0
+    execute_counted(p, q, mut notice, mut failed)?
+}
+
+/// `failed` counts the targets of a batch that could not be read. The CLI turns it into its exit code.
+fn execute_counted(p: Policy, q: Query, mut notice: str, mut failed: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let cap = ceiling(p, q)
+    if q.op == "tree" { return tree_answer(p, q, cap)? }
+    if q.op == "read" && !q.targets.is_empty() { return batch_answer(p, q, cap, mut failed)? }
+    if q.arg == "" { fail bgit.bad_args("missing argument") }
+    if q.op == "git" { return git_answer(p, q)? }
+    if q.op == "read" { return single_answer(p, q, cap)? }
+    if q.op == "outline" {
+        let request = q.clone()
+        request.arg = working_path(p, q.arg, q.rev)?
+        let data = source(p, request.arg, q.rev, MAX_FILE)?
+        return outline_answer(p, request, data, cap)
+    }
+    if q.op == "dependency" { return dependency_answer(p, q, cap)? }
+    if q.op == "glob" && q.rev != "" { fail bgit.bad_args("glob uses the checkout") }
+    if q.op == "search" || q.op == "glob" || q.op == "pack" {
+        let request = q.clone()
+        return enumerate(p, mut request, cap, mut notice)?
+    }
+    fail bgit.bad_args("unknown command")
+}

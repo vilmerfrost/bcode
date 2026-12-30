@@ -5,7 +5,12 @@ struct Query {
     arg: str = ""
     rev: str = ""
     globs: Vec<str> = []
-    scope: str = ""
+    /// One declaration (`read`, `dependency`) or one Markdown heading (`read`).
+    symbol: str = ""
+    section: str = ""
+    /// More than one thing to read. Empty for a plain read of `arg`.
+    targets: Vec<Target> = []
+    stats: bool = false
     regex: bool = false
     files_only: bool = false
     ignore_case: bool = false
@@ -20,6 +25,7 @@ struct Query {
     end: u64 = std.u64.MAX
     slices: str = ""
     args: Vec<str> = []
+    /// Git paths, or the files and folders that `search`, `pack` and `glob` stay in.
     paths: Vec<str> = []
     staged: bool = false
     json: bool = true
@@ -79,11 +85,29 @@ fn ignored(layers: Vec<Layer>, last: u64, path: str, dir: bool) -> bool {
     false
 }
 
-struct Filters { scope: str = "", include: Vec<bcode.glob.Glob> = [], exclude: Vec<bcode.glob.Glob> = [] }
+/// `scopes` holds checked paths, none inside another. No scope means the whole checkout.
+struct Filters { scopes: Vec<str> = [], include: Vec<bcode.glob.Glob> = [], exclude: Vec<bcode.glob.Glob> = [] }
+
+fn Filters.in_scope(f: Filters, path: str) -> bool {
+    for scope in f.scopes { if bcode.util.inside(path, scope) { return true } }
+    f.scopes.is_empty()
+}
+
+fn Filters.excludes(f: Filters, path: str) -> bool {
+    for g in f.exclude { if g.matches(path) { return true } }
+    false
+}
+
+/// Whether a folder can hold a match. `filters` pairs every exclusion with its descendants, so an excluded folder
+/// holds none, and neither does a folder beside every scope.
+fn Filters.may_hold(f: Filters, dir: str) -> bool {
+    if f.excludes(dir) { return false }
+    for scope in f.scopes { if bcode.util.inside(dir, scope) || bcode.util.inside(scope, dir) { return true } }
+    f.scopes.is_empty()
+}
 
 fn Filters.matches(f: Filters, path: str) -> bool {
-    if f.scope != "" && path != f.scope && !path.starts_with("${f.scope}/") { return false }
-    for g in f.exclude { if g.matches(path) { return false } }
+    if !f.in_scope(path) || f.excludes(path) { return false }
     for g in f.include { if g.matches(path) { return true } }
     f.include.is_empty()
 }
@@ -112,42 +136,6 @@ fn matcher(pat: str) -> bcode.glob.Glob fails { bgit.GitError } {
     try { bcode.glob.compile(pat, false)? } catch { _ => fail bgit.bad_args("invalid glob") }
 }
 
-fn checkout_files(p: Policy, glob: Filters) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
-    let ff = fast_fence(p)
-    let dirs: Vec<Folder> = [Folder { prefix: "", parent: 0 }]
-    let layers: Vec<Layer> = []
-    let files: Vec<str> = []
-    let i: u64 = 0
-    while i < dirs.len() {
-        let prefix = dirs[i].prefix.clone()
-        let parent = dirs[i].parent
-        let watch = dirs[i].watch
-        i += 1
-        let dir = "${p.root}/$prefix"
-        let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
-        let has_rules = for item in list { if item.name == ".gitignore" { break true } } else { false }
-        let rules = if has_rules { working(p, "${prefix}.gitignore") ?? "" } else { "" }
-        if rules != "" {
-            layers.push(Layer { prefix: prefix.clone(), rules: bcode.ignore.parse(rules, false), parent })
-            parent = layers.len()
-        }
-        for item in list {
-            let folder = item.kind is .Dir
-            if !folder && !(item.kind is .File) { continue }
-            let path = "$prefix${item.name}"
-            if !fast_allowed(ff, item.name, path, watch) || ignored(layers, parent, path, folder) { continue }
-            if folder {
-                dirs.push(Folder { prefix: "$path/", parent, watch: watch || is_watch_dir(item.name) })
-            } else if glob.matches(path) {
-                let st = try { std.sys.Fs.lstat("$dir${item.name}")? } catch { std.sys.IoError { .. } => continue }
-                if st.kind is .File && st.nlink == 1 { files.push(move path) }
-            }
-        }
-        if dirs.len() + files.len() > 500000 { fail bgit.refused("too many entries") }
-    }
-    files.sort()
-    move files
-}
 
 struct Tree { prefix: str, oid: bgit.util.Oid, parent: u64 = 0 }
 
@@ -163,6 +151,7 @@ fn revision_files(p: Policy, mut r: bgit.Repo, oid: bgit.util.Oid, glob: Filters
     let _ = db.scan()?
     let graph = bgit.graph.graph()
     defer bgit.graph.close(move graph)
+    let ff = fast_fence(p)
     let layers: Vec<Layer> = []
     let root = graph.tree(mut db, oid)?
     let dirs: Vec<Tree> = [Tree { prefix: "", oid: root }]
@@ -194,7 +183,9 @@ fn revision_files(p: Policy, mut r: bgit.Repo, oid: bgit.util.Oid, glob: Filters
             at = item.next
             let name = std.bytes.to_str(data[item.from..item.to]) ?? continue
             let path = "$prefix$name"
-            if name.contains("/") || !allowed(p, path) { continue }
+            // A tree can hold any bytes as a name, also "..", so the whole path is checked.
+            if name.contains("/") || name.contains("\\") || name == "" || name == "." || name == ".." || !ff.fence.is_allowed(path) { continue }
+            if item.ent.mode == bgit.tree.DIR && !glob.may_hold(path) { continue }
             if ignored(layers, parent, path, item.ent.mode == bgit.tree.DIR) { continue }
             if item.ent.mode == bgit.tree.DIR {
                 dirs.push(Tree { prefix: "$path/", oid: item.ent.oid, parent })
