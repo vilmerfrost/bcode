@@ -106,18 +106,19 @@ fn rel_arg(p: Policy, arg: str) -> str {
     if s == "." { "" } else { move s }
 }
 
-/// The checked paths that a scan stays in, or none for the whole checkout. A missing path is an error: an empty answer
-/// would read as "no match".
+/// A root selects the whole checkout (no scopes). Validate every path before returning that selection.
 fn scan_scopes(p: Policy, paths: Vec<str>, rev: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
     if paths.len() > 256 { fail bgit.bad_args("at most 256 paths") }
     let list: Vec<str> = []
+    let whole = false
     for raw in paths {
         if raw == "" { fail bgit.bad_args("empty path") }
         let rel = rel_arg(p, raw)
-        if rel == "" { return [] }
+        if rel == "" { whole = true; continue }
         if rev == "" { rel = check_read_path(p, rel)? } else { require_path(p, rel)? }
         list.push(move rel)
     }
+    if whole { return [] }
     list.sort()
     let out: Vec<str> = []
     for path in list {

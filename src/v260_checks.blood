@@ -130,7 +130,32 @@ fn paths_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { 
     for bad in ["missing", "../outside", "/etc", "src/.env", "src/a.ts/x", ""] {
         if !denied(p, Query { op: "search", arg: "hit", paths: [bad.clone()] }) { return false }
     }
-    bad_request(p, "code_search", r#"{"pattern":"hit","paths":[7]}"#) && rpc_tool(p, "code_search", r#"{"pattern":"hit","paths":[]}"#).contains("top.ts")
+    if !bad_request(p, "code_search", r#"{"pattern":"hit","paths":[7]}"#) || !rpc_tool(p, "code_search", r#"{"pattern":"hit","paths":[]}"#).contains("top.ts") { return false }
+    root_paths_check(p)?
+}
+
+// A root covers every file, but each later path must still pass the same checks.
+fn root_paths_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${p.root}/sub")?
+    std.sys.write_text("${p.root}/sub/a", "hit\n")?
+    std.sys.write_text("${p.root}/.env", MARK)?
+    for op in ["search", "glob", "pack"] {
+        let value = if op == "glob" { "*" } else { "hit" }
+        let key = if op == "pack" { "task" } else { "pattern" }
+        for pair in [(".", "../escape"), (".", ".env"), (".", "does_not_exist"), ("./", "../escape"), (".", "sub/a")] {
+            let args: Vec<str> = [op.clone()]
+            if op == "pack" { args.push("--task") }
+            args.push(value.clone())
+            let paths: Vec<str> = [pair.0.clone(), pair.1.clone()]
+            for path in paths { args.push("--path"); args.push(path.clone()) }
+            let q = options(args)?.q
+            let reply = rpc_tool(p, "code_$op", "{\"$key\":\"$value\",\"paths\":${std.json.encode(paths)}}")
+            if pair.1 == "sub/a" {
+                if !execute(p, q)?.contains("top.ts") || !reply.contains("top.ts") || reply.contains("\"isError\":true") { return false }
+            } else if !denied(p, q) || !reply.contains("\"isError\":true") { return false }
+        }
+    }
+    true
 }
 
 // The same scope over the tree of a commit.
@@ -150,6 +175,8 @@ fn ref_paths_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fail
     // Historical files take the same selectors.
     let v = json_of(p, ["read", "lib/a.blood", "--symbol", "old_value", "library.blood", "--start", "2", "--end", "2", "--ref", "HEAD", "--json"])?
     q.paths = ["../lib"]
+    if !denied(p, q) { return false }
+    q.paths = [".", "../lib"]
     field(item(v, "files", 0), "content") == OLD && field(item(v, "files", 1), "content") == "    23\n" && denied(p, q)
 }
 
