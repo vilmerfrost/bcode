@@ -1,7 +1,7 @@
 namespace bcode
 
 // `git worktrees`: every checkout that shares this repository, as `git worktree list` tells it. Read only: the names come
-// from the shared Git folder, and no other checkout is opened.
+// from the shared Git folder, and no other checkout is opened. Supports filters, snapshot pagination and stale-page errors.
 
 struct Worktree {
     path: str
@@ -26,7 +26,6 @@ priv fn admin_line(path: str) -> Option<str> needs { std.sys.Fs } fails { bgit.G
 
 priv fn head_of(gitdir: str, common: str, mut w: Worktree) needs { std.sys.Fs } {
     let refs = bgit.refs.refs(gitdir, common)
-    // A damaged HEAD leaves the id empty. The other worktrees are still worth a list.
     let head = refs.head() ?? return
     if head.oid is .Some(oid) { w.head = oid.hex() }
     if head.branch is .Some(name) { w.branch = if name.starts_with("refs/heads/") { name[11..].clone() } else { name.clone() } }
@@ -38,7 +37,6 @@ fn worktrees(r: bgit.Repo) -> Vec<Worktree> needs { std.sys.Fs } fails { bgit.Gi
     let conf = bgit.config.load(common, common)?
     let bare = conf.bare || bcode.util.base(common) != ".git"
     let first = Worktree { path: if bcode.util.base(common) == ".git" { r.place.root.clone() } else { common.clone() }, main: true, bare, current: r.place.gitdir == common }
-    // Git shows no HEAD for a bare repository.
     if !bare { head_of(common, common, mut first) }
     let folder = "$common/worktrees"
     let list = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { kind, .. } => {
@@ -66,41 +64,98 @@ fn worktrees(r: bgit.Repo) -> Vec<Worktree> needs { std.sys.Fs } fails { bgit.Gi
     move all
 }
 
-fn worktrees_json(list: Vec<Worktree>, mut w: bgit.json.Writer) {
-    w.open('{')
-    w.key("worktrees")
-    w.open('[')
+/// Stable 16-hex snapshot fingerprint over the full sorted worktree list to detect mid-pagination changes.
+fn worktrees_snapshot(list: Vec<Worktree>) -> str {
+    let raw = std.bytes.Bytes.new()
     for t in list {
-        w.open('{')
-        w.kv("path", t.path)
-        w.key("head")
-        if t.head == "" { w.null() } else { w.str(t.head) }
-        w.key("branch")
-        if t.branch == "" { w.null() } else { w.str(t.branch) }
-        w.kb("detached", t.detached)
-        w.kb("bare", t.bare)
-        w.kb("main", t.main)
-        w.kb("current", t.current)
-        w.kb("locked", t.locked)
-        if t.lock_reason != "" { w.kv("lock_reason", t.lock_reason) }
-        w.kb("prunable", t.prunable)
-        if t.prune_reason != "" { w.kv("prune_reason", t.prune_reason) }
-        w.close('}')
+        raw.push_str(t.path); raw.push_byte(0)
+        raw.push_str(t.head); raw.push_byte(0)
+        raw.push_str(t.branch); raw.push_byte(0)
+        raw.push_byte(if t.locked { 1 } else { 0 })
+        raw.push_byte(if t.prunable { 1 } else { 0 })
+        raw.push_byte('\n')
     }
-    w.close(']')
-    w.kn("count", list.len())
-    w.close('}')
+    std.enc.hex_str(std.hash.blake3(raw)[..8])
 }
 
-fn worktrees_text(list: Vec<Worktree>, mut out: std.bytes.Bytes) {
+/// Filter worktrees by `--branch`, `--path-filter`, `--locked` and `--prunable`.
+priv fn filter_worktrees(list: Vec<Worktree>, q: Query) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    let bf = bcode.util.lower(q.branch_filter)
+    let pf = bcode.util.lower(q.path_filter)
     for t in list {
-        out.push_str(t.path)
-        if t.bare { out.push_str("  (bare)") } else {
-            out.push_str("  ${if t.head == "" { "0000000000" } else { t.head[..10] }}")
-            out.push_str(if t.detached { " (detached HEAD)" } else { " [${t.branch}]" })
-        }
-        if t.locked { out.push_str(if t.lock_reason == "" { " locked" } else { " locked: ${t.lock_reason}" }) }
-        if t.prunable { out.push_str(" prunable") }
-        out.push_byte('\n')
+        if q.locked_only && !t.locked { continue }
+        if q.prunable_only && !t.prunable { continue }
+        if bf != "" && !bcode.util.lower(t.branch).contains(bf) { continue }
+        if pf != "" && !bcode.util.lower(t.path).contains(pf) { continue }
+        out.push(t.clone())
     }
+    move out
+}
+
+priv fn worktree_row_json(t: Worktree) -> str {
+    let w = bgit.json.writer()
+    w.open('{')
+    w.kv("path", t.path)
+    w.key("head")
+    if t.head == "" { w.null() } else { w.str(t.head) }
+    w.key("branch")
+    if t.branch == "" { w.null() } else { w.str(t.branch) }
+    w.kb("detached", t.detached)
+    w.kb("bare", t.bare)
+    w.kb("main", t.main)
+    w.kb("current", t.current)
+    w.kb("locked", t.locked)
+    if t.lock_reason != "" { w.kv("lock_reason", t.lock_reason) }
+    w.kb("prunable", t.prunable)
+    if t.prune_reason != "" { w.kv("prune_reason", t.prune_reason) }
+    w.close('}')
+    bcode.util.text(w.b)
+}
+
+priv fn worktree_row_text(t: Worktree) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(t.path)
+    if t.bare { out.push_str("  (bare)") } else {
+        out.push_str("  ${if t.head == "" { "0000000000" } else { t.head[..10] }}")
+        out.push_str(if t.detached { " (detached HEAD)" } else { " [${t.branch}]" })
+    }
+    if t.locked { out.push_str(if t.lock_reason == "" { " locked" } else { " locked: ${t.lock_reason}" }) }
+    if t.prunable { out.push_str(" prunable") }
+    out.push_byte('\n')
+    bcode.util.text(out)
+}
+
+/// Paginated, filtered, snapshot-checked `git worktrees` response. Never truncates mid-row.
+fn worktrees_answer(p: Policy, q: Query, r: bgit.Repo, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let all = worktrees(r)?
+    let snap = worktrees_snapshot(all)
+    let req = page_req_sum("git-worktrees", p.root, [q.branch_filter.clone(), q.path_filter.clone()], [], [q.locked_only, q.prunable_only])
+    let pc = decode_page_cursor(q.cursor, req)?
+    if q.cursor != "" && pc.tag != snap { fail bgit.bad_args(CURSOR_STALE) }
+    let filtered = filter_worktrees(all, q)
+    let total = filtered.len()
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let more = false
+    let next_idx: u64 = 0
+    // Reserve ~140 bytes for JSON envelope overhead so we never truncate mid-row.
+    let row_cap = if q.json && cap > 160 { cap - 140 } else { cap }
+    for idx in pc.offset..filtered.len() {
+        if rows.len() >= q.limit { more = true; next_idx = idx; break }
+        let row = if q.json { worktree_row_json(filtered[idx]) } else { worktree_row_text(filtered[idx]) }
+        let extra: u64 = if q.json && !rows.is_empty() { 1 } else { 0 }
+        if !rows.is_empty() && used + row.len() + extra > row_cap { more = true; next_idx = idx; break }
+        if rows.is_empty() && row.len() > cap && q.json { fail bgit.bad_args(PAGE_EMPTY) }
+        used += row.len() + extra
+        rows.push(move row)
+    }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx, tag: snap.clone() }) } else { "" }
+    if !q.json {
+        let body = std.text.join(rows, "")
+        if more && next_tok != "" { return "${body}[truncated: ${rows.len()} of $total worktrees shown. Next page: --cursor $next_tok]\n" }
+        return body
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"worktrees\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"snapshot\":${quoted(snap)},\"truncated\":$more$next_cur}"
 }

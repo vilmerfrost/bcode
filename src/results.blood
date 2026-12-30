@@ -60,17 +60,33 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
     move out
 }
 
-/// `extra` holds more JSON keys, each with a comma behind it.
-fn page_json(path: str, extra: str, page: Page) -> str {
-    let spans = ["{\"start_line\":${s.0},\"end_line\":${s.1}}" for s in page.spans]
-    "{\"path\":${quoted(path)},$extra\"total_lines\":${page.total},\"slices\":[${std.text.join(spans, ",")}],\"content\":${quoted(page.body)},\"tokens\":${page.body.len()},\"truncated\":${page.cut}}"
+/// Count lines returned in `page.spans`.
+fn page_returned_lines(part: Page) -> u64 {
+    let n: u64 = 0
+    for s in part.spans { if s.1 >= s.0 { n += s.1 - s.0 + 1 } }
+    n
 }
+
+/// `extra` holds more JSON keys before `total_lines`, each with a comma behind it.
+/// `tail` holds optional trailing keys after `truncated` (such as `returned`, `total`, `next_cursor`).
+fn page_json_with(path: str, extra: str, part: Page, next: str) -> str {
+    let spans = ["{\"start_line\":${s.0},\"end_line\":${s.1}}" for s in part.spans]
+    let ret = page_returned_lines(part)
+    let cursor_kv = if next == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next)}" }
+    "{\"path\":${quoted(path)},$extra\"total_lines\":${part.total},\"slices\":[${std.text.join(spans, ",")}],\"content\":${quoted(part.body)},\"tokens\":${part.body.len()},\"truncated\":${part.cut},\"returned\":$ret,\"total\":${part.total}$cursor_kv}"
+}
+
+fn page_json(path: str, extra: str, part: Page) -> str { page_json_with(path, extra, part, "") }
 
 const READ_CUT: str = "[truncated: read budget reached. Narrow with --start N --end N or adjust --max-tokens N.]\n"
 
-fn read_answer(q: Query, extra: str, data: str, cap: u64) -> str fails { bgit.GitError } {
+fn read_answer_with(q: Query, extra: str, data: str, cap: u64, next_fn: (Page) -> str) -> str fails { bgit.GitError } {
     let part = page(ranges(q)?, data, cap)
-    if q.json { return page_json(q.arg, extra, part) }
+    let next = next_fn(part)
+    if q.json {
+        let digest = "\"sha256\":${quoted(sha256_hex(data))},\"bytes\":${data.len()},$extra"
+        return page_json_with(q.arg, digest, part, next)
+    }
     if !part.cut && part.body.is_empty() && q.start > 1 && q.start > part.total { return "[file has ${part.total} lines]\n" }
     let body = part.body.clone()
     if part.cut {
@@ -80,16 +96,30 @@ fn read_answer(q: Query, extra: str, data: str, cap: u64) -> str fails { bgit.Gi
     move body
 }
 
+fn read_answer(q: Query, extra: str, data: str, cap: u64) -> str fails { bgit.GitError } {
+    read_answer_with(q, extra, data, cap) { _ => "" }?
+}
+
 /// `cut` says that something is missing, also a part of a long line. `more` says that rows are left for another page.
 /// `last` is the place of the last row, and `next` the cursor behind it.
 struct Rows {
     skipped: u64 = 0
+    files_searched: u64 = 0
+    clipped: u64 = 0
     items: Vec<str> = []
+    groups: Vec<str> = []
     used: u64 = 0
     cut: bool = false
     total: u64 = 0
+    total_omitted: bool = false
     windowed: bool = false
     more: bool = false
+    mode: str = "literal"
+    patterns: Vec<str> = []
+    pattern_totals: Vec<u64> = []
+    all_pages_capped: bool = false
+    requested_scope: str = "."
+    effective_scope: str = "."
     last: Cursor = Cursor {}
     next: str = ""
 }
@@ -115,60 +145,205 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
         let next = if rows.next == "" { "" } else { " Next page: --cursor ${rows.next}" }
         if key == "matches" {
             let why = if rows.windowed { "long lines shortened or output capped" } else { "match or output limit" }
-            return "$body\n[truncated: $shown shown of ${rows.total} matched ($why). Narrow with --glob GLOB or adjust --max-tokens N and --max-matches N.$next]"
+            let of_total = if rows.total_omitted { "matched" } else { "of ${rows.total} matched" }
+            return "$body\n[truncated: $shown shown $of_total ($why). Narrow with --glob GLOB or adjust --max-tokens N and --max-matches N.$next]"
         }
         return "$body\n[truncated: $shown $key shown within the output budget. Use --max-tokens N or narrow the request.$next]"
     }
     let skipped = if rows.skipped > 0 { "\"skipped_files\":${rows.skipped}," } else { "" }
     let partial = if key == "matches" { "\"total_is_partial\":${rows.skipped > 0},$skipped" } else { "" }
-    // Search and glob have pages. Outline has its own way to go on.
     let paged = key == "matches" || key == "files"
-    let total = if paged { "\"total\":${rows.total},${partial}\"returned\":$shown," } else { "" }
+    let total_val = if rows.total_omitted { "null" } else { "${rows.total}" }
+    let omitted = if rows.total_omitted { 0u64 } else if rows.total > shown { rows.total - shown } else { 0u64 }
+    let extra_meta: str = ""
+    if key == "matches" {
+        extra_meta.push("\"mode\":${quoted(rows.mode)},\"files_searched\":${rows.files_searched},\"omitted_rows\":$omitted,\"clipped_lines\":${rows.clipped},")
+        if rows.patterns.len() > 1 {
+            let pt: Vec<str> = []
+            for i in 0..rows.patterns.len() {
+                let cnt = if i < rows.pattern_totals.len() { rows.pattern_totals[i] } else { 0u64 }
+                pt.push("{\"pattern\":${quoted(rows.patterns[i])},\"matches\":$cnt}")
+            }
+            extra_meta.push("\"pattern_totals\":[${std.text.join(pt, ",")}],")
+        }
+        if !rows.groups.is_empty() { extra_meta.push("\"groups\":[${std.text.join(rows.groups, ",")}],") }
+        let cov = bsafe.coverage.ScopeCoverage {
+            requested_scope: rows.requested_scope.clone(),
+            effective_scope: rows.effective_scope.clone(),
+            scanned: rows.files_searched,
+            excluded: 0,
+            omitted: rows.skipped + omitted,
+            partial_reason: if rows.skipped > 0 { .Some("oversized or invalid UTF-8 files skipped") } else if rows.more { .Some("paginated") } else { .None },
+        }
+        extra_meta.push("\"coverage\":${std.json.encode(cov)},")
+    } else if key == "files" {
+        extra_meta.push("\"omitted_rows\":$omitted,")
+    }
+    if rows.all_pages_capped { extra_meta.push("\"all_pages_capped\":true,") }
+    let total = if paged { "\"total\":$total_val,${partial}\"returned\":$shown,$extra_meta" } else { "" }
     let next = if !paged { "" } else if rows.next == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(rows.next)}" }
     "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":$shown,${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}$next}"
 }
 
-// A bounded declaration header, without a same-line function body.
+/// Whether the text before a `{` ends with a Blood effect/clause keyword (`needs`, `fails`, `where`).
+priv fn before_blood_clause(out: str) -> bool {
+    let t = out.trim()
+    for kw in ["needs", "fails", "where"] {
+        if t == kw || (t.ends_with(kw) && t.len() > kw.len() && bcode.util.is_space(t.byte(t.len() - kw.len() - 1))) {
+            return true
+        }
+    }
+    false
+}
+
+// A bounded declaration header, preserving full Blood `needs { ... }` / `fails { ... }` clauses without a function body.
 fn signature(lines: [view str], sym: bcode.code.Sym) -> str {
     if sym.start == 0 || sym.start > lines.len() { return "" }
-    if sym.kind != "function" && sym.kind != "method" && sym.kind != "class" && sym.kind != "struct" { return sym.name.clone() }
+    if sym.kind == "test" { return "test ${quoted(sym.name)}" }
+    if sym.kind != "function" && sym.kind != "method" && sym.kind != "async_function" && sym.kind != "async_method" && sym.kind != "class" && sym.kind != "struct" && sym.kind != "enum" && sym.kind != "service" && sym.kind != "layer" {
+        return sym.name.clone()
+    }
     let out: str = ""
     let depth: u64 = 0
-    for i in sym.start - 1..std.num.min(sym.start + 7, lines.len()) {
+    let clause_depth: u64 = 0
+    for i in sym.start - 1..std.num.min(sym.start + 10, lines.len()) {
         let line = std.text.trim_view(lines[i])
-        if line.starts_with("@") && !line.contains("fn ") { continue }
+        if line.starts_with("@") && !line.contains("fn ") && !line.contains("struct ") && !line.contains("enum ") { continue }
         if out != "" { out.push(" ") }
         for j in 0..line.len() {
             let c = line.byte(j)
             if c == '(' { depth += 1 }
             if c == ')' && depth > 0 { depth -= 1 }
-            if depth == 0 && (c == '{' || c == ';' || (c == ':' && (line.starts_with("def ") || line.starts_with("class ") || line.starts_with("async def ")))) {
-                out.push(line[..j])
-                return clip(out.trim(), 320)
+            if depth == 0 && clause_depth > 0 {
+                if c == '{' { clause_depth += 1 }
+                else if c == '}' { clause_depth -= 1 }
+                out.push(line[j..j + 1])
+                if out.len() >= 512 { return clip(out.trim(), 512) }
+                continue
             }
+            if depth == 0 && c == '{' {
+                if before_blood_clause(out) {
+                    clause_depth = 1
+                    out.push("{")
+                    continue
+                }
+                return clip(out.trim(), 512)
+            }
+            if depth == 0 && (c == ';' || (c == ':' && (line.starts_with("def ") || line.starts_with("class ") || line.starts_with("async def ")))) {
+                return clip(out.trim(), 512)
+            }
+            out.push(line[j..j + 1])
+            if out.len() >= 512 { return clip(out.trim(), 512) }
         }
-        out.push(line[..line.floor_char_boundary(std.num.min(line.len(), 320u64))])
-        if depth == 0 || out.len() >= 320 { break }
+        // Keep scanning next line if Blood header continues with `->`, `needs`, `fails`, or open parens.
+        let next_idx = i + 1
+        let more_blood = if next_idx < lines.len() {
+            let nxt = std.text.trim_view(lines[next_idx])
+            nxt.starts_with("->") || nxt.starts_with("needs ") || nxt.starts_with("fails ") || nxt.starts_with("where ")
+        } else { false }
+        if depth == 0 && clause_depth == 0 && !more_blood { break }
     }
-    clip(out, 320)
+    clip(out.trim(), 512)
 }
 
-fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.sys.Fs } {
-    let lang = language(q.arg)
+/// Request binding digest for `outline` cursors.
+fn outline_cursor_req(p: Policy, q: Query) -> Vec<u8> {
+    let min_s = "${q.min_lines}"
+    let start_s = "${q.start}"
+    page_req_sum("outline", p.root, [q.arg.clone(), q.rev.clone(), start_s, min_s], [q.paths.clone(), q.kinds.clone()], [])
+}
+
+/// Filter `entries` by `--kind` and `--min-lines`.
+priv fn filter_symbols(entries: Vec<bcode.code.Sym>, q: Query) -> Vec<bcode.code.Sym> {
+    let out: Vec<bcode.code.Sym> = []
+    for sym in entries {
+        let span_lines = if sym.end >= sym.start && sym.start > 0 { sym.end - sym.start + 1 } else { 0u64 }
+        if q.min_lines > 0 && span_lines < q.min_lines { continue }
+        if !q.kinds.is_empty() {
+            let ok = for k in q.kinds { if bcode.util.lower(sym.kind) == bcode.util.lower(k) { break true } } else { false }
+            if !ok { continue }
+        }
+        out.push(sym.clone())
+    }
+    move out
+}
+
+/// Markdown heading/section index formatted as an outline response (F32).
+priv fn markdown_outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
+    let req = outline_cursor_req(p, q)
+    let pc = decode_page_cursor(q.cursor, req)?
+    let sections = markdown_sections(data)
+    let total_lines = bcode.code.line_count(data)
+    let filtered: Vec<SectionInfo> = []
+    for sec in sections {
+        let span_lines = if sec.end >= sec.start { sec.end - sec.start + 1 } else { 0u64 }
+        if q.min_lines > 0 && span_lines < q.min_lines { continue }
+        if !q.kinds.is_empty() {
+            let hkind = "h${sec.level}"
+            let ok = for k in q.kinds {
+                let lk = bcode.util.lower(k)
+                if lk == "heading" || lk == "section" || lk == hkind { break true }
+            } else { false }
+            if !ok { continue }
+        }
+        if sec.end < q.start { continue }
+        filtered.push(sec.clone())
+    }
+    let total = filtered.len()
+    let rows = Rows {}
+    let next_idx: u64 = 0
+    let next_line: u64 = 0
+    for idx in pc.offset..filtered.len() {
+        let sec = filtered[idx]
+        let span_lines = if sec.end >= sec.start { sec.end - sec.start + 1 } else { 0u64 }
+        let row = if q.json {
+            "{\"kind\":\"h${sec.level}\",\"level\":${sec.level},\"name\":${quoted(sec.title)},\"anchor\":${quoted(sec.anchor)},\"parent\":${quoted(sec.parent)},\"start_line\":${sec.start},\"end_line\":${sec.end},\"lines\":$span_lines,\"bytes\":${sec.bytes},\"signature\":${quoted(sec.title)}}"
+        } else { "${sec.start}..${sec.end} h${sec.level} #${sec.anchor}  ${sec.title} (${span_lines}L, ${sec.bytes}B)" }
+        if !rows.add(move row, cap) { next_idx = idx; next_line = sec.start; rows.more = true; break }
+    }
+    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    if !q.json {
+        let text = std.text.join(rows.items, "\n")
+        if rows.cut {
+            let cur = if next_tok == "" { "" } else { " or --cursor $next_tok" }
+            return "$text\n[truncated: Resume with --start $next_line$cur]"
+        }
+        return text
+    }
+    let shown = rows.items.len()
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    let extra = if next_line > q.start { "\"next_start_line\":$next_line," } else { "" }
+    "{\"path\":${quoted(q.arg)},\"language\":\"markdown\",\"total_lines\":$total_lines,$extra\"symbols\":[${std.text.join(rows.items, ",")}],\"count\":$shown,\"returned\":$shown,\"total\":$total,\"tokens\":${rows.used},\"truncated\":${rows.cut}$next_cur}"
+}
+
+fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if is_markdown(q.arg) { return markdown_outline_answer(p, q, data, cap)? }
+    let req = outline_cursor_req(p, q)
+    let pc = decode_page_cursor(q.cursor, req)?
+    let lang = language_of(q.arg, data)
     let rows = Rows {}
     let lines = std.text.lines_views(data)
     let next: u64 = 0
-    let entries = symbols(p, lang, data)
-    // An exact continuation must not spend the new page on an enclosing class again.
+    let next_idx: u64 = 0
+    let raw_entries = symbols(p, lang, data)
+    let entries = filter_symbols(raw_entries, q)
     let exact = q.start > 1 && (for sym in entries { if sym.start == q.start { break true } } else { false })
+    let eligible: Vec<bcode.code.Sym> = []
     for sym in entries {
         if sym.end < q.start || (exact && sym.start < q.start) { continue }
-        let sig = signature(lines, sym)
-        let row = if q.json {
-            "{\"kind\":${quoted(sym.kind)},\"name\":${quoted(sym.name)},\"parent\":${quoted(sym.parent)},\"start_line\":${sym.start},\"end_line\":${sym.end},\"signature\":${quoted(sig)}}"
-        } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}  $sig" }
-        if !rows.add(move row, cap) { next = sym.start; break }
+        eligible.push(sym.clone())
     }
+    let total = eligible.len()
+    for idx in pc.offset..eligible.len() {
+        let sym = eligible[idx]
+        let sig = signature(lines, sym)
+        let span_lines = if sym.end >= sym.start && sym.start > 0 { sym.end - sym.start + 1 } else { 0u64 }
+        let row = if q.json {
+            "{\"kind\":${quoted(sym.kind)},\"name\":${quoted(sym.name)},\"parent\":${quoted(sym.parent)},\"start_line\":${sym.start},\"end_line\":${sym.end},\"lines\":$span_lines,\"signature\":${quoted(sig)}}"
+        } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}  $sig" }
+        if !rows.add(move row, cap) { next = sym.start; next_idx = idx; rows.more = true; break }
+    }
+    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
     let note: str = ""
     if lang == "text" {
         let ext = bcode.util.ext(q.arg)
@@ -182,10 +357,56 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
         if note != "" { return "[$note]" }
         return text
     }
-    let body = rows.result("symbols", true)
+    let shown = rows.items.len()
     let extra = if note == "" { "" } else { "\"note\":${quoted(note)}," }
     if next > q.start { extra.push("\"next_start_line\":$next,") }
-    "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},$extra${body[1..]}"
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},$extra\"symbols\":[${std.text.join(rows.items, ",")}],\"count\":$shown,\"returned\":$shown,\"total\":$total,\"tokens\":${rows.used},\"truncated\":${rows.cut}$next_cur}"
+}
+
+/// Multi-path batched outline (`outline path1 path2 ...` / MCP `code_outline` with `paths`).
+fn batch_outline_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    if q.paths.len() > MAX_TARGETS { fail bgit.bad_args("at most $MAX_TARGETS paths") }
+    let req = outline_cursor_req(p, q)
+    let pc = decode_page_cursor(q.cursor, req)?
+    let total = q.paths.len()
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let cut = false
+    let next_idx: u64 = 0
+    for idx in pc.offset..q.paths.len() {
+        let raw_path = q.paths[idx]
+        let room = if cap > used { cap - used } else { 0u64 }
+        if room == 0 && !rows.is_empty() { cut = true; next_idx = idx; break }
+        let one_row = try {
+            let real = working_path(p, raw_path, q.rev)?
+            let data = source(p, real, q.rev, MAX_FILE)?
+            let sub = q.clone()
+            sub.arg = real.clone()
+            sub.paths = []
+            sub.cursor = ""
+            let out = outline_answer(p, sub, data, if room > 0 { room } else { cap })?
+            if q.json { out } else { "==> $raw_path <==\n$out" }
+        } catch { bgit.GitError { code, message } => {
+            failed += 1
+            let why = failure_text(code, message)
+            let msg = if why == "" { code.slug() } else { why }
+            if q.json { "{\"path\":${quoted(raw_path)},\"error\":${quoted(code.slug())},\"message\":${quoted(msg)}}" }
+            else { "==> $raw_path <==\n[error: $msg]" }
+        } }
+        let extra: u64 = if rows.is_empty() { 0 } else { 1 }
+        if !rows.is_empty() && used + one_row.len() + extra > cap { cut = true; next_idx = idx; break }
+        used += one_row.len() + extra
+        rows.push(move one_row)
+    }
+    let next_tok = if cut && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    if !q.json {
+        let body = std.text.join(rows, "\n\n")
+        if cut && next_tok != "" { return "$body\n[truncated: next page --cursor $next_tok]" }
+        return body
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"files\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut$next_cur}"
 }
 
 const META: str = "\\.+*?()|[]{}^$"
@@ -209,6 +430,7 @@ fn shorten(line: view str, hit: u64, window: u64, mut rows: Rows) -> str {
     if line.len() <= window { return line.to_owned() }
     rows.cut = true
     rows.windowed = true
+    rows.clipped += 1
     let before = std.num.min(200u64, window / 3)
     let lo = line.floor_char_boundary(if hit > before { hit - before } else { 0 })
     let hi = line.floor_char_boundary(std.num.min(line.len(), hit + window - before))
@@ -238,13 +460,14 @@ fn neighbours(lines: [view str], lo: u64, hi: u64, path: str, json: bool, room: 
 // One row per match with the lines around it. Text follows ripgrep: `path:12:` marks a match, `path-11-` a
 // line near it, `--` a gap, and no line is printed twice on a page. JSON rows stand on their own. A block that does
 // not fit keeps its match and gives up its context. A match that does not fit even then ends the page.
-fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, cap: u64) {
+fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<bcode.code.Sym>, mut rows: Rows, cap: u64) {
     let lines = std.text.lines_views(data)
     let printed: u64 = 0
+    let multi = q.patterns.len() > 1
     for k in 0..hits.len() {
         let n = hits[k].line
+        let sym_name = if q.include_symbols { enclosing_symbol(syms, n) } else { "" }
         let placed = for attempt in 0u64..3 {
-            // Only an empty page cuts the text further, because the next page has no more room.
             if attempt == 2 && !rows.items.is_empty() { break false }
             let wide = attempt == 0
             let lo = if !wide { n } else if n > q.before { n - q.before } else { 1u64 }
@@ -255,7 +478,6 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
                 if k + 1 < hits.len() { hi = std.num.min(hi, hits[k + 1].line - 1) }
             }
             let room = cap - rows.used
-            // The context keys take 42 bytes in JSON. A gap line takes three.
             let extra: u64 = if q.json { 42 } else { 3 }
             let window = text_window(path, q.json, if room > extra { room - extra } else { 0 })
             let text = shorten(lines[n - 1], hits[k].at, if attempt == 2 { window / ESCAPE_GROWTH } else { window }, mut rows)
@@ -263,11 +485,15 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
             let below = neighbours(lines, n + 1, hi + 1, path, q.json, room, mut rows)
             let row: str = ""
             if q.json {
-                row = "{\"path\":${quoted(path)},\"line\":$n,\"text\":${quoted(text)},\"context_before\":[$above],\"context_after\":[$below]}"
+                let extra_kv: str = ""
+                if multi && hits[k].pat < q.patterns.len() { extra_kv.push(",\"pattern\":${quoted(q.patterns[hits[k].pat])}") }
+                if q.include_symbols { extra_kv.push(if sym_name == "" { ",\"symbol\":null" } else { ",\"symbol\":${quoted(sym_name)}" }) }
+                row = "{\"path\":${quoted(path)},\"line\":$n,\"text\":${quoted(text)},\"context_before\":[$above],\"context_after\":[$below]$extra_kv}"
             } else {
                 if !rows.items.is_empty() && (printed == 0 || lo > printed + 1) { row.push("--\n") }
                 if above != "" { row.push("$above\n") }
-                row.push("$path:$n:$text")
+                let tag = if sym_name == "" { "" } else { " [$sym_name]" }
+                row.push("$path:$n:$text$tag")
                 if below != "" { row.push("\n$below") }
             }
             if rows.add(move row, cap) { printed = hi; break true }
@@ -276,6 +502,63 @@ fn context_rows(q: Query, path: str, data: str, hits: Vec<Hit>, mut rows: Rows, 
         if !placed { rows.close(); return }
         rows.last = Cursor { path: path.clone(), line: n }
     }
+}
+
+/// Group overlapping context lines by file & enclosing symbol (`--group-by-file`).
+fn grouped_file_rows(q: Query, path: str, data: str, hits: Vec<Hit>, syms: Vec<bcode.code.Sym>, mut rows: Rows, cap: u64) {
+    let lines = std.text.lines_views(data)
+    let multi = q.patterns.len() > 1
+    let file_matches: Vec<str> = []
+    let hit_lines: Vec<u64> = []
+    for k in 0..hits.len() {
+        if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); break }
+        let h = hits[k]
+        let sym_name = enclosing_symbol(syms, h.line)
+        let window = text_window(path, q.json, cap - rows.used)
+        let text = shorten(lines[h.line - 1], h.at, window, mut rows)
+        let row = if q.json {
+            let extra_kv: str = ""
+            if multi && h.pat < q.patterns.len() { extra_kv.push(",\"pattern\":${quoted(q.patterns[h.pat])}") }
+            if sym_name != "" { extra_kv.push(",\"symbol\":${quoted(sym_name)}") } else { extra_kv.push(",\"symbol\":null") }
+            "{\"path\":${quoted(path)},\"line\":${h.line},\"text\":${quoted(text)}$extra_kv}"
+        } else {
+            let header = if k == 0 { "==> $path <==\n" } else { "" }
+            let tag = if sym_name == "" { "" } else { " [$sym_name]" }
+            "${header}${h.line}:$text$tag"
+        }
+        if !rows.add(row.clone(), cap) { rows.close(); break }
+        file_matches.push(move row)
+        hit_lines.push(h.line)
+        rows.last = Cursor { path: path.clone(), line: h.line }
+    }
+    if !q.json || file_matches.is_empty() { return }
+    // Merge overlapping context windows across all emitted matches in this file.
+    let windows: Vec<str> = []
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    for hl in hit_lines {
+        let lo = if hl > q.before { hl - q.before } else { 1u64 }
+        let hi = std.num.min(hl + q.after, lines.len())
+        if cur_lo == 0 { cur_lo = lo; cur_hi = hi }
+        else if lo <= cur_hi + 1 { cur_hi = std.num.max(cur_hi, hi) }
+        else {
+            windows.push(render_window_json(lines, syms, cur_lo, cur_hi, mut rows))
+            cur_lo = lo; cur_hi = hi
+        }
+    }
+    if cur_lo > 0 { windows.push(render_window_json(lines, syms, cur_lo, cur_hi, mut rows)) }
+    rows.groups.push("{\"path\":${quoted(path)},\"matches\":[${std.text.join(file_matches, ",")}],\"windows\":[${std.text.join(windows, ",")}]}")
+}
+
+priv fn render_window_json(lines: [view str], syms: Vec<bcode.code.Sym>, lo: u64, hi: u64, mut rows: Rows) -> str {
+    let sym = enclosing_symbol(syms, lo)
+    let body: Vec<str> = []
+    for n in lo..=hi {
+        let text = shorten(lines[n - 1], 0, 512, mut rows)
+        body.push("{\"line\":$n,\"text\":${quoted(text)}}")
+    }
+    let sym_kv = if sym == "" { "null" } else { quoted(sym) }
+    "{\"start_line\":$lo,\"end_line\":$hi,\"symbol\":$sym_kv,\"lines\":[${std.text.join(body, ",")}]}"
 }
 
 test "search borrows CRLF and final lines and honors the cap" {
@@ -301,6 +584,7 @@ test "a long Unicode match never hides later lines or files" {
         assert rows.total == 3 && rows.items.len() == 2 && rows.items[0].contains("needle") && rows.items[1].contains("again")
         assert rows.result("matches", false).contains("--glob")
         assert rows.result("matches", true).contains("\"total\":3")
+        assert rows.clipped >= 1
         let files = Rows {}
         q.files_only = true
         search_file(q, "first", raw, re, mut files, 1024, mut fuel)?
@@ -308,11 +592,14 @@ test "a long Unicode match never hides later lines or files" {
     }
 }
 
-test "outline signatures and unsupported filters" {
+test "outline signatures preserve Blood needs and fails clauses" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
-        let out = outline_answer(p, Query { op: "outline", arg: "x.blood" }, "pub fn add(n: u64) -> u64 { n + 1 }\nstruct Pair { x: str }", 4096)
-        assert out.contains("\"signature\":\"pub fn add(n: u64) -> u64\"") && out.contains("struct Pair")
+        let src = "pub fn add(n: u64) -> u64\n    needs { std.sys.Fs }\n    fails { bgit.GitError }\n{\n    n + 1\n}\nstruct Pair { x: str }\ntest \"adds two\" {\n    assert 1 + 1 == 2\n}\n"
+        let out = outline_answer(p, Query { op: "outline", arg: "x.blood" }, src, 4096)?
+        assert out.contains("pub fn add(n: u64) -> u64 needs { std.sys.Fs } fails { bgit.GitError }")
+        assert out.contains("struct Pair")
+        assert out.contains("\"kind\":\"test\",\"name\":\"adds two\"")
         assert options(["search","a","--glob","x","--glob","y"])?.q.globs == ["x","y"]
         assert (try options(["search","a","--","file"])) is .Err(_)
         assert bad_request(p,"git_inspect",r#"{"action":"diff","base":"A","ref":"B"}"#)

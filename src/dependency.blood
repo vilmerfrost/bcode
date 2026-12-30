@@ -135,7 +135,7 @@ priv fn declarations(p: Policy, at: u64, one: Package, want: str, cap: u64, mut 
             let path = files[index]
             let data = try { working(own, path)? } catch { bgit.GitError { .. } => { missed += 1; continue } }
             if !data.contains(last) { continue }
-            let found = named_symbols(symbols(own, language(path), data), want)
+            let found = named_symbols(symbols(own, language_of(path, data), data), want)
             if found.is_empty() { continue }
             let lines = std.text.lines_views(data)
             for sym in found {
@@ -162,6 +162,8 @@ priv fn aside(path: str) -> bool {
 fn dependency_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     if !package_name(q.arg) { fail bgit.bad_args("invalid package name. Use NAME or @SCOPE/NAME") }
     if q.symbol == "" { fail bgit.bad_args("missing symbol. Use bcode dependency PKG --symbol NAME") }
+    let req = page_req_sum("dependency", p.root, [q.arg.clone(), q.symbol.clone()], [], [])
+    let pc = decode_page_cursor(q.cursor, req)?
     let packages: Vec<Package> = []
     blood_packages(p, q.arg, mut packages)
     node_packages(p, q.arg, mut packages)
@@ -182,10 +184,12 @@ fn dependency_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, s
     let rows: Vec<str> = []
     let used: u64 = 0
     let cut = false
-    for d in found {
-        if rows.len() >= q.limit || used >= cap { cut = true; break }
+    let next_idx: u64 = 0
+    let more = false
+    for idx in pc.offset..found.len() {
+        let d = found[idx]
+        if rows.len() >= q.limit || used >= cap { cut = true; more = true; next_idx = idx; break }
         let from = packages[d.package]
-        // A body that does not fit whole is cut at a line, and the signature still tells what it is.
         let part = page([(1, std.u64.MAX)], d.page.body, cap - used)
         let short = part.cut || d.page.cut
         if short { cut = true }
@@ -199,12 +203,17 @@ fn dependency_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, s
             rows.push(move row)
         }
     }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
     if !q.json {
         let text = std.text.join(rows, "\n")
-        if rows.len() < found.len() { text.push("[truncated: ${rows.len()} of ${found.len()} declarations shown. Adjust --max-tokens N.]\n") }
+        if rows.len() + pc.offset < found.len() {
+            let cur = if next_tok == "" { "" } else { " Next page: --cursor $next_tok" }
+            text.push("[truncated: ${rows.len()} of ${found.len()} declarations shown. Adjust --max-tokens N.$cur]\n")
+        }
         return text
     }
-    "{\"package\":${quoted(q.arg)},\"symbol\":${quoted(q.symbol)},\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"total\":${found.len()},\"files\":$looked,\"skipped_files\":$skipped,\"tokens\":$used,\"truncated\":$cut}"
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"package\":${quoted(q.arg)},\"symbol\":${quoted(q.symbol)},\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":${found.len()},\"files\":$looked,\"skipped_files\":$skipped,\"tokens\":$used,\"truncated\":$cut$next_cur}"
 }
 
 const DEPENDENCY_CUT: str = "[truncated: adjust --max-tokens N to see the whole declaration.]\n"

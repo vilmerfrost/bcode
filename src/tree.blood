@@ -634,22 +634,28 @@ priv fn count_file_lines(fp: bsafe.fence.FencePolicy, root: str, n: Node) -> Opt
 fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let start = tree_start(q.arg)
     if start != "" && !(inspect(p, start)?.stat.kind is .Dir) { fail bgit.bad_args("tree needs a directory. Use bcode read or outline for a file") }
+    let req = page_req_sum("tree", p.root, [start.clone(), "${q.depth}"], [q.globs.clone()], [q.all])
+    let pc = decode_page_cursor(q.cursor, req)?
     let s = survey(p, q, start, filters(q.globs)?)?
     let fp = fence(p)
-    let total: u64 = 0
+    let all_eligible: Vec<u64> = []
+    for i in 1..s.nodes.len() {
+        let n = s.nodes[i]
+        if n.depth > q.depth || (!q.globs.is_empty() && n.dir && n.files == 0) { continue }
+        all_eligible.push(i)
+    }
+    let total = all_eligible.len()
     let cands: Vec<u64> = []
     let file_cands: Vec<u64> = []
     let min_row: u64 = if q.json { 45 } else { 6 }
     let max_prefetch = if cap >= 256 { std.num.min(q.max_entries, cap / min_row + 2) } else { 0u64 }
-    for i in 1..s.nodes.len() {
+    for idx in pc.offset..all_eligible.len() {
+        if cands.len() >= q.max_entries { break }
+        let i = all_eligible[idx]
         let n = s.nodes[i]
-        if n.depth > q.depth || (!q.globs.is_empty() && n.dir && n.files == 0) { continue }
-        total += 1
-        if cands.len() < q.max_entries {
-            cands.push(i)
-            if file_cands.len() < max_prefetch && !n.dir && !n.collapsed && n.bytes <= MAX_FILE && !binary_name(n.path) {
-                file_cands.push(i)
-            }
+        cands.push(i)
+        if file_cands.len() < max_prefetch && !n.dir && !n.collapsed && n.bytes <= MAX_FILE && !binary_name(n.path) {
+            file_cands.push(i)
         }
     }
     // Prefetch line counts for displayed text files in parallel via the pinned reader.
@@ -682,7 +688,9 @@ fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tas
         shown += 1
         s.nodes[i].row = move row
     }
-    if why == "" && total > shown { why = "entry limit" }
+    let next_offset = pc.offset + shown
+    if why == "" && total > next_offset { why = "entry limit" }
+    let next_tok = if shown > 0 && next_offset < total { encode_page_cursor(req, PageCursor { offset: next_offset }) } else { "" }
     // Print in reading order: every folder is followed by its own entries.
     let rows: Vec<str> = []
     let stack: Vec<u64> = [0]
@@ -700,10 +708,14 @@ fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tas
     let hint = "Narrow with PATH, --depth N or --glob GLOB, or adjust --max-entries N or --max-tokens N."
     if q.json {
         let tail = if why == "" { "" } else { ",\"hint\":${quoted(hint)}" }
-        return "{\"path\":${quoted(label)},\"depth\":${q.depth},\"entries\":[${std.text.join(rows, ",")}],\"count\":$shown,\"total\":$total,\"files\":${s.files},\"dirs\":${s.dirs},\"collapsed\":${s.collapsed},\"estimated_tokens\":$tokens,\"tokens\":$used,\"truncated\":${why != ""}$tail}"
+        let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+        return "{\"path\":${quoted(label)},\"depth\":${q.depth},\"entries\":[${std.text.join(rows, ",")}],\"count\":$shown,\"returned\":$shown,\"total\":$total,\"files\":${s.files},\"dirs\":${s.dirs},\"collapsed\":${s.collapsed},\"estimated_tokens\":$tokens,\"tokens\":$used,\"truncated\":${why != ""}$tail$next_cur}"
     }
     let folded = if s.collapsed == 0 { "" } else { ", ${s.collapsed} collapsed" }
     let head = "$label${if start == "" { "" } else { "/" }} (${counted(s.files, "file")}, ${counted(s.dirs, "dir")}, ${token_text(tokens)}$folded)"
     let body = if rows.is_empty() { move head } else { "$head\n${std.text.join(rows, "\n")}" }
-    if why == "" { body } else { "$body\n[truncated: true, $shown of $total entries shown ($why). $hint]" }
+    if why == "" { body } else {
+        let cur = if next_tok == "" { "" } else { " Next page: --cursor $next_tok" }
+        "$body\n[truncated: true, $shown of $total entries shown ($why). $hint$cur]"
+    }
 }

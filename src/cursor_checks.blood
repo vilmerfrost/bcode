@@ -6,27 +6,21 @@ namespace bcode
 const PAGED_FOLDERS: u64 = 30
 const PAGED_FILES: u64 = 1500
 
-/// `write_text` flushes each file and its folder to the disk. Thousands of files that live for seconds do not need that.
-priv fn put_quick(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .CreateNew)?
-    let written = try std.sys.Fs.write_all(fd, text)
-    std.sys.Fs.close(move fd)?
-    if written is .Err(e) { fail e }
-}
-
-/// 1500 public files, with ignored files and secrets between them. The paths come back in the order of a listing.
+/// 1500 public files, with ignored files and secrets between them, created fast via `bsafe.fixture.write_fixture_tree`.
 priv fn paged_fixture(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
     let want: Vec<str> = []
+    let entries: Vec<(str, str)> = []
     for d in 0..PAGED_FOLDERS {
-        std.sys.Fs.make_dir_all("$root/pkg$d/deep")?
         for i in 0..PAGED_FILES / PAGED_FOLDERS {
             let path = if i % 2 == 0 { "pkg$d/deep/f$i.txt" } else { "pkg$d/f$i.txt" }
-            put_quick("$root/$path", "alpha\nhit $i\nomega\n")?
+            entries.push((path.clone(), "alpha\nhit $i\nomega\n"))
             want.push(move path)
         }
-        for secret in [".env", "deep/id_rsa", "server.pem", "skip.log"] { put_quick("$root/pkg$d/$secret", "hit $MARK\n")? }
+        for secret in [".env", "deep/id_rsa", "server.pem", "skip.log"] { entries.push(("pkg$d/$secret", "hit $MARK\n")) }
     }
-    std.sys.write_text("$root/.gitignore", "*.log\n")?
+    entries.push((".gitignore", "*.log\n"))
+    bsafe.fixture.write_fixture_tree(root, entries)?
     want.sort()
     move want
 }
@@ -199,7 +193,11 @@ fn cursor_refusal_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks }
     }
     if page_error(Policy { root: "$root/other" }, ["search", "hit", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
     if page_error(p, ["glob", "*", "--stats", "--cursor", token.clone()]) != "use stats or cursor, never both" { return false }
-    for op in ["tree", "read", "outline", "pack", "git"] { if !complaint([op.clone(), "--cursor", token.clone()]).contains("unknown flag --cursor") { return false } }
+    // Cross-operation cursor mix-ups are rejected with CURSOR_OTHER, and broken cursors with CURSOR_BAD.
+    if page_error(p, ["tree", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
+    if page_error(p, ["read", "a.txt", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
+    if page_error(p, ["outline", "a.txt", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
+    if page_error(p, ["pack", "--task", "hit", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
     if !bad_request(p, "code_glob", r#"{"pattern":"*","cursor":7}"#) || !bad_request(p, "code_pack", r#"{"task":"hit","cursor":"x"}"#) { return false }
     // The sums are no signature. A cursor made up around a secret still shows only what the fence lets through.
     for place in [".env", "bad.pem", "../../etc/passwd", "a"] {

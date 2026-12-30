@@ -2,6 +2,14 @@ namespace bcode
 
 // How search finds its lines. A literal that every match must hold is looked for first, over the whole file at once.
 // Only a line that holds it is cut out, counted and shown to the regex, so a file without it costs one vector scan.
+// Multi-pattern search (`-e` repeated / MCP `patterns`) scans every file in a single pass with per-needle totals.
+
+struct SubFinder {
+    re: Option<regex.Matcher>
+    needle: str = ""
+    fold: bool = false
+    raw: str = ""
+}
 
 struct Finder {
     /// Absent for a plain literal, and for a folded one that `needle` answers alone.
@@ -10,6 +18,8 @@ struct Finder {
     needle: str = ""
     /// Compare `needle` without ASCII case.
     fold: bool = false
+    /// Non-empty when searching multiple patterns in a single pass.
+    multi: Vec<SubFinder> = []
 }
 
 /// Under Unicode case folding U+212A matches k and U+017F matches s. No other character outside ASCII matches an ASCII
@@ -89,7 +99,6 @@ fn required_literal(pattern: str, fold: bool) -> str {
             while i < b.len() && (b[i] & 0xC0) == 0x80 { i += 1 }
             to = i
         }
-        // How often the last piece has to stand there: 0, at least once, or exactly once.
         let least: u64 = 1
         let counted = i < b.len() && (b[i] == '*' || b[i] == '+' || b[i] == '?' || b[i] == '{')
         if counted {
@@ -118,19 +127,30 @@ fn required_literal(pattern: str, fold: bool) -> str {
     if best.len() < 2 { "" } else { move best }
 }
 
-/// Compile the pattern once for all files.
-fn pattern(q: Query) -> Finder fails { bgit.GitError } {
-    if !q.regex && !q.ignore_case { return Finder { re: .None, needle: q.arg.clone() } }
-    if q.arg.len() > 512 { fail bgit.bad_args(if q.regex { "regex too long" } else { "pattern too long for --ignore-case" }) }
-    let text = if q.regex { q.arg.clone() } else { literal(q.arg) }
-    if q.ignore_case { text = "(?i)$text" }
+priv fn compile_one(raw: str, is_regex: bool, ignore_case: bool) -> SubFinder fails { bgit.GitError } {
+    if raw == "" { fail bgit.bad_args("empty pattern") }
+    if !is_regex && !ignore_case { return SubFinder { re: .None, needle: raw.clone(), raw: raw.clone() } }
+    if raw.len() > 512 { fail bgit.bad_args(if is_regex { "regex too long" } else { "pattern too long for --ignore-case" }) }
+    let text = if is_regex { raw.clone() } else { literal(raw) }
+    if ignore_case { text = "(?i)$text" }
     let m = try { regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime })? }
         catch { _ => fail bgit.bad_args("unsupported or excessive regex") }
-    if q.regex { return Finder { re: .Some(move m), needle: required_literal(q.arg, q.ignore_case), fold: q.ignore_case } }
-    let run = fold_run(q.arg)
-    if run.len() == q.arg.len() { return Finder { re: .None, needle: q.arg.clone(), fold: true } }
-    // A short run stands on most lines. The matcher then finds the literal faster by itself.
-    Finder { re: .Some(move m), needle: if run.len() < 3 { "" } else { run.to_owned() }, fold: true }
+    if is_regex { return SubFinder { re: .Some(move m), needle: required_literal(raw, ignore_case), fold: ignore_case, raw: raw.clone() } }
+    let run = fold_run(raw)
+    if run.len() == raw.len() { return SubFinder { re: .None, needle: raw.clone(), fold: true, raw: raw.clone() } }
+    SubFinder { re: .Some(move m), needle: if run.len() < 3 { "" } else { run.to_owned() }, fold: true, raw: raw.clone() }
+}
+
+/// Compile one or multiple patterns once for all files.
+fn pattern(q: Query) -> Finder fails { bgit.GitError } {
+    if q.patterns.len() > 1 {
+        if q.patterns.len() > 64 { fail bgit.bad_args("at most 64 patterns") }
+        let multi: Vec<SubFinder> = []
+        for p in q.patterns { multi.push(compile_one(p, q.regex, q.ignore_case)?) }
+        return Finder { re: .None, multi }
+    }
+    let one = compile_one(q.arg, q.regex, q.ignore_case)?
+    Finder { re: one.re, needle: one.needle, fold: one.fold }
 }
 
 /// The next place at or after `at` that can belong to a match.
@@ -143,29 +163,104 @@ priv fn next_place(f: Finder, data: str, at: u64) -> Option<u64> {
     .None
 }
 
-/// A matching line: its number, the byte of its first match, and its bytes in the file.
+/// A matching line: its number, the byte of its first match, its bytes in the file, and which pattern matched.
 @derive(Copy)
-struct Hit { line: u64, at: u64, from: u64 = 0, to: u64 = 0 }
+struct Hit { line: u64, at: u64, from: u64 = 0, to: u64 = 0, pat: u64 = 0 }
 
 /// `hits` holds the first ones behind the cursor only. `total` counts all, and `before` those up to the cursor.
-struct Found { hits: Vec<Hit> = [], total: u64 = 0, before: u64 = 0 }
+struct Found { hits: Vec<Hit> = [], total: u64 = 0, before: u64 = 0, per_pattern: Vec<u64> = [] }
 
 /// What one more line costs the shared regex budget. Files run side by side, so every worker adds to one counter. The
 /// sum does not depend on their order, and neither does the verdict.
 @inline
+priv fn charge_matcher(m: regex.Matcher, pat_len: u64, line: u64, limit: u64, spent: std.sync.Atomic<u64>) -> bool {
+    let cost = (if m.has_flat_dfa() { 1u64 } else { pat_len + 1 }) * (line + 1)
+    spent.fetch_add(cost, .Relaxed) + cost <= limit
+}
+
+@inline
 priv fn charge(f: Finder, q: Query, line: u64, limit: u64, spent: std.sync.Atomic<u64>) -> bool {
-    if f.re is .Some(m) {
-        // Flat transitions take constant work per byte. PikeVM can visit many states per byte.
-        let cost = (if m.has_flat_dfa() { 1u64 } else { q.arg.len() + 1 }) * (line + 1)
-        return spent.fetch_add(cost, .Relaxed) + cost <= limit
-    }
+    if f.re is .Some(m) { return charge_matcher(m, q.arg.len(), line, limit, spent) }
     true
+}
+
+/// Check whether `sf` matches `line_slice`, returning the byte offset of the first hit.
+priv fn match_sub(sf: SubFinder, line_bytes: [u8], line_str: view str, is_regex: bool, limit: u64, spent: std.sync.Atomic<u64>) -> Option<u64> {
+    if sf.needle != "" {
+        let hit = if sf.fold { (try std.text.find_fold_from(line_str, sf.needle, 0)).ok() } else { (try std.text.find_from(line_str, sf.needle, 0)).ok() }
+        let .Some(pos) = hit else { return .None }
+        if sf.re is .None { return .Some(pos) }
+    }
+    if sf.re is .Some(m) {
+        if is_regex && !charge_matcher(m, sf.raw.len(), line_bytes.len(), limit, spent) { return .None }
+        if m.find_bytes_at(line_bytes, 0) is .Some(s) { return .Some(s.lo) }
+    }
+    .None
+}
+
+/// Single-pass multi-pattern search over one file, tracking per-pattern totals without re-reading the file.
+priv fn find_lines_multi(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.sync.Atomic<u64>) -> Found {
+    let n_pats = f.multi.len()
+    let out = Found { per_pattern: Vec.filled(n_pats, 0u64) }
+    let keep = if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
+    // Quick whole-file prefilter: mark which patterns can possibly appear in this file.
+    let active = Vec.filled(n_pats, false)
+    let any_active = false
+    for pi in 0..n_pats {
+        let sf = f.multi[pi]
+        let ok = if sf.needle != "" {
+            if sf.fold { (try std.text.find_fold_from(data, sf.needle, 0)).is_ok() } else { (try std.text.find_from(data, sf.needle, 0)).is_ok() }
+        } else { true }
+        active[pi] = ok
+        if ok { any_active = true }
+    }
+    if !any_active { return move out }
+    let bytes: [u8] = data
+    let n: u64 = 0
+    let at: u64 = 0
+    let file_hit = false
+    let pat_seen_file = Vec.filled(n_pats, false)
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        n += 1
+        let line_bytes = bytes[start..end]
+        let line_str: view str = data[start..end]
+        let first_col: u64 = std.u64.MAX
+        let first_pat: u64 = 0
+        for pi in 0..n_pats {
+            if !active[pi] { continue }
+            if q.files_only && pat_seen_file[pi] { continue }
+            if match_sub(f.multi[pi], line_bytes, line_str, q.regex, limit, spent) is .Some(col) {
+                out.per_pattern[pi] += 1
+                pat_seen_file[pi] = true
+                if col < first_col { first_col = col; first_pat = pi }
+            }
+            if q.regex && spent.load(.Relaxed) > limit { return move out }
+        }
+        if first_col == std.u64.MAX { continue }
+        if q.files_only {
+            if !file_hit {
+                file_hit = true
+                out.total = 1
+                if n <= done { out.before = 1 } else { out.hits.push(Hit { line: n, at: first_col, from: start, to: end, pat: first_pat }) }
+            }
+            let all_seen = for pi in 0..n_pats { if active[pi] && !pat_seen_file[pi] { break false } } else { true }
+            if all_seen { break }
+            continue
+        }
+        out.total += 1
+        if n <= done { out.before += 1 }
+        else if out.hits.len() < keep { out.hits.push(Hit { line: n, at: first_col, from: start, to: end, pat: first_pat }) }
+    }
+    move out
 }
 
 /// The matching lines of one file. With `files_only` the first one ends the scan. A spent budget ends it too, and the
 /// caller has to look at `spent`, because then the answer is not complete. The pages before have shown the first `done`
 /// lines of the file, so a match on them only counts.
 fn find_lines(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.sync.Atomic<u64>) -> Found {
+    if !f.multi.is_empty() { return find_lines_multi(q, f, data, done, limit, spent) }
     let out = Found {}
     // A few more than the limit, for rows that turn out too long to show.
     let keep = if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
@@ -205,10 +300,29 @@ fn find_lines(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.
     move out
 }
 
+/// Innermost enclosing symbol name for `line`, or "" if none.
+fn enclosing_symbol(syms: Vec<bcode.code.Sym>, line: u64) -> str {
+    let best: str = ""
+    let best_span: u64 = std.u64.MAX
+    for s in syms {
+        if s.start == 0 || line < s.start || line > s.end { continue }
+        let span = s.end - s.start
+        if span <= best_span {
+            best_span = span
+            best = if s.parent != "" { "${s.parent}.${s.name}" } else { s.name.clone() }
+        }
+    }
+    move best
+}
+
 /// Turn the lines of one file into rows. Files come here in path order, so the limits cut the same rows on every run.
 /// The first row that does not fit ends the page. A later one never slips in before it, or the cursor would skip it.
-fn emit_lines(q: Query, path: str, data: str, found: Found, mut rows: Rows, cap: u64) {
+fn emit_lines(q: Query, path: str, data: str, found: Found, syms: Vec<bcode.code.Sym>, mut rows: Rows, cap: u64) {
     rows.total += found.total
+    if !found.per_pattern.is_empty() {
+        while rows.pattern_totals.len() < found.per_pattern.len() { rows.pattern_totals.push(0) }
+        for i in 0..found.per_pattern.len() { rows.pattern_totals[i] += found.per_pattern[i] }
+    }
     let open = found.total - found.before
     if open == 0 || rows.more { return }
     if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); return }
@@ -216,20 +330,36 @@ fn emit_lines(q: Query, path: str, data: str, found: Found, mut rows: Rows, cap:
         if rows.add(if q.json { quoted(path) } else { path.clone() }, cap) { rows.last = Cursor { path: path.clone(), line: WHOLE } } else { rows.close() }
         return
     }
-    if q.before + q.after > 0 {
+    if q.group_by_file {
         let room = std.num.min(q.limit - rows.items.len(), found.hits.len())
-        context_rows(q, path, data, found.hits[..room].to_vec(), mut rows, cap)
+        grouped_file_rows(q, path, data, found.hits[..room].to_vec(), syms, mut rows, cap)
         if open > room { rows.close() }
         return
     }
+    if q.before + q.after > 0 {
+        let room = std.num.min(q.limit - rows.items.len(), found.hits.len())
+        context_rows(q, path, data, found.hits[..room].to_vec(), syms, mut rows, cap)
+        if open > room { rows.close() }
+        return
+    }
+    let multi = q.patterns.len() > 1
     for h in found.hits {
         if rows.items.len() >= q.limit || rows.used >= cap { rows.close(); return }
         let line: view str = data[h.from..h.to]
+        let sym_name = if q.include_symbols { enclosing_symbol(syms, h.line) } else { "" }
         let window = text_window(path, q.json, cap - rows.used)
         let placed = for part in [1u64, ESCAPE_GROWTH] {
             if part > 1 && !rows.items.is_empty() { break false }
             let text = shorten(line, h.at, window / part, mut rows)
-            let row = if q.json { "{\"path\":${quoted(path)},\"line\":${h.line},\"text\":${quoted(text)}}" } else { "$path:${h.line}:$text" }
+            let row = if q.json {
+                let extra: str = ""
+                if multi && h.pat < q.patterns.len() { extra.push(",\"pattern\":${quoted(q.patterns[h.pat])}") }
+                if q.include_symbols { extra.push(if sym_name == "" { ",\"symbol\":null" } else { ",\"symbol\":${quoted(sym_name)}" }) }
+                "{\"path\":${quoted(path)},\"line\":${h.line},\"text\":${quoted(text)}$extra}"
+            } else {
+                let tag = if sym_name == "" { "" } else { " [$sym_name]" }
+                "$path:${h.line}:$text$tag"
+            }
             if rows.add(move row, cap) { break true }
         } else { false }
         if !placed { rows.close(); return }
@@ -245,7 +375,8 @@ fn search_file(q: Query, path: str, data: str, f: Finder, mut rows: Rows, cap: u
     let used = spent.load(.Relaxed)
     if used > fuel { fuel = 0; fail bgit.bad_args(REGEX_LIMIT_MESSAGE) }
     fuel -= used
-    emit_lines(q, path, data, found, mut rows, cap)
+    rows.mode = if q.regex { "regex" } else { "literal" }
+    emit_lines(q, path, data, found, [], mut rows, cap)
 }
 
 /// The rule that the prefilter has to keep: the same lines as the regex alone.
@@ -268,7 +399,6 @@ fn prefilter_check() -> bool {
             for regex_mode in [false, true] {
                 let q = Query { op: "search", arg: arg.clone(), regex: regex_mode, ignore_case: fold, limit: 1000 }
                 let f = pattern(q) ?? continue
-                // The reference walks every line with the bare regex.
                 let slow = Query { op: "search", arg: if regex_mode { arg.clone() } else { literal(arg) }, regex: true, ignore_case: fold, limit: 1000 }
                 let bare = pattern(slow) ?? return false
                 bare.needle = ""
@@ -286,7 +416,6 @@ test "required literals" {
               ("ab{2}c", "ab"), ("(?i)abc", ""), ("a(?=b)cd", ""), ("\\d+foo", "foo"), ("\\x41bc", ""), ("[]a]bcd", "bcd"), ("[[:alpha:]]bcd", ""), ("a\\.b", "a.b"), ("x", ""), ("é+zé", "zé"), ("^fn$", "fn")] {
         assert required_literal(c.0, false) == c.1
     }
-    // k, s and characters outside ASCII have case partners that a byte comparison misses.
     assert required_literal("tasklist", true) == "ta" && required_literal("kitchen", true) == "itchen" && required_literal("Needle", true) == "Needle" && required_literal("aéb", true) == ""
     assert fold_run("a kitchen") == "itchen" && fold_run("ks") == "" && fold_run("") == ""
 }

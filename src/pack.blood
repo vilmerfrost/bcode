@@ -67,7 +67,7 @@ fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> ne
     if phrase < s.len() { first = phrase }
     let line = 1 + (if first < s.len() { std.bytes.count_byte(s[..first], '\n') } else { 0 })
     let declared = Vec.filled(c.terms.len(), false)
-    let syms = symbols(p, language(path), data)
+    let syms = symbols(p, language_of(path, data), data)
     for sym in syms {
         let name = bcode.util.lower(sym.name)
         for i in 0..c.terms.len() { if name == c.terms[i] { declared[i] = true } }
@@ -113,20 +113,32 @@ fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, dat
     move out
 }
 
-fn pack_answer(p: Policy, q: Query, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } {
+fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let req = page_req_sum("pack", p.root, [q.arg.clone(), q.rev.clone()], [q.globs.clone(), scopes.clone()], [])
+    let pc = decode_page_cursor(q.cursor, req)?
     let recent = activity(p, q.rev) ?? Map.new()
     rank(mut c, recent)
+    let total = c.docs.len()
     let body: str = ""
     let cut = partial
     let count: u64 = 0
-    for d in c.docs {
-        if body.len() >= cap { cut = true; break }
-        if d.part.len() > cap - body.len() { cut = true }
+    let next_idx: u64 = 0
+    let more = false
+    for idx in pc.offset..c.docs.len() {
+        let d = c.docs[idx]
+        if body.len() >= cap { cut = true; more = true; next_idx = idx; break }
+        if d.part.len() > cap - body.len() {
+            cut = true
+            if count > 0 { more = true; next_idx = idx; break }
+        }
         body.push(clip(d.part, cap - body.len()))
         count += 1
+        if idx + 1 < c.docs.len() && body.len() >= cap { cut = true; more = true; next_idx = idx + 1; break }
     }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
     if !q.json { return body }
-    "{\"content\":${quoted(body)},\"count\":$count,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut}"
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"content\":${quoted(body)},\"count\":$count,\"returned\":$count,\"total\":$total,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut$next_cur}"
 }
 
 fn rank(mut c: Corpus, recent: Map<str, u64>) {

@@ -21,7 +21,7 @@ fn comparison(q: Query) -> bgit.Range fails { bgit.GitError } {
 
 // bgit's status renderer derives clean from the visible list. Keep the
 // checkout's original verdict separate from the filtered entry count.
-fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
+priv fn status_json(s: bgit.Status, clean: bool, offset: u64, returned_entries: Vec<(str, str)>, total_visible: u64, truncated: bool, next_tok: str, mut w: bgit.json.Writer) {
     w.open('{')
     w.key("branch")
     if s.branch is .Some(name) { w.str(name) } else { w.null() }
@@ -38,18 +38,24 @@ fn status_json(s: bgit.Status, clean: bool, mut w: bgit.json.Writer) {
     w.kb("clean", clean)
     w.key("entries")
     w.open('[')
-    for e in s.entries { w.open('{'); w.kv("status", e.code); w.kv("path", e.path); w.close('}') }
-    for path in s.untracked { w.open('{'); w.kv("status", "??"); w.kv("path", path); w.close('}') }
+    for e in returned_entries { w.open('{'); w.kv("status", e.0); w.kv("path", e.1); w.close('}') }
     w.close(']')
-    w.kn("count", s.entries.len() + s.untracked.len())
+    w.kn("count", returned_entries.len())
+    w.kn("returned", returned_entries.len())
+    w.kn("total", total_visible)
+    if offset > 0 || truncated { w.kb("truncated", truncated) }
+    w.key("next_cursor")
+    if next_tok == "" { w.null() } else { w.str(next_tok) }
     w.close('}')
 }
 
-fn git_actions() -> Vec<str> { ["status", "log", "refs", "show", "diff", "diff-stat", "changed-files", "merge-base", "merge-tree", "worktrees"] }
+fn git_actions() -> Vec<str> {
+    ["status", "summary", "log", "refs", "show", "show-stat", "diff", "diff-stat", "diff-check", "changed-files", "merge-base", "merge-tree", "worktrees"]
+}
 
 fn git_usage() -> bgit.GitError { bgit.bad_args("Expected Git action and arguments for ${std.text.join(git_actions(), ", ")}") }
 
-fn counted_action(action: str) -> bool { action == "status" || action == "show" || action == "diff" }
+fn counted_action(action: str) -> bool { action == "status" || action == "show" || action == "diff" || action == "summary" }
 
 // Render oversized replies from the same filtered snapshot, without reopening the repository.
 fn text_needed(q: Query, mut w: bgit.json.Writer, cap: u64, withheld: u64, mut fallback: bool) -> bool {
@@ -65,14 +71,153 @@ fn text_needed(q: Query, mut w: bgit.json.Writer, cap: u64, withheld: u64, mut f
     true
 }
 
+/// Unified repository summary (branch, head, upstream, dirty/staged/untracked/withheld counts, worktrees, last commit).
+priv fn git_summary_answer(p: Policy, q: Query, mut r: bgit.Repo) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let s = r.status(bgit.StatusOptions { paths: q.paths.clone(), untracked: .Files })?
+    let clean = s.is_clean()
+    let total = s.entries.len() + s.untracked.len()
+    let vis_entries = [e.clone() for e in s.entries if allowed(p, e.path)]
+    let vis_untracked = [path.clone() for path in s.untracked if allowed(p, path)]
+    let withheld = total - vis_entries.len() - vis_untracked.len()
+    let staged_cnt: u64 = 0
+    let unstaged_cnt: u64 = 0
+    for e in vis_entries {
+        if e.code.len() >= 1 && e.code.byte(0) != ' ' && e.code.byte(0) != '?' { staged_cnt += 1 }
+        if e.code.len() >= 2 && e.code.byte(1) != ' ' && e.code.byte(1) != '?' { unstaged_cnt += 1 }
+    }
+    let wts = worktrees(r) ?? []
+    let last_oid: str = ""
+    let last_subject: str = ""
+    let last_author: str = ""
+    if (try r.log(bgit.LogOptions { tip: "HEAD", limit: 1 })) is .Ok(recent) {
+        if !recent.commits.is_empty() {
+            last_oid = recent.commits[0].oid.hex()
+            last_subject = recent.commits[0].subject.clone()
+            last_author = recent.commits[0].author.clone()
+        }
+    }
+    if !q.json {
+        let br = s.branch ?? "(detached)"
+        let hd = if s.head is .Some(o) { o.hex()[..10].clone() } else { "unborn" }
+        let state = if clean { "clean" } else { "dirty ($staged_cnt staged, $unstaged_cnt unstaged, ${vis_untracked.len()} untracked)" }
+        let wh = if withheld > 0 { ", $withheld withheld" } else { "" }
+        let last = if last_oid != "" { "\nlast: ${last_oid[..10]} $last_subject" } else { "" }
+        return "branch: $br ($hd)\nstatus: $state$wh\nworktrees: ${wts.len()}$last\n"
+    }
+    let w = bgit.json.writer()
+    w.open('{')
+    w.key("branch"); if s.branch is .Some(name) { w.str(name) } else { w.null() }
+    w.oid("head", s.head)
+    w.key("upstream")
+    if s.upstream is .Some(u) {
+        w.open('{'); w.kv("name", u.name); w.kb("gone", u.gone); w.kn("ahead", u.ahead); w.kn("behind", u.behind); w.close('}')
+    } else { w.null() }
+    w.kb("clean", clean)
+    w.kn("staged", staged_cnt)
+    w.kn("unstaged", unstaged_cnt)
+    w.kn("untracked", vis_untracked.len())
+    w.kn("withheld_count", withheld)
+    w.kn("worktree_count", wts.len())
+    w.key("last_commit")
+    if last_oid != "" {
+        w.open('{')
+        w.kv("oid", last_oid)
+        w.kv("subject", last_subject)
+        w.kv("author", last_author)
+        w.close('}')
+    } else { w.null() }
+    w.close('}')
+    bcode.util.text(w.b)
+}
+
+/// Commit metadata + fenced diff-stat (with real graph rendering in text mode).
+priv fn git_show_stat_answer(p: Policy, q: Query, mut r: bgit.Repo, rev: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let oid = r.resolve(rev)?
+    let log = r.log(bgit.LogOptions { tip: oid.hex(), limit: 1 })?
+    if log.commits.is_empty() { fail bgit.bad_args("commit not found") }
+    let c = log.commits[0]
+    let d = if !c.parents.is_empty() {
+        r.diff_stat(bgit.Range.Between { from: c.parents[0].hex(), to: oid.hex() }, q.paths)?
+    } else { bgit.DiffStat { files: [], insertions: 0, deletions: 0 } }
+    let raw_count = d.files.len()
+    d.files = [f.clone() for f in d.files if allowed(p, f.path)]
+    let withheld = raw_count - d.files.len()
+    if !q.json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("commit ${oid.hex()}\nAuthor: ${c.author}\nSubject: ${c.subject}\n\n")
+        bgit.render.graph(d, mut out)
+        if withheld > 0 { out.push_str("[withheld: $withheld]\n") }
+        return bcode.util.text(out)
+    }
+    let w = bgit.json.writer()
+    w.open('{')
+    w.kv("oid", oid.hex())
+    w.kv("author", c.author)
+    w.kv("subject", c.subject)
+    w.kn("insertions", d.insertions)
+    w.kn("deletions", d.deletions)
+    w.kn("withheld_count", withheld)
+    w.key("files")
+    w.open('[')
+    for f in d.files {
+        w.open('{')
+        w.kv("path", f.path)
+        w.kv("status", f.status)
+        w.kn("added", f.added)
+        w.kn("deleted", f.deleted)
+        w.kb("binary", f.binary)
+        w.close('}')
+    }
+    w.close(']')
+    w.kn("count", d.files.len())
+    w.kn("returned", d.files.len())
+    w.kn("total", d.files.len())
+    w.kb("truncated", false)
+    w.key("next_cursor"); w.null()
+    w.close('}')
+    bcode.util.text(w.b)
+}
+
+/// Whitespace and conflict-marker check powered by `bgit.Repo.diff_check`.
+priv fn git_diff_check_answer(p: Policy, q: Query, mut r: bgit.Repo, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let req = page_req_sum("git-diff-check", p.root, [q.rev.clone()], [q.args.clone(), q.paths.clone()], [q.staged])
+    let pc = decode_page_cursor(q.cursor, req)?
+    let raw = r.diff_check(comparison(q)?, q.paths)?
+    let text = std.bytes.to_str(raw) ?? fail bgit.refused("invalid diff-check output")
+    let issues: Vec<str> = [line.clone() for line in text.lines() if line.trim() != ""]
+    let total = issues.len()
+    let shown: Vec<str> = []
+    let used: u64 = 0
+    let more = false
+    let next_idx: u64 = 0
+    for idx in pc.offset..issues.len() {
+        if shown.len() >= q.limit { more = true; next_idx = idx; break }
+        let row = if q.json { quoted(issues[idx]) } else { issues[idx].clone() }
+        let extra: u64 = if !shown.is_empty() { 1 } else { 0 }
+        if !shown.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        used += row.len() + extra
+        shown.push(move row)
+    }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    if !q.json {
+        let body = std.text.join(shown, "\n")
+        if more && next_tok != "" { return "$body\n[truncated: next page --cursor $next_tok]" }
+        return body
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"clean\":${total == 0},\"issues\":[${std.text.join(shown, ",")}],\"count\":${shown.len()},\"returned\":${shown.len()},\"total\":$total,\"truncated\":$more$next_cur}"
+}
+
 fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if !git_actions().contains(q.arg) { fail git_usage() }
     let cap = ceiling(p, q)
-    let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "changed-files"
-    if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat or changed-files") }
+    let diff = q.arg == "diff" || q.arg == "diff-stat" || q.arg == "diff-check" || q.arg == "changed-files"
+    if q.staged && !diff { fail bgit.bad_args("--staged requires diff, diff-stat, diff-check or changed-files") }
     if (q.arg == "status" && (!q.args.is_empty() || q.rev != "")) ||
+        (q.arg == "summary" && (!q.args.is_empty() || q.rev != "")) ||
         (q.arg == "refs" && (q.args.len() > 1 || q.rev != "")) || (q.arg == "worktrees" && (!q.args.is_empty() || q.rev != "")) ||
-        (q.arg == "log" && q.args.len() > 1) || (q.arg == "show" && (q.args.len() > 2 || q.args.len() == 2 && q.args[0].contains(":"))) {
+        (q.arg == "log" && q.args.len() > 1) || (q.arg == "show-stat" && q.args.len() > 1) ||
+        (q.arg == "show" && (q.args.len() > 2 || q.args.len() == 2 && q.args[0].contains(":"))) {
         fail bgit.bad_args("unexpected revision arguments for git ${q.arg}")
     }
     if q.rev != "" && !q.args.is_empty() { fail bgit.bad_args("use --ref REV or revision arguments, never both") }
@@ -84,40 +229,78 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
     for path in q.paths { require_path(p, path)? }
     let r = repository(p)?
     defer bgit.close(move r)
-    // Validate the object store even for metadata-only operations.
     let store = bgit.odb.store(r.place.root, r.place.common)
     defer bgit.odb.close(move store)
     let _ = store.scan()?
+    let a = if q.args.len() > 0 { q.args[0].clone() } else if q.rev != "" { q.rev.clone() } else { "HEAD" }
+    if q.arg == "worktrees" { return worktrees_answer(p, q, r, cap)? }
+    if q.arg == "summary" { return git_summary_answer(p, q, mut r)? }
+    if q.arg == "show-stat" { return git_show_stat_answer(p, q, mut r, a)? }
+    if q.arg == "diff-check" { return git_diff_check_answer(p, q, mut r, cap)? }
     let fallback = false
     let w = bgit.json.writer()
     let withheld: u64 = 0
     let clean = false
-    let a = if q.args.len() > 0 { q.args[0].clone() } else if q.rev != "" { q.rev.clone() } else { "HEAD" }
     if q.arg == "status" {
+        let req = page_req_sum("git-status", p.root, [], [q.paths.clone()], [])
+        let pc = decode_page_cursor(q.cursor, req)?
         let s = r.status(bgit.StatusOptions { paths: q.paths.clone(), untracked: .Files })?
         clean = s.is_clean()
-        let total = s.entries.len() + s.untracked.len()
+        let total_raw = s.entries.len() + s.untracked.len()
         s.entries = [e.clone() for e in s.entries if allowed(p, e.path)]
         s.untracked = [path.clone() for path in s.untracked if allowed(p, path)]
-        withheld = total - s.entries.len() - s.untracked.len()
-        if q.json { status_json(s, clean, mut w) }
+        withheld = total_raw - s.entries.len() - s.untracked.len()
+        let all_rows: Vec<(str, str)> = [(e.code.clone(), e.path.clone()) for e in s.entries]
+        for u in s.untracked { all_rows.push(("??", u.clone())) }
+        let slice_end = std.num.min(all_rows.len(), pc.offset + q.limit)
+        let page_rows = if pc.offset < all_rows.len() { all_rows[pc.offset..slice_end].to_vec() } else { [] }
+        let more = slice_end < all_rows.len()
+        let next_tok = if more { encode_page_cursor(req, PageCursor { offset: slice_end }) } else { "" }
+        if q.json { status_json(s, clean, pc.offset, page_rows, all_rows.len(), more, next_tok, mut w) }
         if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.status_text(s, mut w.b) }
     } else if q.arg == "log" {
+        let req = page_req_sum("git-log", p.root, [a.clone()], [q.paths.clone()], [])
+        let pc = decode_page_cursor(q.cursor, req)?
         let pair = a.split("..")
-        let opts = bgit.LogOptions { tip: a.clone(), limit: std.num.min(q.limit, 1000u64), paths: q.paths.clone() }
+        let want_limit = std.num.min(pc.offset + q.limit + 1, 1000u64)
+        let opts = bgit.LogOptions { tip: a.clone(), limit: want_limit, paths: q.paths.clone() }
         if pair.len() == 2 { opts.base = .Some(pair[0].clone()); opts.tip = pair[1].clone() }
         let l = r.log(opts)?
-        if q.json { bgit.render.log_json(l, mut w) }
+        let more = l.commits.len() > pc.offset + q.limit
+        let end_idx = std.num.min(l.commits.len(), pc.offset + q.limit)
+        l.commits = if pc.offset < l.commits.len() { l.commits[pc.offset..end_idx].to_vec() } else { [] }
+        if q.json {
+            bgit.render.log_json(l, mut w)
+            if more || pc.offset > 0 {
+                let next_tok = if more { encode_page_cursor(req, PageCursor { offset: end_idx }) } else { "" }
+                w.b.truncate(w.b.len() - 1)
+                w.kn("returned", l.commits.len())
+                w.kb("truncated", more)
+                w.key("next_cursor"); if next_tok == "" { w.null() } else { w.str(next_tok) }
+                w.close('}')
+            }
+        }
         if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.log_text(l, mut w.b) }
     } else if q.arg == "refs" {
+        let req = page_req_sum("git-refs", p.root, [if q.args.len() == 0 { "refs" } else { a.clone() }], [], [])
+        let pc = decode_page_cursor(q.cursor, req)?
         let folder = if q.args.len() == 0 { "refs" } else { a }
         let list = r.refs(folder)?
-        if q.json { bgit.render.refs_json(r.head()?, list, mut w) }
-        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.refs_text(list, mut w.b) }
-    } else if q.arg == "worktrees" {
-        let list = worktrees(r)?
-        if q.json { worktrees_json(list, mut w) }
-        if text_needed(q, mut w, cap, withheld, mut fallback) { worktrees_text(list, mut w.b) }
+        let total = list.len()
+        let end_idx = std.num.min(total, pc.offset + q.limit)
+        let sub = if pc.offset < total { list[pc.offset..end_idx].to_vec() } else { [] }
+        let more = end_idx < total
+        if q.json {
+            bgit.render.refs_json(r.head()?, sub, mut w)
+            if more || pc.offset > 0 {
+                let next_tok = if more { encode_page_cursor(req, PageCursor { offset: end_idx }) } else { "" }
+                w.b.truncate(w.b.len() - 1)
+                w.kn("returned", sub.len()); w.kn("total", total); w.kb("truncated", more)
+                w.key("next_cursor"); if next_tok == "" { w.null() } else { w.str(next_tok) }
+                w.close('}')
+            }
+        }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.refs_text(sub, mut w.b) }
     } else if q.arg == "show" {
         let at = a.find(":") ?? a.len()
         if at < a.len() || q.paths.len() == 1 || q.args.len() == 2 {
@@ -144,12 +327,27 @@ fn git_answer(p: Policy, q: Query) -> str needs { std.sys.Fs } fails { bgit.GitE
         let d = r.diff_stat(comparison(q)?, q.paths)?
         d.files = [f.clone() for f in d.files if allowed(p, f.path)]
         if q.json { bgit.render.stat_json(d, mut w) }
-        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.stat_text(d, mut w.b) }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.graph(d, mut w.b) }
     } else if q.arg == "changed-files" {
+        let req = page_req_sum("git-changed", p.root, [q.rev.clone()], [q.args.clone(), q.paths.clone()], [q.staged])
+        let pc = decode_page_cursor(q.cursor, req)?
         let changed = r.changed_files(comparison(q)?, q.paths)?
         let list = [c.clone() for c in changed if allowed(p, c.path)]
-        if q.json { bgit.render.changed_json(list, mut w) }
-        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.changed_text(list, mut w.b) }
+        let total = list.len()
+        let end_idx = std.num.min(total, pc.offset + q.limit)
+        let sub = if pc.offset < total { list[pc.offset..end_idx].to_vec() } else { [] }
+        let more = end_idx < total
+        if q.json {
+            bgit.render.changed_json(sub, mut w)
+            if more || pc.offset > 0 {
+                let next_tok = if more { encode_page_cursor(req, PageCursor { offset: end_idx }) } else { "" }
+                w.b.truncate(w.b.len() - 1)
+                w.kn("returned", sub.len()); w.kn("total", total); w.kb("truncated", more)
+                w.key("next_cursor"); if next_tok == "" { w.null() } else { w.str(next_tok) }
+                w.close('}')
+            }
+        }
+        if text_needed(q, mut w, cap, withheld, mut fallback) { bgit.render.changed_text(sub, mut w.b) }
     } else if q.arg == "merge-base" && q.args.len() == 2 {
         let bases = r.merge_bases(a, q.args[1])?
         if q.json { bgit.render.bases_json(bases, mut w) }

@@ -15,10 +15,38 @@ fn language(path: str) -> str {
     "text"
 }
 
+/// Detect language by extension first, then by shebang for extensionless scripts (e.g. `#!/usr/bin/env python3`).
+fn language_of(path: str, data: str) -> str {
+    let lang = language(path)
+    if lang != "text" { return lang }
+    if !data.starts_with("#!") { return "text" }
+    let end = std.bytes.find_byte(data, 0, std.num.min(data.len(), 256u64), '\n')
+    let line = bcode.util.lower(data[2..end].trim())
+    if line.contains("python") { return "python" }
+    if line.contains("bash") || line.contains("zsh") || line.ends_with("/sh") || line.contains("/sh ") || line == "sh" || line.contains(" sh") { return "shell" }
+    if line.contains("ts-node") || line.contains("tsx") { return "typescript" }
+    if line.contains("node") || line.contains("deno") || line.contains("bun") { return "javascript" }
+    "text"
+}
+
 fn word(s: str) -> str {
     let end: u64 = 0
     while end < s.len() && (bcode.util.is_word(s.byte(end)) || s.byte(end) == '.') { end += 1 }
     s[..end].clone()
+}
+
+/// Extract the quoted test title from `test "some title" { ... }`.
+priv fn blood_test_name(s: str) -> str {
+    let rest = s[5..].trim()
+    if !rest.starts_with("\"") { return "" }
+    let i: u64 = 1
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '"' { return rest[1..i].clone() }
+        i += 1
+    }
+    ""
 }
 
 fn declaration(lang: str, raw: str) -> (str, str) {
@@ -34,6 +62,10 @@ fn declaration(lang: str, raw: str) -> (str, str) {
         s = s[kind.len()..].trim().clone()
         if bcode.util.lower(s).starts_with("if not exists ") { s = s[14..].trim().clone() }
         return (bcode.util.lower(kind), word(s.replace("\"", "").replace("[", "").replace("]", "")))
+    }
+    if lang == "blood" && s.starts_with("test ") {
+        let title = blood_test_name(s)
+        if title != "" { return ("test", title) }
     }
     for prefix in ["pub ", "priv ", "linear ", "typedef ", "export "] {
         if s.starts_with(prefix) { s = s[prefix.len()..].trim().clone() }
@@ -57,10 +89,14 @@ fn declaration(lang: str, raw: str) -> (str, str) {
     ("", "")
 }
 
-test "native declarations and ranges" {
+test "native declarations, blood tests and shebang language detection" {
     assert blood_outline("pub fn A.x() {\n}\n")[0].end == 2
     assert simple("c", "int hello(void) { return 0; }")[0].name == "hello"
     assert simple("sql", "CREATE OR REPLACE VIEW foo AS\nSELECT 1;")[0].end == 2
     assert simple("shell", "deploy() { echo hi; }")[0].name == "deploy"
     assert simple("bicep", "resource app 'service' = {}")[0].name == "app"
+    assert language_of("config/bin/why", "#!/usr/bin/env python3\ndef main(): pass\n") == "python"
+    assert language_of("bin/run", "#!/usr/bin/env bash\ngo() { :; }\n") == "shell"
+    assert language_of("bin/tool", "#!/usr/bin/env node\nfunction go() {}\n") == "javascript"
+    assert language_of("plain", "hello\n") == "text"
 }

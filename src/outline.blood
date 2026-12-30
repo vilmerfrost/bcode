@@ -176,7 +176,7 @@ fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
 
 fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
     if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
-    let key = "v4-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let key = "v5-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
     let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
     if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
     cache_miss(p, key, lang, data)
@@ -214,7 +214,7 @@ fn last() { r#test.x() } // }
 
 test "a Blood declaration reaches to its last line" {
     let src = BLOOD_SAMPLE
-    assert [(s.name.clone(), s.start, s.end) for s in blood_outline(src)] == [("A", 2, 2), ("b", 5, 12), ("H", 14, 15), ("L", 16, 19), ("last", 22, 22)]
+    assert [(s.name.clone(), s.start, s.end) for s in blood_outline(src)] == [("A", 2, 2), ("b", 5, 12), ("H", 14, 15), ("L", 16, 19), ("fn t", 20, 21), ("last", 22, 22)]
 }
 
 test "a C signature over several lines keeps its body" {

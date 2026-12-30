@@ -389,18 +389,17 @@ test "large tree stays fast and deterministic across depths" {
         let dir = std.r#test.TempDir.with_prefix("bcode-large-tree-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = canonical(dir.path())?
+        let entries: Vec<(str, str)> = []
         for d in 0u64..10 {
             for s in 0u64..10 {
-                let sub = "$root/d$d/s$s"
-                std.sys.Fs.make_dir_all(sub)?
                 for f in 0u64..10 {
-                    std.sys.write_text("$sub/f$f.blood", "fn f() {\n    1\n}\n")?
+                    entries.push(("d$d/s$s/f$f.blood", "fn f() {\n    1\n}\n"))
                 }
             }
         }
-        std.sys.write_text("$root/d0/s0/.env", MARK)?
-        std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
-        std.sys.write_text("$root/node_modules/pkg/a.js", "x\n")?
+        entries.push(("d0/s0/.env", MARK))
+        entries.push(("node_modules/pkg/a.js", "x\n"))
+        bsafe.fixture.write_fixture_tree(root, entries)?
         let p = Policy { root }
         for depth in [1u64, 2u64, 4u64] {
             let q = Query { op: "tree", depth, json: true }

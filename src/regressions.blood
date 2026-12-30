@@ -174,7 +174,7 @@ fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs, std.
 fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
                    r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
-                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#, r#"{"package":"a"}"#]
+                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#, r#"{"package":"a"}"#, r#"{"scope":"bogus"}"#]
     for i in 0..TOOLS.len() {
         if !bad_request(p, TOOLS[i], invalid[i]) { return false }
         let key = tool_fields(i)[0].clone()
@@ -284,8 +284,8 @@ test "only explicit config grants an outside MCP root" {
 test "MCP usage errors name the argument and the allowed ones" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = Policy { root: "." }
-        let paths = rpc_tool(p, "code_search", r#"{"pattern":"a","path":"src"}"#)
-        assert paths.contains("unknown argument path. Allowed: pattern, glob, paths")
+        let bad = rpc_tool(p, "code_search", r#"{"pattern":"a","bogus_arg":"src"}"#)
+        assert bad.contains("unknown argument bogus_arg. Allowed: pattern, patterns, path, paths")
         assert rpc_tool(p, "code_search", r#"{"pattern":"a","regex":"true"}"#).contains("wrong type for regex, expected boolean")
         assert rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("\"isError\":true") && !rpc_tool(p, "code_read", r#"{"path":"../x"}"#).contains("../x")
     }

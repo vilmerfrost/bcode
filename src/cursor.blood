@@ -1,14 +1,14 @@
 namespace bcode
 
-// The pages of search and glob. A cursor names the last row of a page by path and line, and the next page starts with the
-// first row behind it. It is a place in the sorted listing and no offset, so a file that comes or goes between two pages
-// neither repeats nor hides another one. The path in a cursor is only compared with paths that passed the fence. It is
-// never opened, so a made-up cursor can skip rows and never add one.
+// Universal opaque cursors for search, glob, read, outline, pack, tree, dependency and git.
+// `c1.` encodes a (path, line) place in sorted order for search/glob.
+// `c2.` encodes a general (offset, aux, tag) page cursor with request binding and optional snapshot validation.
 
 /// Every row of the file is done. No file of a scan has that many lines.
 const WHOLE: u64 = 4294967295
 
 const CURSOR_HEAD: str = "c1."
+const PAGE_CURSOR_HEAD: str = "c2."
 /// Room for a path of 4096 bytes.
 const CURSOR_MAX: u64 = 8192
 /// Bytes of a digest in a cursor. They catch damage and mix-ups. They are no signature.
@@ -16,10 +16,14 @@ const CURSOR_SUM: u64 = 8
 
 const CURSOR_BAD: str = "invalid cursor. Pass next_cursor of the last page unchanged"
 const CURSOR_OTHER: str = "cursor of another request. Repeat the root, pattern, globs, paths, flags and revision of the first page"
+const CURSOR_STALE: str = "stale snapshot: repository state changed between pages. Restart from page 1 without --cursor"
 const PAGE_EMPTY: str = "the output budget holds no row. Raise max-tokens"
 
-/// The place behind which a page starts. No path means the top.
-struct Cursor { path: str = "", line: u64 = 0 }
+/// The place behind which a search/glob page starts. No path means the top.
+struct Cursor { path: str = "", line: u64 = 0, snapshot_total: u64 = 0, has_snapshot: bool = false }
+
+/// General index/offset cursor for read, outline, pack, tree, dependency and git.
+struct PageCursor { offset: u64 = 0, aux: u64 = 0, tag: str = "" }
 
 /// How many lines of `path` the pages before have covered.
 fn Cursor.done(c: Cursor, path: str) -> u64 {
@@ -38,7 +42,57 @@ priv fn put_list(mut out: std.bytes.Bytes, list: Vec<str>) {
     for part in list { put_part(mut out, part) }
 }
 
-/// What has to stay the same from page to page. Limits, budget, context and output format may change.
+/// Request binding digest for general paginated commands.
+fn page_req_sum(op: str, root: str, parts: Vec<str>, lists: Vec<Vec<str>>, flags: Vec<bool>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_part(mut out, op)
+    put_part(mut out, root)
+    put_list(mut out, parts)
+    out.push_u64_le(lists.len())
+    for list in lists { put_list(mut out, list) }
+    for on in flags { out.push_byte(if on { 1 } else { 0 }) }
+    std.hash.blake3(out)[..CURSOR_SUM].to_vec()
+}
+
+/// Encode a `c2.` opaque cursor bound to `req`.
+fn encode_page_cursor(req: Vec<u8>, c: PageCursor) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(req)
+    raw.push_u64_le(c.offset)
+    raw.push_u64_le(c.aux)
+    raw.push_str(c.tag)
+    let sum = std.hash.blake3(raw)
+    raw.push_bytes(sum[..CURSOR_SUM])
+    "$PAGE_CURSOR_HEAD${std.enc.base64_str(raw, .UrlNoPad)}"
+}
+
+/// Decode a `c2.` opaque cursor bound to `req`. Empty token returns default `PageCursor {}`.
+fn decode_page_cursor(token: str, req: Vec<u8>) -> PageCursor fails { bgit.GitError } {
+    if token == "" { return PageCursor {} }
+    if token.len() > CURSOR_MAX { fail bgit.bad_args(CURSOR_BAD) }
+    if token.starts_with(CURSOR_HEAD) {
+        // A valid `c1.` cursor passed to a `c2.` command is a cross-request cursor mix-up.
+        let raw = std.enc.base64_decode_vec_with(token[CURSOR_HEAD.len()..], .UrlNoPad, .Strict) ?? fail bgit.bad_args(CURSOR_BAD)
+        if raw.len() <= CURSOR_SUM + 4 + CURSOR_SUM { fail bgit.bad_args(CURSOR_BAD) }
+        let end = raw.len() - CURSOR_SUM
+        if raw[end..] != std.hash.blake3(raw[..end])[..CURSOR_SUM] { fail bgit.bad_args(CURSOR_BAD) }
+        fail bgit.bad_args(CURSOR_OTHER)
+    }
+    if !token.starts_with(PAGE_CURSOR_HEAD) { fail bgit.bad_args(CURSOR_BAD) }
+    let raw = std.enc.base64_decode_vec_with(token[PAGE_CURSOR_HEAD.len()..], .UrlNoPad, .Strict) ?? fail bgit.bad_args(CURSOR_BAD)
+    let head = CURSOR_SUM + 16
+    if raw.len() < head + CURSOR_SUM { fail bgit.bad_args(CURSOR_BAD) }
+    let end = raw.len() - CURSOR_SUM
+    let sum = std.hash.blake3(raw[..end])
+    if raw[end..] != sum[..CURSOR_SUM] { fail bgit.bad_args(CURSOR_BAD) }
+    if raw[..CURSOR_SUM] != req { fail bgit.bad_args(CURSOR_OTHER) }
+    let offset = std.bytes.load_u64_le(raw, CURSOR_SUM)
+    let aux = std.bytes.load_u64_le(raw, CURSOR_SUM + 8)
+    let tag = std.bytes.to_str(raw[head..end]) ?? fail bgit.bad_args(CURSOR_BAD)
+    PageCursor { offset, aux, tag }
+}
+
+/// What has to stay the same from page to page for search/glob. Limits, budget, context and output format may change.
 /// `q.rev` holds the resolved commit here, so a branch that moves ends the pages in place of mixing two trees.
 priv fn request_sum(p: Policy, q: Query, scopes: Vec<str>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
@@ -48,13 +102,20 @@ priv fn request_sum(p: Policy, q: Query, scopes: Vec<str>) -> Vec<u8> {
     put_part(mut out, q.rev)
     put_list(mut out, q.globs)
     put_list(mut out, scopes)
-    for on in [q.regex, q.ignore_case, q.files_only] { out.push_byte(if on { 1 } else { 0 }) }
+    put_list(mut out, q.patterns)
+    put_part(mut out, q.base)
+    put_part(mut out, q.lang)
+    for on in [q.regex, q.ignore_case, q.files_only, q.changed_only] { out.push_byte(if on { 1 } else { 0 }) }
     std.hash.blake3(out)[..CURSOR_SUM].to_vec()
 }
 
 fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
+    let req = request_sum(p, q, scopes)
+    if last.has_snapshot {
+        return encode_page_cursor(req, PageCursor { offset: std.num.min(last.line, WHOLE), aux: last.snapshot_total, tag: last.path.clone() })
+    }
     let raw = std.bytes.Bytes.new()
-    raw.push_bytes(request_sum(p, q, scopes))
+    raw.push_bytes(req)
     raw.push_u32_le(std.num.min(last.line, WHOLE).to_u32())
     raw.push_str(last.path)
     let sum = std.hash.blake3(raw)
@@ -65,7 +126,13 @@ fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
 /// The strict decoder takes one spelling per value: no padding, no space and no spare bits.
 fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError } {
     if q.cursor == "" { return Cursor {} }
-    if !q.cursor.starts_with(CURSOR_HEAD) || q.cursor.len() > CURSOR_MAX { fail bgit.bad_args(CURSOR_BAD) }
+    if q.cursor.len() > CURSOR_MAX { fail bgit.bad_args(CURSOR_BAD) }
+    if q.cursor.starts_with(PAGE_CURSOR_HEAD) {
+        let pc = decode_page_cursor(q.cursor, request_sum(p, q, scopes))?
+        if pc.offset == 0 || pc.tag == "" { fail bgit.bad_args(CURSOR_BAD) }
+        return Cursor { path: pc.tag, line: pc.offset, snapshot_total: pc.aux, has_snapshot: true }
+    }
+    if !q.cursor.starts_with(CURSOR_HEAD) { fail bgit.bad_args(CURSOR_BAD) }
     let raw = std.enc.base64_decode_vec_with(q.cursor[CURSOR_HEAD.len()..], .UrlNoPad, .Strict) ?? fail bgit.bad_args(CURSOR_BAD)
     let head = CURSOR_SUM + 4
     if raw.len() <= head + CURSOR_SUM { fail bgit.bad_args(CURSOR_BAD) }
@@ -80,4 +147,4 @@ fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError
 }
 
 /// Fixed texts without a path or a value of the caller. JSON errors may carry them.
-fn cursor_notice(message: str) -> bool { message == CURSOR_BAD || message == CURSOR_OTHER || message == PAGE_EMPTY }
+fn cursor_notice(message: str) -> bool { message == CURSOR_BAD || message == CURSOR_OTHER || message == CURSOR_STALE || message == PAGE_EMPTY }

@@ -1,0 +1,174 @@
+namespace bcode
+
+// F22: Pure-Blood scope-aware `code_check` separating committed, staged and dirty files honestly.
+// Runs in-process Blood/Python/JSON/diff-check diagnostics and explicitly lists unavailable external checks.
+
+struct CheckFinding {
+    file: str
+    line: u64
+    severity: str
+    scope: str
+    rule: str
+    message: str
+}
+
+struct ScopeSplit {
+    committed: Vec<str> = []
+    staged: Vec<str> = []
+    dirty: Vec<str> = []
+    untracked: Vec<str> = []
+    withheld: u64 = 0
+}
+
+priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } {
+    let out = ScopeSplit {}
+    let r = repository(p) ?? return out
+    defer bgit.close(move r)
+    if q.base != "" {
+        if (try r.changed_files(bgit.Range.Between { from: q.base.clone(), to: "HEAD" }, q.paths)) is .Ok(list) {
+            for c in list {
+                if allowed(p, c.path) { out.committed.push(c.path.clone()) } else { out.withheld += 1 }
+            }
+        }
+    }
+    if (try r.status(bgit.StatusOptions { paths: q.paths.clone(), untracked: .Files })) is .Ok(st) {
+        for e in st.entries {
+            if !allowed(p, e.path) { out.withheld += 1; continue }
+            if e.code.len() >= 1 && e.code.byte(0) != ' ' && e.code.byte(0) != '?' { out.staged.push(e.path.clone()) }
+            if e.code.len() >= 2 && e.code.byte(1) != ' ' && e.code.byte(1) != '?' { out.dirty.push(e.path.clone()) }
+        }
+        for u in st.untracked {
+            if allowed(p, u) { out.untracked.push(u.clone()) } else { out.withheld += 1 }
+        }
+    }
+    move out
+}
+
+priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFinding>) {
+    let syms = blood_outline(data)
+    for s in syms {
+        if s.kind != "function" && s.kind != "method" { continue }
+        if s.end >= s.start && s.end - s.start + 1 > 450 {
+            out.push(CheckFinding { file: path.clone(), line: s.start, severity: "warning", scope: scope.clone(), rule: "blood/max-fn-lines",
+                message: "function ${s.name} is ${s.end - s.start + 1} lines (limit 450)" })
+        }
+    }
+    let is_entry = path == "src/main.blood" || path.ends_with("/main.blood") || path.contains("_test") || path.contains("_check")
+    if !is_entry {
+        let n: u64 = 0
+        let in_test = false
+        for line in std.text.lines_views(data) {
+            n += 1
+            let tr = std.text.trim_view(line)
+            if tr.starts_with("test \"") { in_test = true }
+            else if !tr.is_empty() && line.byte(0) != ' ' && line.byte(0) != '\t' && line.byte(0) != '}' { in_test = false }
+            if !in_test && tr.contains("provide {") && tr.contains("std.sys.Host") {
+                out.push(CheckFinding { file: path.clone(), line: n, severity: "warning", scope: scope.clone(), rule: "blood/host-boundary",
+                    message: "provide { std.sys.Host } should stay in main.blood or test blocks" })
+            }
+        }
+    }
+}
+
+priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFinding>) needs { std.sys.Fs } {
+    let data = working(p, path) ?? return
+    let lang = language_of(path, data)
+    if lang == "python" {
+        let parsed = bcode.py.outline(bcode.code.clean(data))
+        if parsed.note != "" {
+            out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
+        }
+    } else if lang == "blood" {
+        check_blood_file(path, data, scope, mut out)
+    } else if bcode.util.ext(path) == ".json" {
+        if (try std.json.Value.parse_bytes(data)) is .Err(_) {
+            out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "json/syntax", message: "invalid JSON" })
+        }
+    }
+}
+
+/// Scope-aware `code_check` returning findings separated by committed/staged/dirty state, plus honest coverage.
+fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let scope_kind = if q.scope == "" { "all" } else { bcode.util.lower(q.scope) }
+    if scope_kind != "all" && scope_kind != "changed" && scope_kind != "staged" && scope_kind != "dirty" {
+        fail bgit.bad_args("scope must be all, changed, staged or dirty")
+    }
+    let req = page_req_sum("check", p.root, [scope_kind.clone(), q.base.clone()], [q.paths.clone()], [])
+    let pc = decode_page_cursor(q.cursor, req)?
+    let split = split_git_scope(p, q)
+    let targets: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    if !q.paths.is_empty() && scope_kind == "all" {
+        for raw in q.paths {
+            let rel = working_path(p, raw, "")?
+            if seen.insert(rel.clone()) {
+                let tag = if split.dirty.contains(rel) || split.untracked.contains(rel) { "dirty" }
+                    else if split.staged.contains(rel) { "staged" } else { "committed" }
+                targets.push((rel, tag))
+            }
+        }
+    } else {
+        if scope_kind == "all" || scope_kind == "changed" {
+            for f in split.committed { if seen.insert(f.clone()) { targets.push((f.clone(), "committed")) } }
+        }
+        if scope_kind == "all" || scope_kind == "changed" || scope_kind == "staged" {
+            for f in split.staged { if seen.insert(f.clone()) { targets.push((f.clone(), "staged")) } }
+        }
+        if scope_kind == "all" || scope_kind == "changed" || scope_kind == "dirty" {
+            for f in split.dirty { if seen.insert(f.clone()) { targets.push((f.clone(), "dirty")) } }
+            for f in split.untracked { if seen.insert(f.clone()) { targets.push((f.clone(), "dirty")) } }
+        }
+    }
+    let findings: Vec<CheckFinding> = []
+    for item in targets { check_one_file(p, item.0, item.1, mut findings) }
+    // Also run bgit diff-check on working/staged changes when inside a Git repo.
+    let checks_run: Vec<str> = ["blood-static", "python-syntax", "json-syntax"]
+    if (try repository(p)) is .Ok(r) {
+        defer bgit.close(move r)
+        checks_run.push("git-diff-check")
+        let range = if scope_kind == "staged" { bgit.Range.Staged } else { bgit.Range.Checkout }
+        if (try r.diff_check(range, q.paths)) is .Ok(raw) {
+            for line in (std.bytes.to_str(raw) ?? "").lines() {
+                if line.trim() == "" { continue }
+                let col = line.find(":") ?? line.len()
+                let fpath = if col < line.len() { line[..col].clone() } else { "" }
+                findings.push(CheckFinding { file: fpath, line: 1, severity: "warning", scope: if scope_kind == "staged" { "staged" } else { "dirty" },
+                    rule: "git/diff-check", message: line.clone() })
+            }
+        }
+    }
+    let unavailable: Vec<str> = ["external-compiler (run blood check / vitest / pytest separately)"]
+    let total = findings.len()
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let more = false
+    let next_idx: u64 = 0
+    for idx in pc.offset..findings.len() {
+        let f = findings[idx]
+        let row = if q.json {
+            "{\"file\":${quoted(f.file)},\"line\":${f.line},\"severity\":${quoted(f.severity)},\"scope\":${quoted(f.scope)},\"rule\":${quoted(f.rule)},\"message\":${quoted(f.message)}}"
+        } else { "${f.file}:${f.line} [${f.severity}/${f.scope}] ${f.rule}: ${f.message}" }
+        let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
+        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        used += row.len() + extra
+        rows.push(move row)
+    }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let cov = bsafe.coverage.ScopeCoverage {
+        requested_scope: scope_kind.clone(),
+        effective_scope: if q.paths.is_empty() { scope_kind.clone() } else { std.text.join(q.paths, ",") },
+        scanned: targets.len(),
+        excluded: 0,
+        omitted: split.withheld,
+        partial_reason: if split.withheld > 0 { .Some("fenced paths withheld") } else { .None },
+    }
+    if !q.json {
+        let head = "checked ${targets.len()} files (${split.committed.len()} committed, ${split.staged.len()} staged, ${split.dirty.len() + split.untracked.len()} dirty, ${split.withheld} withheld): $total findings"
+        let body = if rows.is_empty() { head } else { "$head\n${std.text.join(rows, "\n")}" }
+        if more && next_tok != "" { return "$body\n[truncated: next page --cursor $next_tok]" }
+        return body
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    let scope_obj = "{\"committed\":${split.committed.len()},\"staged\":${split.staged.len()},\"dirty\":${split.dirty.len()},\"untracked\":${split.untracked.len()},\"withheld\":${split.withheld}}"
+    "{\"scope\":${quoted(scope_kind)},\"scope_files\":$scope_obj,\"checks_run\":${std.json.encode(checks_run)},\"unavailable\":${std.json.encode(unavailable)},\"findings\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"coverage\":${std.json.encode(cov)},\"truncated\":$more$next_cur}"
+}

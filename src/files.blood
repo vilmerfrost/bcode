@@ -5,17 +5,46 @@ struct Query {
     arg: str = ""
     rev: str = ""
     globs: Vec<str> = []
+    /// Multiple literal or regex patterns for single-pass search (`-e` / `--pattern` / MCP `patterns`).
+    patterns: Vec<str> = []
     /// One declaration (`read`, `dependency`) or one Markdown heading (`read`).
     symbol: str = ""
     section: str = ""
-    /// More than one thing to read. Empty for a plain read of `arg`.
+    /// Multiple Markdown sections for one target (`read`).
+    sections: Vec<str> = []
+    /// Bounded window center line and radius (`read --around-line N [--context M]`).
+    around_line: u64 = 0
+    around: u64 = 0
+    /// More than one thing to read or outline. Empty for a plain single-target call.
     targets: Vec<Target> = []
     stats: bool = false
-    /// `next_cursor` of the page before, for `search` and `glob`.
+    /// `next_cursor` of the page before, universal across list and read operations.
     cursor: str = ""
+    /// `"always"` (default), `"first"` (snapshot total carried in cursor), or `"never"` (`--no-total`).
+    total_mode: str = "always"
+    /// Walk pages automatically up to a hard safety ceiling.
+    all_pages: bool = false
     regex: bool = false
     files_only: bool = false
     ignore_case: bool = false
+    group_by_file: bool = false
+    include_symbols: bool = false
+    changed_only: bool = false
+    base: str = ""
+    lang: str = ""
+    /// Outline filters (`--kind`, `--min-lines`).
+    kinds: Vec<str> = []
+    min_lines: u64 = 0
+    /// Worktree filters (`--branch`, `--path-filter`, `--locked`, `--prunable`).
+    branch_filter: str = ""
+    path_filter: str = ""
+    locked_only: bool = false
+    prunable_only: bool = false
+    /// `code_check` scope (`"all"`, `"changed"`, `"staged"`, `"dirty"`).
+    scope: str = "all"
+    /// One-call MCP probe (`bcode mcp --probe`) or tool invocation (`bcode call`).
+    probe: bool = false
+    call_args: str = ""
     before: u64 = 0
     after: u64 = 0
     depth: u64 = 4
@@ -27,7 +56,7 @@ struct Query {
     end: u64 = std.u64.MAX
     slices: str = ""
     args: Vec<str> = []
-    /// Git paths, or the files and folders that `search`, `pack` and `glob` stay in.
+    /// Git paths, or the files and folders that `search`, `pack`, `glob`, `outline` and `check` stay in.
     paths: Vec<str> = []
     staged: bool = false
     json: bool = true

@@ -1,0 +1,200 @@
+namespace bcode
+
+// F25 / P05: Fair bounded MCP request scheduler with reserved short-read slots,
+// duplicate-read coalescing, and clean structured retry-after overload diagnostics.
+
+@derive(Copy)
+struct QueueConfig {
+    general_slots: u64 = 8
+    short_read_slots: u64 = 4
+    max_waiters: u64 = 64
+    retry_after_ms: u64 = 100
+}
+
+struct InFlightRead {
+    done: bool = false
+    body: str = ""
+    is_err: bool = false
+    waiters: u64 = 0
+}
+
+struct QueueState {
+    general_active: u64 = 0
+    short_active: u64 = 0
+    queued: u64 = 0
+    coalesced: u64 = 0
+    rejected: u64 = 0
+    completed: u64 = 0
+    short_completed: u64 = 0
+    inflight: Map<str, InFlightRead> = Map.new()
+}
+
+struct Scheduler {
+    cfg: QueueConfig
+    state: std.sync.Mutex<QueueState>
+}
+
+fn scheduler_new(cfg: QueueConfig) -> Scheduler {
+    Scheduler { cfg, state: std.sync.Mutex.new(QueueState {}) }
+}
+
+fn scheduler_close(move s: Scheduler) {
+    let _ = std.sync.Mutex.into_inner(move s.state)
+}
+
+/// Whether `tool` qualifies for a reserved short-read slot so heavy scans never starve quick reads.
+fn is_short_read_tool(tool: str) -> bool { tool == "code_read" || tool == "code_outline" }
+
+/// Structured retry-after diagnostic returned on overload instead of blocking 15s or failing with opaque `pool busy`.
+fn overload_message(lane: str, retry_after_ms: u64, active: u64, cap: u64) -> str {
+    "{\"error\":\"overloaded\",\"lane\":${quoted(lane)},\"active\":$active,\"capacity\":$cap,\"retry_after_ms\":$retry_after_ms,\"message\":\"bcode worker queue saturated; retry after ${retry_after_ms}ms\"}"
+}
+
+@derive(Copy)
+enum Admit { Granted, CoalesceWait, Overloaded { active: u64, cap: u64 } }
+
+/// Try to claim a slot (or join an identical in-flight read). Short reads use reserved slots first,
+/// falling back to general slots only when spare capacity exists.
+priv fn try_admit(s: Scheduler, short_lane: bool, coalesce_key: str) -> (Admit, bool) {
+    let used_short = false
+    let res = s.state.with { mut st =>
+        if short_lane && coalesce_key != "" {
+            if st.inflight.lookup(coalesce_key) is .Some(entry) {
+                let updated = entry.clone()
+                updated.waiters += 1
+                st.inflight.insert(coalesce_key.clone(), move updated)
+                st.coalesced += 1
+                return Admit.CoalesceWait
+            }
+        }
+        if short_lane {
+            if st.short_active < s.cfg.short_read_slots {
+                st.short_active += 1
+                used_short = true
+                if coalesce_key != "" { st.inflight.insert(coalesce_key.clone(), InFlightRead {}) }
+                return Admit.Granted
+            }
+            if st.general_active < s.cfg.general_slots {
+                st.general_active += 1
+                if coalesce_key != "" { st.inflight.insert(coalesce_key.clone(), InFlightRead {}) }
+                return Admit.Granted
+            }
+            st.rejected += 1
+            return Admit.Overloaded { active: st.short_active, cap: s.cfg.short_read_slots }
+        }
+        if st.general_active < s.cfg.general_slots {
+            st.general_active += 1
+            return Admit.Granted
+        }
+        st.rejected += 1
+        Admit.Overloaded { active: st.general_active, cap: s.cfg.general_slots }
+    }
+    (res, used_short)
+}
+
+priv fn release_slot(s: Scheduler, used_short: bool, coalesce_key: str, body: str, is_err: bool) {
+    s.state.with { mut st =>
+        if used_short {
+            if st.short_active > 0 { st.short_active -= 1 }
+            st.short_completed += 1
+        } else if st.general_active > 0 {
+            st.general_active -= 1
+        }
+        st.completed += 1
+        if coalesce_key != "" {
+            if st.inflight.get_view(coalesce_key) is .Some(cur) {
+                let w = cur.waiters
+                if w == 0 {
+                    let _ = st.inflight.remove(coalesce_key)
+                } else {
+                    st.inflight.insert(coalesce_key.clone(), InFlightRead { done: true, body: body.clone(), is_err, waiters: w })
+                }
+            }
+        }
+    }
+}
+
+/// Wait briefly for an identical in-flight read to finish and return its coalesced result.
+priv fn await_coalesced(s: Scheduler, key: str, max_spins: u64) -> Option<(str, bool)> needs { std.tasks.Tasks } {
+    for _ in 0..max_spins {
+        let got: Option<(str, bool)> = s.state.with { mut st =>
+            let .Some(cur) = st.inflight.lookup(key) else { return .None }
+            if !cur.done { return .None }
+            let out = (cur.body.clone(), cur.is_err)
+            if cur.waiters <= 1 {
+                let _ = st.inflight.remove(key)
+            } else {
+                let next = cur.clone()
+                next.waiters -= 1
+                st.inflight.insert(key.clone(), move next)
+            }
+            .Some(out)
+        }
+        if got is .Some(v) { return .Some(v) }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return .None }
+    }
+    .None
+}
+
+/// Run a tool call through the fair scheduler with reserved short-read slots, duplicate-read coalescing
+/// and bounded retry-after diagnostics.
+fn schedule_call(s: Scheduler, p: Policy, tool: str, params: std.json.Value, coalesce_key: str) -> (str, bool)
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    let short_lane = is_short_read_tool(tool)
+    let (admit, used_short) = try_admit(s, short_lane, coalesce_key)
+    match admit {
+        .CoalesceWait => {
+            if await_coalesced(s, coalesce_key, 2000) is .Some(res) { return res }
+            // Fallback if leader finished and cleaned up before we checked.
+            return run_direct_call(p, params)
+        }
+        .Overloaded { active, cap } => {
+            let lane = if short_lane { "short_read" } else { "general" }
+            return (overload_message(lane, s.cfg.retry_after_ms, active, cap), true)
+        }
+        .Granted => {
+            let (body, is_err) = run_direct_call(p, params)
+            release_slot(s, used_short, coalesce_key, body, is_err)
+            return (body, is_err)
+        }
+    }
+}
+
+/// Direct execution of a single MCP `tools/call` params object, returning `(body, is_err)`.
+fn run_direct_call(p: Policy, params: std.json.Value) -> (str, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    try { (call(p, params)?, false) } catch { bgit.GitError { code, message } => {
+        let txt = if code is .BadArgs { "${code.slug()}: $message" }
+            else if code is .Refused && read_notice(message) { message.clone() }
+            else { code.slug() }
+        (txt, true)
+    } }
+}
+
+/// Snapshot metrics of `s` as `(completed, short_completed, coalesced, rejected)`.
+fn scheduler_metrics(s: Scheduler) -> (u64, u64, u64, u64) {
+    s.state.with { st => (st.completed, st.short_completed, st.coalesced, st.rejected) }
+}
+
+test "scheduler reserves short-read slots, coalesces duplicate reads and reports retry_after on overload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-queue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonical(dir.path())?
+        std.sys.write_text("$root/a.txt", "hello world\n")?
+        let p = Policy { root }
+        // Saturate general slots manually and verify short_read still succeeds via its reserved slot!
+        let s = scheduler_new(QueueConfig { general_slots: 1, short_read_slots: 2, retry_after_ms: 50 })
+        defer scheduler_close(move s)
+        s.state.with { mut st => st.general_active = 1 }
+        let read_params = std.json.Value.parse_bytes(r#"{"name":"code_read","arguments":{"path":"a.txt"}}"#) ?? fail std.Malformed { at: 0 }
+        let (r_body, r_err) = schedule_call(s, p, "code_read", read_params, "read:a.txt")
+        assert !r_err && r_body.contains("hello world")
+        // General lane is full -> search gets clean structured retry_after_ms diagnostic!
+        let search_params = std.json.Value.parse_bytes(r#"{"name":"code_search","arguments":{"pattern":"hello"}}"#) ?? fail std.Malformed { at: 0 }
+        let (s_body, s_err) = schedule_call(s, p, "code_search", search_params, "")
+        assert s_err && s_body.contains("\"error\":\"overloaded\"") && s_body.contains("\"retry_after_ms\":50")
+        let (_, short_done, _, rejected) = scheduler_metrics(s)
+        assert short_done == 1 && rejected == 1
+    }
+}

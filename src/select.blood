@@ -1,11 +1,15 @@
 namespace bcode
 
-// What `read` shows: lines, one declaration, one Markdown section, or several of these in one answer.
+// What `read` shows: lines, one declaration, one or multiple Markdown sections, bounded windows around a line,
+// or several of these in one answer, with full-file SHA-256 receipts and cursor pagination.
 
 struct Target {
     path: str = ""
     symbol: str = ""
     section: str = ""
+    sections: Vec<str> = []
+    around_line: u64 = 0
+    around: u64 = 0
     start: u64 = 1
     end: u64 = std.u64.MAX
     slices: str = ""
@@ -14,8 +18,20 @@ struct Target {
 const MAX_TARGETS: u64 = 64
 /// All files of one batch together. One file has the limit of a single read.
 const MAX_BATCH: u64 = 67108864
+const DEFAULT_AROUND: u64 = 20
 
 struct Heading { line: u64, level: u64, title: str }
+
+struct SectionInfo {
+    line: u64
+    start: u64
+    end: u64
+    level: u64
+    title: str
+    anchor: str
+    parent: str
+    bytes: u64
+}
 
 /// The run of `c` that starts at `from`.
 priv fn run_of(line: view str, from: u64, c: u8) -> u64 {
@@ -38,7 +54,6 @@ fn headings(data: str) -> Vec<Heading> {
         if c == '`' || c == '~' {
             let size = run_of(line, pad, c)
             if mark == 0 {
-                // Text with a backtick behind three of them is inline code.
                 if size >= 3 && !(c == '`' && line[pad + size..].contains("`")) { mark = c; width = size }
             } else if c == mark && size >= width && std.text.trim_view(line[pad + size..]).is_empty() { mark = 0 }
             continue
@@ -48,7 +63,6 @@ fn headings(data: str) -> Vec<Heading> {
         let rest = line[pad + level..]
         if level > 6 || !(rest.is_empty() || rest.byte(0) == ' ' || rest.byte(0) == '\t') { continue }
         let title = std.text.trim_view(rest).to_owned()
-        // A closing run of # belongs to the mark, not to the title.
         let hi = title.len()
         while hi > 0 && title.byte(hi - 1) == '#' { hi -= 1 }
         if hi == 0 { title = "" } else if hi < title.len() && bcode.util.is_space(title.byte(hi - 1)) { title = title[..hi].trim().clone() }
@@ -67,7 +81,44 @@ fn slug(title: str) -> str {
     bcode.util.text(out)
 }
 
-priv fn is_markdown(path: str) -> bool {
+/// Complete Markdown heading/section index with normalized deduplicated anchors, line ranges, parents and byte sizes.
+fn markdown_sections(data: str) -> Vec<SectionInfo> {
+    let list = headings(data)
+    let total_lines = bcode.code.line_count(data)
+    let raw_lines = std.text.split_views(data, "\n")
+    // Prefix byte sums for O(1) section byte-size calculation.
+    let prefix_bytes: Vec<u64> = [0u64]
+    let acc: u64 = 0
+    for i in 0..total_lines {
+        let extra: u64 = if i + 1 < raw_lines.len() { 1 } else { 0 }
+        acc += raw_lines[i].len() + extra
+        prefix_bytes.push(acc)
+    }
+    let seen: Map<str, u64> = Map.new()
+    let stack: Vec<(u64, str)> = []
+    let out: Vec<SectionInfo> = []
+    for i in 0..list.len() {
+        let h = list[i]
+        let base = slug(h.title)
+        let turn: u64 = seen.get(base) ?? 0
+        seen.insert(base.clone(), turn + 1)
+        let anchor = if turn == 0 { move base } else { "$base-$turn" }
+        while !stack.is_empty() && stack[stack.len() - 1].0 >= h.level { stack.truncate(stack.len() - 1) }
+        let parent = if stack.is_empty() { "" } else { stack[stack.len() - 1].1.clone() }
+        stack.push((h.level, h.title.clone()))
+        let end = std.num.max(total_lines, h.line)
+        for j in i + 1..list.len() {
+            if list[j].level <= h.level { end = list[j].line - 1; break }
+        }
+        let b_lo = if h.line > 0 && h.line - 1 < prefix_bytes.len() { prefix_bytes[h.line - 1] } else { 0u64 }
+        let b_hi = if end < prefix_bytes.len() { prefix_bytes[end] } else { data.len() }
+        let bytes = if b_hi >= b_lo { b_hi - b_lo } else { 0u64 }
+        out.push(SectionInfo { line: h.line, start: h.line, end, level: h.level, title: h.title.clone(), anchor, parent, bytes })
+    }
+    move out
+}
+
+fn is_markdown(path: str) -> bool {
     let ext = bcode.util.ext(path)
     for x in [".md", ".markdown", ".mdx", ".mdc", ".mkd"] { if ext == x { return true } }
     false
@@ -95,7 +146,6 @@ fn section_lines(path: str, data: str, want: str) -> (u64, u64) fails { bgit.Git
     let list = headings(data)
     let level = run_of(want, 0, '#')
     let title = want[level..].trim().clone()
-    // "## Build" asks for a level too. "#build" is an anchor.
     let exact = level > 0 && level < want.len() && want.byte(level) == ' '
     let found = list.len()
     for i in 0..list.len() { if list[i].title == title && (!exact || list[i].level == level) { found = i; break } }
@@ -118,19 +168,38 @@ fn section_lines(path: str, data: str, want: str) -> (u64, u64) fails { bgit.Git
 
 priv fn leaf(name: str) -> str { let at = name.rfind(".") ?? return name.clone(); name[at + 1..].clone() }
 
-/// The declarations that `want` names: the full name, `Parent.name`, or the last part of a dotted name. The best kind of
-/// match wins, and every declaration of that kind is given, because an overload cannot be told apart by name.
+/// Enclosing `describe` title for a JS/TS test symbol, or "" if none.
+priv fn enclosing_describe(syms: Vec<bcode.code.Sym>, target: bcode.code.Sym) -> str {
+    let best: str = ""
+    let best_start: u64 = 0
+    for s in syms {
+        if s.kind != "describe" { continue }
+        if s.start <= target.start && target.end <= s.end && s.start >= best_start {
+            best = s.name.clone()
+            best_start = s.start
+        }
+    }
+    move best
+}
+
+/// The declarations that `want` names: full name, `Parent.name`, Vitest `describe.it` / `describe > it`,
+/// or the last part of a dotted name. The best kind of match wins.
 fn named_symbols(syms: Vec<bcode.code.Sym>, want: str) -> Vec<bcode.code.Sym> {
-    for kind in 0u64..3 {
+    for kind in 0u64..4 {
         let out: Vec<bcode.code.Sym> = []
         for s in syms {
             let hit = match kind {
                 0 => s.name == want
                 1 => s.parent != "" && want == "${s.parent}.${s.name}"
+                2 => {
+                    if s.kind == "it" || s.kind == "test" {
+                        let d = enclosing_describe(syms, s)
+                        d != "" && (want == "$d.${s.name}" || want == "$d > ${s.name}")
+                    } else { false }
+                }
                 _ => !want.contains(".") && s.name.contains(".") && leaf(s.name) == want
             }
             if !hit || s.start == 0 || s.end < s.start { continue }
-            // A constructor inside a class of the same name is already part of it.
             let inside = for o in out { if o.start <= s.start && s.end <= o.end { break true } } else { false }
             if !inside && out.len() < 16 { out.push(s.clone()) }
         }
@@ -140,7 +209,7 @@ fn named_symbols(syms: Vec<bcode.code.Sym>, want: str) -> Vec<bcode.code.Sym> {
 }
 
 fn symbol_lines(p: Policy, path: str, data: str, want: str) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { bgit.GitError } {
-    let lang = language(path)
+    let lang = language_of(path, data)
     if lang == "text" { fail bgit.bad_args("no symbols for this kind of file. Use a line range, or a section for Markdown") }
     let syms = symbols(p, lang, data)
     let found = named_symbols(syms, want)
@@ -150,25 +219,55 @@ fn symbol_lines(p: Policy, path: str, data: str, want: str) -> Vec<(u64, u64)> n
 
 /// A plain query for the lines of one target. The caller sets `arg` to the real path of the file.
 fn target_query(q: Query, t: Target) -> Query {
-    let one = Query { op: "read", arg: t.path.clone(), rev: q.rev.clone(), symbol: t.symbol.clone(), section: t.section.clone(), start: t.start, end: t.end, slices: t.slices.clone(), json: q.json }
+    let one = Query { op: "read", arg: t.path.clone(), rev: q.rev.clone(), symbol: t.symbol.clone(), section: t.section.clone(),
+        sections: t.sections.clone(), around_line: t.around_line, around: t.around, start: t.start, end: t.end, slices: t.slices.clone(), json: q.json }
     move one
 }
 
 /// The ranges to read, and the JSON keys that tell what was asked for.
 fn selection(p: Policy, q: Query, data: str) -> (Vec<(u64, u64)>, str) needs { std.sys.Fs } fails { bgit.GitError } {
+    let total_lines = bcode.code.line_count(data)
+    if q.around_line > 0 {
+        let radius = if q.around > 0 { q.around } else { DEFAULT_AROUND }
+        let lo = if q.around_line > radius { q.around_line - radius } else { 1u64 }
+        let hi = std.num.min(std.num.max(total_lines, 1u64), q.around_line + radius)
+        return ([(lo, hi)], "\"around_line\":${q.around_line},")
+    }
     if q.symbol != "" {
-        let list = symbol_lines(p, q.arg, data, q.symbol)?
+        let raw = symbol_lines(p, q.arg, data, q.symbol)?
+        let list = if q.around > 0 {
+            [(if s.0 > q.around { s.0 - q.around } else { 1u64 }, std.num.min(std.num.max(total_lines, 1u64), s.1 + q.around)) for s in raw]
+        } else { move raw }
         let n = list.len()
         return (move list, "\"symbol\":${quoted(q.symbol)},\"matches\":$n,")
+    }
+    if !q.sections.is_empty() {
+        let list: Vec<(u64, u64)> = []
+        for sec in q.sections { list.push(section_lines(q.arg, data, sec)?) }
+        return (move list, "\"sections\":${std.json.encode(q.sections)},")
     }
     if q.section != "" { return ([section_lines(q.arg, data, q.section)?], "\"section\":${quoted(q.section)},") }
     (ranges(q)?, "")
 }
 
+/// Request binding digest for `read` cursors.
+fn read_cursor_req(p: Policy, path: str, q: Query) -> Vec<u8> {
+    let around_s = "${q.around_line}:${q.around}"
+    page_req_sum("read", p.root, [path.clone(), q.rev.clone(), q.symbol.clone(), q.section.clone(), around_s, q.slices.clone()], [q.sections.clone()], [])
+}
+
+/// Build `next_cursor` for a truncated `read` page when at least one complete line was emitted.
+priv fn read_next_cursor(req: Vec<u8>, part: Page) -> str {
+    if !part.cut || part.spans.is_empty() { return "" }
+    let last_end = part.spans[part.spans.len() - 1].1
+    if last_end >= part.total { return "" }
+    encode_page_cursor(req, PageCursor { offset: last_end + 1 })
+}
+
 /// Which text of a failure may be shown: usage errors, and the fixed notices that name no path.
 fn failure_text(code: bgit.Code, message: str) -> str { if code is .BadArgs || code is .Refused && read_notice(message) { message.clone() } else { "" } }
 
-struct Piece { path: str, extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "" }
+struct Piece { path: str, real: str = "", extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "", req: Vec<u8> = [] }
 
 /// Shares of `cap`: small wants are met in full, and the large ones split the rest evenly.
 fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
@@ -189,6 +288,7 @@ fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
 fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if q.targets.len() > MAX_TARGETS { fail bgit.bad_args("at most $MAX_TARGETS targets") }
     let texts: Vec<str> = []
+    let digests: Vec<str> = []
     let known: Map<str, u64> = Map.new()
     let held: u64 = 0
     let pieces: Vec<Piece> = []
@@ -202,15 +302,18 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
                 let data = source(p, path, q.rev, MAX_READ)?
                 if held + data.len() > MAX_BATCH { fail bgit.bad_args("batch over ${MAX_BATCH / 1048576} MiB. Read this file by itself") }
                 held += data.len()
+                digests.push(sha256_hex(data))
                 texts.push(move data)
                 known.insert(path.clone(), at)
             }
             let ask = target_query(q, t)
             ask.arg = path.clone()
             let (want, extra) = selection(p, ask, texts[at])?
+            one.real = path.clone()
             one.want = move want
             one.file = at
-            one.extra = "${resolved_key(p, t.path, path)}$extra"
+            one.extra = "\"sha256\":${quoted(digests[at])},\"bytes\":${texts[at].len()},${resolved_key(p, t.path, path)}$extra"
+            one.req = read_cursor_req(p, path, ask)
             let whole = page(one.want, texts[at], cap)
             one.size = if whole.cut { cap } else { whole.body.len() }
         } catch { bgit.GitError { code, message } => {
@@ -234,7 +337,8 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         let part = page(one.want, texts[one.file], budget[i])
         used += part.body.len()
         if part.cut { cut = true }
-        if q.json { rows.push(page_json(one.path, one.extra, part)); continue }
+        let next = read_next_cursor(one.req, part)
+        if q.json { rows.push(page_json_with(one.path, one.extra, part, next)); continue }
         let spans = std.text.join(["${s.0}..${s.1}" for s in part.spans], ",")
         let row = "==> ${one.path}${if spans == "" { "" } else { ":$spans" }} <==\n${part.body}"
         if !row.ends_with("\n") { row.push("\n") }
@@ -242,25 +346,39 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         rows.push(move row)
     }
     if !q.json { return std.text.join(rows, "\n") }
-    "{\"files\":[${std.text.join(rows, ",")}],\"count\":${pieces.len()},\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut}"
+    "{\"files\":[${std.text.join(rows, ",")}],\"count\":${pieces.len()},\"returned\":${pieces.len()},\"total\":${pieces.len()},\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut,\"next_cursor\":null}"
 }
 
-/// `read` of one target, with the file it leads to when that has another name.
+/// `read` of one target, with full-file SHA-256 digest and opaque cursor continuation.
 fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let path = working_path(p, q.arg, q.rev)?
+    let req = read_cursor_req(p, path, q)
+    let pc = decode_page_cursor(q.cursor, req)?
     let data = source(p, path, q.rev, MAX_READ)?
     let request = q.clone()
     let asked = rel_arg(p, q.arg)
     request.arg = path.clone()
     let (want, extra) = selection(p, request, data)?
-    if q.symbol != "" || q.section != "" { request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",") }
+    if pc.offset > 0 {
+        let shifted: Vec<(u64, u64)> = []
+        for w in want {
+            if w.1 < pc.offset { continue }
+            shifted.push((std.num.max(w.0, pc.offset), w.1))
+        }
+        want = move shifted
+        request.slices = if want.is_empty() { "${pc.offset}..${pc.offset}" } else { std.text.join(["${w.0}..${w.1}" for w in want], ",") }
+    } else if q.symbol != "" || q.section != "" || !q.sections.is_empty() || q.around_line > 0 {
+        request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",")
+    }
     request.arg = move asked
-    read_answer(request, "${resolved_key(p, q.arg, path)}$extra", data, cap)?
+    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, part) }?
 }
 
-test "Markdown headings, anchors and code fences" {
+test "Markdown headings, anchors, section sizes and code fences" {
     let doc = "# Top\nintro\n\n## Build ##\none\n```sh\n# not a heading\n```\n### Deep `x` & y\ntwo\n## Build\nthree\n~~~\n## no\n```\n~~~\n   ## Last #hash\nend\n    ## indented code\n#nospace\n"
     assert [h.title.clone() for h in headings(doc)] == ["Top", "Build", "Deep `x` & y", "Build", "Last #hash"]
+    let secs = markdown_sections(doc)
+    assert secs.len() == 5 && secs[1].anchor == "build" && secs[3].anchor == "build-1" && secs[2].parent == "Build" && secs[1].bytes > 0
     assert section_lines("a.md", doc, "Build")? == (4, 10)
     assert section_lines("a.md", doc, "build-1")? == (11, 16) && section_lines("a.md", doc, "#build")? == (4, 10)
     assert section_lines("a.md", doc, "deep-x--y")? == (9, 10) && section_lines("a.md", doc, "### Deep `x` & y")? == (9, 10)
@@ -271,7 +389,7 @@ test "Markdown headings, anchors and code fences" {
     assert why == "no section \"buil\". Try: Build, Top, Deep `x` & y, Last #hash"
 }
 
-test "symbols by full, parent and last name" {
+test "symbols by full, parent, Vitest describe and last name" {
     let syms = parse_symbols("python", "class A:\n    def go(self):\n        pass\nclass B:\n    def go(self): pass\ndef free(): pass\n")
     assert [(s.start, s.end) for s in named_symbols(syms, "go")] == [(2, 3), (5, 5)]
     assert [(s.start, s.end) for s in named_symbols(syms, "B.go")] == [(5, 5)] && named_symbols(syms, "A")[0].end == 3
@@ -279,6 +397,10 @@ test "symbols by full, parent and last name" {
     let own = parse_symbols("blood", "pub fn Rows.add(mut r: Rows) {\n}\nfn add() {}\n")
     assert named_symbols(own, "add")[0].start == 3 && named_symbols(own, "Rows.add")[0].start == 1
     assert [s.name.clone() for s in named_symbols(parse_symbols("blood", "fn A.x() {}\nfn B.x() {}\n"), "x")] == ["A.x", "B.x"]
+    let vitest = parse_symbols("typescript", "describe('auth', () => {\n  it('refreshes token', () => {\n    expect(1).toBe(1)\n  })\n})\n")
+    assert named_symbols(vitest, "refreshes token")[0].start == 2
+    assert named_symbols(vitest, "auth.refreshes token")[0].start == 2
+    assert named_symbols(vitest, "auth > refreshes token")[0].start == 2
 }
 
 test "a batch budget meets small wants first" {

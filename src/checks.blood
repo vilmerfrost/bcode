@@ -19,7 +19,7 @@ test "each native Git action returns structured data" {
     }
 }
 
-test "all eight tool schemas accept working requests" {
+test "all nine tool schemas accept working requests" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bcode-rpc-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -28,13 +28,13 @@ test "all eight tool schemas accept working requests" {
         std.sys.write_text("${p.root}/mod.blood", OLD)?
         let args = [r#"{"path":"mod.blood","slices":"1..1,3..3"}"#, r#"{"pattern":"old_\\w+","regex":true}"#,
                     r#"{"pattern":"*.blood"}"#, r#"{"path":"mod.blood","ref":"HEAD"}"#, r#"{"task":"old_value","budget":120}"#, r#"{"action":"log"}"#, r#"{"path":"."}"#,
-                    r#"{"package":"pkg","symbol":"old_value"}"#]
+                    r#"{"package":"pkg","symbol":"old_value"}"#, r#"{"scope":"all"}"#]
         std.sys.Fs.make_dir_all("${p.root}/node_modules/pkg")?
         std.sys.write_text("${p.root}/node_modules/pkg/index.js", "function old_value() {}\n")?
         for i in 0..TOOLS.len() {
             let answer = rpc_tool(p, TOOLS[i], args[i])
             assert valid_json(answer) && answer.contains("\"isError\":false")
-            assert answer.contains(if i == 2 || i == 6 { "mod.blood" } else if i == 5 { "fixture" } else { "old_value" })
+            assert answer.contains(if i == 2 || i == 6 { "mod.blood" } else if i == 5 { "fixture" } else if i == 8 { "checks_run" } else { "old_value" })
         }
         assert respond(p, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, false) == ""
     }

@@ -1,0 +1,380 @@
+namespace bcode
+
+// Comprehensive v2.7.0 verification suite: unit tests + torture checks covering every v0.6.9 feature family.
+
+/// 1. `files_only` zero-drop on oversized minified lines + clipped_lines / omitted_rows / coverage honesty.
+fn v270_files_only_zero_drop_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let huge: str = ""
+    for _ in 0..5000 { huge.push("abcdefghij") }
+    let entries: Vec<(str, str)> = []
+    for i in 1u64..9 {
+        let body = if i == 3 || i == 7 { "${huge}target_needle${huge}\n" } else { "line one\ntarget_needle $i\n" }
+        entries.push(("f$i.txt", move body))
+    }
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone() }
+    // Single call must return ALL 8/8 matching files — NEVER silently dropping 2/8 oversized files!
+    let full = json_of(p, ["search", "target_needle", "-l", "--json"])?
+    if count_of(full, "returned") != 8 || count_of(full, "total") != 8 || count_of(full, "files_searched") != 8 ||
+        count_of(full, "omitted_rows") != 0 || flag(full, "truncated") || field(full, "mode") != "literal" {
+        return false
+    }
+    // Tight budget pages must still visit all 8 files with zero drops.
+    let walked: Vec<str> = []
+    let cur: str = ""
+    for _ in 0..20 {
+        let args: Vec<str> = ["search", "target_needle", "-l", "--max-tokens", "28", "--json"]
+        if cur != "" { args.push("--cursor"); args.push(cur.clone()) }
+        let v = json_of(p, args)?
+        let list = v.get("matches") ?? return false
+        for i in 0..list.len() { walked.push(item(v, "matches", i).as_str() ?? "") }
+        cur = field(v, "next_cursor")
+        if cur == "" { break }
+    }
+    if walked != ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt", "f7.txt", "f8.txt"] { return false }
+    // Line-mode search must clip oversized lines honestly and report clipped_lines > 0 without skipping files.
+    let line_v = json_of(p, ["search", "target_needle", "--json"])?
+    count_of(line_v, "returned") == 8 && count_of(line_v, "total") == 8 && count_of(line_v, "clipped_lines") >= 2 &&
+        line_v.get_view("coverage").is_some()
+}
+
+/// 2. Universal cursor pagination across read, outline, pack, tree, dependency, git + `--total first`/`--no-total`/`--all-pages`.
+fn v270_universal_cursor_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
+    let entries: Vec<(str, str)> = []
+    for i in 10u64..40 { entries.push(("m$i.blood", "pub fn alpha_$i() -> u64 { $i }\n// shared_tok\n")) }
+    let big_file: str = ""
+    for i in 1u64..61 { big_file.push("pub fn item_$i() -> u64 { $i }\n") }
+    entries.push(("big.blood", big_file.clone()))
+    entries.push(("node_modules/pkg/a.js", "export function dup() { return 1 }\n"))
+    entries.push(("node_modules/pkg/b.js", "export function dup() { return 2 }\n"))
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone() }
+
+    // read cursor walk + invariant sha256 across slices
+    let want_sha = sha256_hex(big_file)
+    let read_body: str = ""
+    let rcur: str = ""
+    for _ in 0..40 {
+        let args: Vec<str> = ["read", "big.blood", "--max-tokens", "240", "--json"]
+        if rcur != "" { args.push("--cursor"); args.push(rcur.clone()) }
+        let v = json_of(p, args)?
+        if field(v, "sha256") != want_sha || count_of(v, "bytes") != big_file.len() { return false }
+        read_body.push(field(v, "content"))
+        rcur = field(v, "next_cursor")
+        if rcur == "" { break }
+    }
+    if read_body != big_file { return false }
+
+    // outline cursor walk
+    let syms_seen: u64 = 0
+    let ocur: str = ""
+    for _ in 0..30 {
+        let args: Vec<str> = ["outline", "big.blood", "--max-tokens", "600", "--json"]
+        if ocur != "" { args.push("--cursor"); args.push(ocur.clone()) }
+        let v = json_of(p, args)?
+        syms_seen += count_of(v, "returned")
+        if count_of(v, "total") != 60 { return false }
+        ocur = field(v, "next_cursor")
+        if ocur == "" { break }
+    }
+    if syms_seen != 60 { return false }
+
+    // tree cursor walk
+    let tree_seen: u64 = 0
+    let tcur: str = ""
+    for _ in 0..20 {
+        let args: Vec<str> = ["tree", "--max-entries", "10", "--json"]
+        if tcur != "" { args.push("--cursor"); args.push(tcur.clone()) }
+        let v = json_of(p, args)?
+        tree_seen += count_of(v, "returned")
+        tcur = field(v, "next_cursor")
+        if tcur == "" { break }
+    }
+    if tree_seen < 31 { return false }
+
+    // pack cursor walk
+    let p1 = json_of(p, ["pack", "--task", "shared_tok", "--budget", "250", "--json"])?
+    let pcur = field(p1, "next_cursor")
+    if pcur == "" || count_of(p1, "total") < 10 { return false }
+    let p2 = json_of(p, ["pack", "--task", "shared_tok", "--budget", "250", "--cursor", pcur, "--json"])?
+    if count_of(p2, "returned") == 0 { return false }
+
+    // dependency cursor walk
+    let d1 = json_of(p, ["dependency", "pkg", "--symbol", "dup", "--limit", "1", "--json"])?
+    let dcur = field(d1, "next_cursor")
+    if count_of(d1, "returned") != 1 || count_of(d1, "total") != 2 || dcur == "" { return false }
+    let d2 = json_of(p, ["dependency", "pkg", "--symbol", "dup", "--limit", "1", "--cursor", dcur, "--json"])?
+    if count_of(d2, "returned") != 1 || field(d2, "next_cursor") != "" { return false }
+
+    // P06: `--total first` carries snapshot total in c2 cursor and skips pre-cursor files on page 2+
+    let s1 = json_of(p, ["search", "shared_tok", "--total", "first", "-m", "10", "--json"])?
+    let scur = field(s1, "next_cursor")
+    if !scur.starts_with("c2.") || count_of(s1, "total") != 30 { return false }
+    let s2 = json_of(p, ["search", "shared_tok", "--total", "first", "-m", "10", "--cursor", scur, "--json"])?
+    if count_of(s2, "total") != 30 || count_of(s2, "returned") != 10 || count_of(s2, "files_searched") >= 30 { return false }
+
+    // `--no-total` omits total cleanly and `--all-pages` collects all 30 matches in one call
+    let nt = json_of(p, ["search", "shared_tok", "--no-total", "-m", "5", "--json"])?
+    let nt_total = nt.get("total") ?? return false
+    let ap = json_of(p, ["search", "shared_tok", "--all-pages", "--max-tokens", "200", "--json"])?
+    nt_total.is_null() && count_of(ap, "returned") == 30 && field(ap, "next_cursor") == ""
+}
+
+/// 3. Single-pass multi-literal search (`-e` repeated), per-needle totals, grouped context & `--changed-only`.
+fn v270_multi_search_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    git_fixture(root)?
+    let p = Policy { root: root.clone() }
+    std.sys.write_text("$root/mod.blood", "pub fn alpha() {\n    let a = old_api()\n    let b = 1\n    let c = legacy_name()\n}\n")?
+    std.sys.write_text("$root/untracked.blood", "pub fn fresh() {\n    old_api()\n}\n")?
+    // Multi-literal single-pass search with per-needle totals + symbols + grouped overlapping context
+    let v = json_of(p, ["search", "-e", "old_api", "-e", "legacy_name", "-C", "1", "--group-by-file", "--symbols", "--json"])?
+    if count_of(v, "total") != 3 || count_of(v, "returned") != 3 { return false }
+    let pt = v.get("pattern_totals") ?? return false
+    if pt.len() != 2 || count_of(item(v, "pattern_totals", 0), "matches") != 2 || count_of(item(v, "pattern_totals", 1), "matches") != 1 { return false }
+    let groups = v.get("groups") ?? return false
+    if groups.len() != 2 { return false }
+    // Overlapping context around lines 2 and 4 in mod.blood must merge into ONE window (lines 1..5) with enclosing symbol `alpha`!
+    let mod_grp = item(v, "groups", 0)
+    let wins = mod_grp.get("windows") ?? return false
+    if wins.len() != 1 || field(item(mod_grp, "windows", 0), "symbol") != "alpha" { return false }
+    // `--changed-only`: `old_value` is only in committed history if not in working files; add a clean committed file vs dirty file.
+    let co = json_of(p, ["search", "-e", "old_api", "-e", "legacy_name", "--changed-only", "--json"])?
+    count_of(co, "total") == 3 && co.get_view("pattern_totals").is_some()
+}
+
+/// 4. Unified symbol resolver (Python class methods, extensionless Python shebang, Vitest titles, Blood needs/fails/test) + batched/filtered outlines.
+fn v270_symbols_outline_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/config/bin")?
+    let entries: Vec<(str, str)> = [
+        ("config/bin/why", "#!/usr/bin/env python3\nclass Engine:\n    def explain(self, cmd):\n        return cmd\n\ndef main():\n    return 0\n"),
+        ("spec.test.ts", "describe('login flow', () => {\n  it('handles refresh', () => {\n    expect(true).toBe(true)\n  })\n})\n"),
+        ("core.blood", "pub fn run_gate(x: u64) -> u64\n    needs { std.sys.Fs }\n    fails { bgit.GitError }\n{\n    let a = x + 1\n    let b = a + 1\n    let c = b + 1\n    c\n}\n\nfn tiny() -> u64 { 1 }\n\ntest \"gate checks\" {\n    assert tiny() == 1\n}\n"),
+    ]
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone() }
+
+    // Extensionless Python shebang script works in outline + read --symbol (including ClassName.method)!
+    let py_out = json_of(p, ["outline", "config/bin/why", "--json"])?
+    if field(py_out, "language") != "python" || count_of(py_out, "total") != 3 { return false }
+    let py_sym = json_of(p, ["read", "config/bin/why", "--symbol", "Engine.explain", "--json"])?
+    if !field(py_sym, "content").contains("def explain") { return false }
+
+    // Vitest describe/it titles resolve via read --symbol
+    let vt = json_of(p, ["read", "spec.test.ts", "--symbol", "login flow > handles refresh", "--json"])?
+    if !field(vt, "content").contains("expect(true)") { return false }
+
+    // Blood needs/fails signatures + named test blocks
+    let bl_out = json_of(p, ["outline", "core.blood", "--json"])?
+    if !field(item(bl_out, "symbols", 0), "signature").contains("needs { std.sys.Fs } fails { bgit.GitError }") { return false }
+    let bl_test = json_of(p, ["read", "core.blood", "--symbol", "gate checks", "--json"])?
+    if !field(bl_test, "content").contains("assert tiny() == 1") { return false }
+
+    // Batched + filtered outline (`--kind`, `--min-lines`)
+    let batch = json_of(p, ["outline", "core.blood", "config/bin/why", "--kind", "function,method", "--min-lines", "5", "--json"])?
+    if count_of(batch, "count") != 2 || count_of(item(batch, "files", 0), "returned") != 1 ||
+        field(item(item(batch, "files", 0), "symbols", 0), "name") != "run_gate" { return false }
+    count_of(item(batch, "files", 1), "returned") == 0
+}
+
+/// 5. Markdown heading/section index, multi-section reads & `--around-line`.
+fn v270_markdown_read_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let md = "# Guide\n\nIntro.\n\n## Install\n\nStep 1.\n```bash\n# Fake Heading\n```\n\n## Usage\n\nRun it.\n\n## Install\n\nSecond install.\n"
+    std.sys.write_text("$root/README.md", md)?
+    let p = Policy { root: root.clone() }
+    let out = json_of(p, ["outline", "README.md", "--json"])?
+    if field(out, "language") != "markdown" || count_of(out, "total") != 4 { return false }
+    if field(item(out, "symbols", 1), "anchor") != "install" || field(item(out, "symbols", 3), "anchor") != "install-1" { return false }
+    if count_of(item(out, "symbols", 1), "bytes") == 0 { return false }
+    // Multi-section read (repeatable --section)
+    let multi = json_of(p, ["read", "README.md", "--section", "install", "--section", "usage", "--json"])?
+    let content = field(multi, "content")
+    if !content.contains("Step 1.") || !content.contains("Run it.") || content.contains("Second install.") { return false }
+    // Bounded window around a line
+    let around = json_of(p, ["read", "README.md", "--around-line", "12", "--context", "1", "--json"])?
+    field(around, "content").contains("## Usage") && count_of(around, "returned") == 3
+}
+
+/// 6. Exact extensionless & dotted paths, SHA-256 receipt, `mcp --probe` and `call`.
+fn v270_paths_receipt_probe_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let ci = "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n"
+    let py = "def helper():\n    return 42\n"
+    bsafe.fixture.write_fixture_tree(root, [(".github/workflows/ci.yml", ci.clone()), ("foo.bar.py", move py), ("config/bin/why", "#!/usr/bin/env python3\nprint('ok')\n")])?
+    let p = Policy { root: root.clone() }
+    // Exact dotted and extensionless paths in glob, search and read
+    if execute(p, options(["glob", ".github/workflows/ci.yml"])?.q)? != ".github/workflows/ci.yml" { return false }
+    if execute(p, options(["glob", "config/bin/why"])?.q)? != "config/bin/why" { return false }
+    if execute(p, options(["glob", "foo.bar.py"])?.q)? != "foo.bar.py" { return false }
+    // Partial slice read still returns FULL-FILE sha256 digest!
+    let slice = json_of(p, ["read", ".github/workflows/ci.yml", "--start", "1", "--end", "2", "--json"])?
+    if field(slice, "sha256") != sha256_hex(ci) || count_of(slice, "bytes") != ci.len() { return false }
+    // One-call MCP probe + `call`
+    let (healthy, probe_json) = probe_mcp(p, true)
+    let (call_ok, call_out) = call_mcp_once(p, "code_glob", r#"{"pattern":"*.py"}"#, false)?
+    healthy && probe_json.contains("\"schema_version\":\"2.7.0\"") && call_ok && call_out.contains("foo.bar.py")
+}
+
+/// 7. Structured `git worktrees` filters, snapshot pagination, stale-page error + `summary`/`show-stat`/`diff-check`.
+fn v270_git_worktrees_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    linked_fixture(base)?
+    let git = "$base/main/.git"
+    let head = (std.sys.Fs.read_text("$git/refs/heads/main") ?? return false).trim().clone()
+    std.sys.Fs.make_dir_all("$git/worktrees/extra")?
+    std.sys.write_text("$git/worktrees/extra/HEAD", "ref: refs/heads/feat-x\n")?
+    std.sys.write_text("$git/worktrees/extra/commondir", "../..\n")?
+    std.sys.write_text("$git/worktrees/extra/gitdir", "$base/extra/.git\n")?
+    std.sys.write_text("$git/worktrees/side/locked", "busy\n")?
+    let p = Policy { root: "$base/main" }
+    // Filter by --locked and --branch
+    let locked = json_of(p, ["git", "worktrees", "--locked", "--json"])?
+    if count_of(locked, "total") != 1 || !field(item(locked, "worktrees", 0), "path").ends_with("/side") { return false }
+    let by_br = json_of(p, ["git", "worktrees", "--branch", "feat-x", "--json"])?
+    if count_of(by_br, "total") != 1 || field(item(by_br, "worktrees", 0), "branch") != "feat-x" { return false }
+    // Paginate 1 per page cleanly (never mid-row truncation)
+    let w1 = json_of(p, ["git", "worktrees", "-n", "1", "--json"])?
+    let wcur = field(w1, "next_cursor")
+    if count_of(w1, "returned") != 1 || count_of(w1, "total") != 3 || wcur == "" { return false }
+    let w2 = json_of(p, ["git", "worktrees", "-n", "1", "--cursor", wcur.clone(), "--json"])?
+    if count_of(w2, "returned") != 1 || field(w2, "next_cursor") == "" { return false }
+    // Mutating a worktree between pages MUST trigger CURSOR_STALE!
+    std.sys.write_text("$git/worktrees/extra/locked", "changed\n")?
+    if page_error(p, ["git", "worktrees", "-n", "1", "--cursor", wcur]) != CURSOR_STALE { return false }
+    // `summary`, `show-stat`, `diff-check`
+    let sum = json_of(p, ["git", "summary", "--json"])?
+    let st = json_of(p, ["git", "show-stat", "HEAD", "--json"])?
+    let dc = json_of(p, ["git", "diff-check", "--json"])?
+    field(sum, "branch") == "main" && count_of(sum, "worktree_count") == 3 && field(st, "oid") == head && flag(dc, "clean")
+}
+
+/// 8. Native MCP parity (`code_check`, `code_search` composition, strict unknown-option rejection & `mode="ast"` honesty).
+fn v270_mcp_parity_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    git_fixture(root)?
+    std.sys.write_text("$root/bad.py", "def broken(:\n  pass\n")?
+    std.sys.write_text("$root/bad.json", "{not json")?
+    std.sys.write_text("$root/good.ts", "export const token = 'HELLO'\n")?
+    std.sys.write_text("$root/skip.ts", "export const token = 'HELLO'\n")?
+    let p = Policy { root: root.clone() }
+    // `code_check` separates scope files & reports findings + unavailable honestly
+    let chk = tool_json(rpc_tool(p, "code_check", r#"{"scope":"dirty"}"#))
+    if count_of(chk, "total") < 2 || chk.get_view("unavailable").is_none() || chk.get_view("coverage").is_none() { return false }
+    // `code_search` full composition: path + exclude_glob + case_sensitive + lang + context_lines + mode
+    let srch = tool_json(rpc_tool(p, "code_search", r#"{"pattern":"hello","path":".","exclude_glob":"skip.ts","case_sensitive":false,"lang":"ts","context_lines":1,"mode":"literal"}"#))
+    if count_of(srch, "returned") != 1 || field(srch, "mode") != "literal" || field(item(srch, "matches", 0), "path") != "good.ts" { return false }
+    // Honest mode rejection (`ast` is NEVER silently treated as `regex`!) + strict unknown-arg rejection
+    let ast_err = rpc_tool(p, "code_search", r#"{"pattern":"hello","mode":"ast"}"#)
+    let conflict = rpc_tool(p, "code_search", r#"{"pattern":"hello","case_sensitive":true,"ignore_case":true}"#)
+    let unknown = rpc_tool(p, "code_outline", r#"{"path":"good.ts","bogus_opt":1}"#)
+    ast_err.contains("\"isError\":true") && ast_err.contains("AST search is not implemented") &&
+        conflict.contains("\"isError\":true") && unknown.contains("unknown argument bogus_opt")
+}
+
+/// 9. `F25` concurrent read fairness, duplicate-read coalescing & retry-after overload.
+fn v270_queue_fairness_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$root/shared.txt", "line1\nline2\n")?
+    let p = Policy { root: root.clone() }
+    let s = scheduler_new(QueueConfig { general_slots: 2, short_read_slots: 4, retry_after_ms: 25 })
+    defer scheduler_close(move s)
+    // Saturate general slots and fire 12 concurrent short reads: all must succeed cleanly via reserved slots + coalescing!
+    s.state.with { mut st => st.general_active = 2 }
+    let ids = [i for i in 0u64..12]
+    let outcomes = std.tasks.par_map(ids) { _ =>
+        let params = std.json.Value.parse_bytes(r#"{"name":"code_read","arguments":{"path":"shared.txt"}}"#) ?? return false
+        let (body, err) = schedule_call(s, p, "code_read", params, "read:shared.txt")
+        !err && body.contains("line1")
+    }
+    let all_reads_ok = for ok in outcomes { if !ok { break false } } else { true }
+    // General search while general slots are full must return structured retry_after_ms immediately!
+    let sp = std.json.Value.parse_bytes(r#"{"name":"code_search","arguments":{"pattern":"line1"}}"#) ?? return false
+    let (ov_body, ov_err) = schedule_call(s, p, "code_search", sp, "")
+    all_reads_ok && ov_err && ov_body.contains("\"retry_after_ms\":25") && ov_body.contains("\"error\":\"overloaded\"")
+}
+
+/// All v2.7.0 torture checks, each in its own isolated folder.
+fn v270_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let at = "$base/v270"
+    [("files_only zero-drop on oversized lines and clipped_lines", v270_files_only_zero_drop_check("$at/zero_drop")?),
+     ("universal cursor pagination, --total first, --no-total and --all-pages", v270_universal_cursor_check("$at/cursors")?),
+     ("single-pass multi-literal search, grouped context and --changed-only", v270_multi_search_check("$at/multi")?),
+     ("unified Blood/Python-shebang/Vitest symbols and batched outlines", v270_symbols_outline_check("$at/symbols")?),
+     ("Markdown heading index, multi-section reads and --around-line", v270_markdown_read_check("$at/markdown")?),
+     ("exact extensionless/dotted paths, sha256 receipt and mcp probe", v270_paths_receipt_probe_check("$at/paths")?),
+     ("structured git worktrees snapshot/stale-page and summary/show-stat/diff-check", v270_git_worktrees_check("$at/worktrees")?),
+     ("native MCP code_check, search composition and strict option rejection", v270_mcp_parity_check("$at/mcp")?),
+     ("F25 concurrent short-read fairness, coalescing and retry_after", v270_queue_fairness_check("$at/queue")?)]
+}
+
+test "v270 files_only zero-drop on oversized lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-zero-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_files_only_zero_drop_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 universal cursor pagination across all commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-cur-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_universal_cursor_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 multi-literal search, grouped context and changed-only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-multi-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_multi_search_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 unified symbols and batched filtered outlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-sym-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_symbols_outline_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 Markdown heading index, multi-section reads and around-line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-md-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_markdown_read_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 exact paths, sha256 receipt and mcp probe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-probe-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_paths_receipt_probe_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 structured git worktrees and bgit 2.7.0 actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-wt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_git_worktrees_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 MCP parity, code_check and strict validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-mcp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_mcp_parity_check(canonical(dir.path())?)?
+    }
+}
+
+test "v270 F25 concurrent short-read fairness and overload diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v270-q-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v270_queue_fairness_check(canonical(dir.path())?)?
+    }
+}

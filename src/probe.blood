@@ -1,0 +1,42 @@
+namespace bcode
+
+// F35: One-call MCP self-check / probe (`bcode mcp --probe` / `bcode probe-mcp`) and one-call tool runner (`bcode call`).
+
+fn probe_mcp(p: Policy, json: bool) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let init = respond(p, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, false)
+    let ping = respond(p, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, false)
+    let list = respond(p, LIST_REQUEST, false)
+    let sched = scheduler_new(QueueConfig {})
+    defer scheduler_close(move sched)
+    let tree_req = try std.json.Value.parse_bytes(r#"{"name":"code_tree","arguments":{"depth":1,"max_entries":5}}"#)
+    let tree_ok = if tree_req is .Ok(tp) {
+        let (tb, terr) = schedule_call(sched, p, "code_tree", tp, "")
+        !terr && valid_json(tb)
+    } else { false }
+    let (completed, _, coalesced, rejected) = scheduler_metrics(sched)
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000
+    let init_ok = valid_json(init) && init.contains("\"serverInfo\"") && init.contains("\"version\":\"$VERSION\"")
+    let ping_ok = valid_json(ping) && ping.contains("\"result\":{}")
+    let list_ok = valid_json(list) && (for name in TOOLS { if !list.contains("\"$name\"") { break false } } else { true })
+    let healthy = init_ok && ping_ok && list_ok && tree_ok && completed == 1 && rejected == 0
+    if !json {
+        let verdict = if healthy { "PASS" } else { "FAIL" }
+        return (healthy, "bcode mcp probe $verdict (v$VERSION, ${TOOLS.len()} tools, tools/list ${list.len() + 1} bytes, ${elapsed_us}us)\n")
+    }
+    let body = "{\"ok\":$healthy,\"version\":${quoted(VERSION)},\"schema_version\":${quoted(SCHEMA_VERSION)},\"protocol_version\":\"2025-06-18\",\"tools_count\":${TOOLS.len()},\"tools_list_bytes\":${list.len() + 1},\"scheduler\":{\"completed\":$completed,\"coalesced\":$coalesced,\"rejected\":$rejected},\"checks\":{\"initialize\":$init_ok,\"ping\":$ping_ok,\"tools_list\":$list_ok,\"code_tree\":$tree_ok},\"elapsed_us\":$elapsed_us}"
+    (healthy, move body)
+}
+
+/// One-call MCP tool invocation from CLI (`bcode call TOOL JSON_ARGS`).
+fn call_mcp_once(p: Policy, tool: str, raw_args: str, json: bool) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let args_val = std.json.Value.parse_bytes(raw_args) ?? fail bgit.bad_args("expected JSON object arguments for bcode call")
+    if !(args_val is .Object { .. }) { fail bgit.bad_args("expected JSON object arguments for bcode call") }
+    let reply = rpc_tool(p, tool, raw_args)
+    let v = std.json.Value.parse_bytes(reply) ?? return (false, reply)
+    let res = v.get("result") ?? return (false, reply)
+    let is_err = flag(res, "isError")
+    if json { return (!is_err, reply) }
+    let text = field(item(res, "content", 0), "text")
+    (!is_err, text)
+}
