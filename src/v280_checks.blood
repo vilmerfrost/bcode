@@ -1051,6 +1051,94 @@ fn v0701_js_expr_brace_and_postfix_check(base: str) -> bool
         let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(sym)},\"context_lines\":0}"))
         if count_of(mcp_v, "total") != 0 || count_of(mcp_v, "returned") != 0 { return false }
     }
+    v0701_js_recheck4_check(base)?
+}
+
+/// Astra QA Re-Check #4: all 5 isolated JS/TS edge cases in both `.js` and `.ts` across saved
+/// snapshot, CLI `--json`, scoped CLI, and MCP `code_callers`, plus controls:
+/// 1. `const q = function() { label: {} /"/; foo() }` (1 caller)
+/// 2. `const q = function() { label: {} /foo()/ }` (0 callers)
+/// 3. `let of = 0; for (let x = of++ / foo() / 2; false; ) {}` (1 caller)
+/// 4. `const q = class extends class {} {} / foo() / 2` (1 caller)
+/// 5. `class C { #return = 0; g(){ this.#return++ / foo() / 2 } }` (1 caller)
+fn v0701_js_recheck4_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v0701_js_recheck4"
+    std.sys.Fs.make_dir_all(root)?
+    let entries: Vec<(str, str)> = [
+        ("rc4_1.js", "export function rc4_1_js() {}\nconst q = function() { label: {} /\"/; rc4_1_js() }\n"),
+        ("rc4_1.ts", "export function rc4_1_ts() {}\nconst q = function() { label: {} /\"/; rc4_1_ts() }\n"),
+        ("rc4_2.js", "export function rc4_2_js() {}\nconst q = function() { label: {} /rc4_2_js()/ }\n"),
+        ("rc4_2.ts", "export function rc4_2_ts() {}\nconst q = function() { label: {} /rc4_2_ts()/ }\n"),
+        ("rc4_3.js", "export function rc4_3_js() {}\nlet of = 0; for (let x = of++ / rc4_3_js() / 2; false; ) {}\n"),
+        ("rc4_3.ts", "export function rc4_3_ts() {}\nlet of = 0; for (let x = of++ / rc4_3_ts() / 2; false; ) {}\n"),
+        ("rc4_4.js", "export function rc4_4_js() {}\nconst q = class extends class {} {} / rc4_4_js() / 2\n"),
+        ("rc4_4.ts", "export function rc4_4_ts() {}\nconst q = class extends class {} {} / rc4_4_ts() / 2\n"),
+        ("rc4_5.js", "export function rc4_5_js() {}\nclass C { #return = 0; g(){ this.#return++ / rc4_5_js() / 2 } }\n"),
+        ("rc4_5.ts", "export function rc4_5_ts() {}\nclass C { #return = 0; g(){ this.#return++ / rc4_5_ts() / 2 } }\n"),
+        // Controls & extra related structural cases:
+        ("ctrl_obj.js", "export function ctrl_obj_foo() {}\nconst obj = { label: {} / ctrl_obj_foo() / 2 }\n"),
+        ("ctrl_ret.js", "export function ctrl_ret_foo() {}\nconst q = function() { return /ctrl_ret_foo()/ }\n"),
+        ("ctrl_ret_obj.js", "export function ctrl_ret_obj_foo() {}\nconst q = function() { return { label: {} / ctrl_ret_obj_foo() / 2 } }\n"),
+        ("ctrl_obj_meth.js", "export function ctrl_obj_meth_foo() {}\nconst obj = { m() { label: {} /\"/; ctrl_obj_meth_foo() } }\n"),
+        ("ctrl_forof_rhs.js", "export function ctrl_forof_rhs_foo() {}\nlet of = 0; for (const x of of++ / ctrl_forof_rhs_foo() / 2) {}\n"),
+        ("ctrl_forof_bind.js", "export function ctrl_forof_bind_foo() {}\nfor (const of of /ctrl_forof_bind_foo()/) {}\n"),
+        ("ctrl_cls_decl.js", "export function ctrl_cls_decl_foo() {}\nclass C extends class {} {} /\"/; ctrl_cls_decl_foo()\n"),
+        ("ctrl_priv_div.ts", "export function ctrl_priv_div_foo() {}\nclass C { #return = 0; g(){ this.#return / ctrl_priv_div_foo() / 2 } }\n"),
+        ("ctrl_priv_if.ts", "export function ctrl_priv_if_foo() {}\nclass C { #if() { return 1 }; g(){ this.#if() / ctrl_priv_if_foo() / 2 } }\n"),
+        ("ctrl_cls_combo.js", "export function ctrl_combo_re() {}\nexport function ctrl_combo_div() {}\nconst q = class { m() { label: {} /ctrl_combo_re()/ } } / ctrl_combo_div() / 2\n"),
+    ]
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_v0701_recheck4" }
+
+    let _ = load_live_index(p)?
+    let snap_dir = cache_index_dir(p)
+    let .Ok(snap) = (try bsafe.index.read_snapshot(snap_dir)) else { return false }
+
+    let expect_one: Vec<(str, str, u64)> = [
+        ("rc4_1_js", "rc4_1.js", 2),
+        ("rc4_1_ts", "rc4_1.ts", 2),
+        ("rc4_3_js", "rc4_3.js", 2),
+        ("rc4_3_ts", "rc4_3.ts", 2),
+        ("rc4_4_js", "rc4_4.js", 2),
+        ("rc4_4_ts", "rc4_4.ts", 2),
+        ("rc4_5_js", "rc4_5.js", 2),
+        ("rc4_5_ts", "rc4_5.ts", 2),
+        ("ctrl_obj_foo", "ctrl_obj.js", 2),
+        ("ctrl_ret_obj_foo", "ctrl_ret_obj.js", 2),
+        ("ctrl_obj_meth_foo", "ctrl_obj_meth.js", 2),
+        ("ctrl_forof_rhs_foo", "ctrl_forof_rhs.js", 2),
+        ("ctrl_cls_decl_foo", "ctrl_cls_decl.js", 2),
+        ("ctrl_priv_div_foo", "ctrl_priv_div.ts", 2),
+        ("ctrl_priv_if_foo", "ctrl_priv_if.ts", 2),
+        ("ctrl_combo_div", "ctrl_cls_combo.js", 3),
+    ]
+    for c in expect_one {
+        let snap_hits: u64 = 0
+        for e in snap.calls {
+            if e.callee_name == c.0 && e.file_path == c.1 && e.line == c.2 { snap_hits += 1 }
+        }
+        if snap_hits != 1 { return false }
+        let cli_v = json_of(p, ["callers", c.0.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 1 || count_of(cli_v, "returned") != 1 { return false }
+        if field(item(cli_v, "callers", 0), "path") != c.1 || count_of(item(cli_v, "callers", 0), "line") != c.2 { return false }
+        let scoped_v = json_of(p, ["callers", c.0.clone(), "-C", "0", "-g", c.1.clone(), "--json"])?
+        if count_of(scoped_v, "total") != 1 || count_of(item(scoped_v, "callers", 0), "line") != c.2 { return false }
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(c.0)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 1 || field(item(mcp_v, "callers", 0), "path") != c.1 ||
+            count_of(item(mcp_v, "callers", 0), "line") != c.2 { return false }
+    }
+    for sym in ["rc4_2_js", "rc4_2_ts", "ctrl_ret_foo", "ctrl_forof_bind_foo", "ctrl_combo_re"] {
+        for e in snap.calls { if e.callee_name == sym { return false } }
+        let cli_v = json_of(p, ["callers", sym.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 0 || count_of(cli_v, "returned") != 0 { return false }
+        let scoped_v = json_of(p, ["callers", sym.clone(), "-C", "0", "-g", "*.js", "-g", "*.ts", "--json"])?
+        if count_of(scoped_v, "total") != 0 || count_of(scoped_v, "returned") != 0 { return false }
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(sym)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 0 || count_of(mcp_v, "returned") != 0 { return false }
+    }
     true
 }
 
@@ -1236,8 +1324,12 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             "export default {} / foo() / 2\n",
             "const q = async function f() {} / foo() / 2\n",
             "const q = class C extends B {} / foo() / 2\n",
+            "const q = class extends class {} {} / foo() / 2\n",
+            "const obj = { label: {} / foo() / 2 }\n",
+            "const q = function() { return /foo()/ }\n",
             "const q = +{}\n/ foo() / 2\n",
             "for (x of /foo()/) {}\n",
+            "for (of of /foo()/) {}\n",
         ]
         for s in clean_cases {
             let b: [u8] = s
@@ -1263,6 +1355,10 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             "function g() {} /\"/; foo()\n",
             "class C {} /\"/; foo()\n",
             "label: {} /\"/; foo()\n",
+            "const q = function() { label: {} /\"/; foo() }\n",
+            "const q = function() { label: {} /foo()/ }\n",
+            "let of = 0; for (let x = of++ / foo() / 2; false; ) {}\n",
+            "class C { #return = 0; g(){ this.#return++ / foo() / 2 } }\n",
             "export default /\"/.test(\"ok\"); foo()\n",
             "const s = `$${/foo()/.test(\"x\")}`\n",
         ]
