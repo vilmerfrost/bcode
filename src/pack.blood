@@ -285,7 +285,7 @@ priv fn is_schema_like_path(path: str, stem: str) -> bool {
 }
 
 /// Seed `pack` from `--route`, `--symbol`, and `--include`/`--must-include` via `bsafe.index`.
-priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap: u64) -> (Vec<str>, Vec<str>, Vec<str>)
+priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap: u64, mut support_hashes: Vec<(str, str)>) -> (Vec<str>, Vec<str>, Vec<str>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
 {
     let seeded_by: Vec<str> = []
@@ -325,7 +325,7 @@ priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap:
             route_specs.push((move method, move rpath, move stem))
         }
         if !clean_syms.is_empty() || !route_specs.is_empty() {
-            seed_pack_index_stream(p, q, glob, clean_syms, route_specs, mut boosts, mut focus)?
+            seed_pack_index_stream(p, q, glob, clean_syms, route_specs, mut boosts, mut focus, mut support_hashes)?
         }
     }
 
@@ -607,13 +607,16 @@ priv fn order_with_reservations(p: Policy, rev: str, move docs: Vec<Doc>, mandat
     (move out, any_clipped)
 }
 
-/// Content-hash tree fingerprint over all candidate and matched files in scope (catches same-size content edits).
-priv fn pack_tree_fp(p: Policy, rev: str, docs: [Doc], scanned_files: [str], scanned_hashes: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
-    let by_path: Map<str, str> = Map.with_capacity(scanned_files.len() + docs.len())
+/// Content-hash tree fingerprint over all candidate, matched, and supporting re-export files in scope.
+priv fn pack_tree_fp(p: Policy, rev: str, docs: [Doc], scanned_files: [str], scanned_hashes: [str], support_hashes: [(str, str)]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let by_path: Map<str, str> = Map.with_capacity(scanned_files.len() + docs.len() + support_hashes.len())
     for i in 0..scanned_files.len() {
         if i < scanned_hashes.len() && scanned_hashes[i] != "" {
             by_path.insert(scanned_files[i].clone(), scanned_hashes[i].clone())
         }
+    }
+    for pair in support_hashes {
+        if !by_path.contains(pair.0) { by_path.insert(pair.0.clone(), pair.1.clone()) }
     }
     let need_hash: Vec<str> = []
     for d in docs {
@@ -665,7 +668,8 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
     }
     let glob = filters(q.globs)?
     glob.scopes = scopes.clone()
-    let (seeded_by, mandatory_order, seed_terms) = apply_pack_seeds(p, q, glob, mut c, cap)?
+    let support_hashes: Vec<(str, str)> = []
+    let (seeded_by, mandatory_order, seed_terms) = apply_pack_seeds(p, q, glob, mut c, cap, mut support_hashes)?
     let recent = activity(p, q.rev) ?? Map.new()
     rank(mut c, recent)
     let req = page_req_sum(
@@ -674,7 +678,7 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
         [q.globs.clone(), scopes.clone(), q.routes.clone(), q.pack_symbols.clone(), q.must_include.clone()],
         []
     )
-    let tree_fp = if q.cursor != "" { pack_tree_fp(p, q.rev, c.docs, scanned_files, scanned_hashes) } else { "" }
+    let tree_fp = if q.cursor != "" { pack_tree_fp(p, q.rev, c.docs, scanned_files, scanned_hashes, support_hashes) } else { "" }
     let pc = decode_page_cursor_tree(q.cursor, req, tree_fp)?
     let (ordered, any_clipped) = order_with_reservations(p, q.rev, std.mem.take(mut c.docs), mandatory_order, seed_terms, cap, q.reserve_tests_pct, q.reserve_docs_pct)
     let total = ordered.len()
@@ -729,7 +733,7 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
     }
     if more && count == 0 { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if more && next_idx > pc.offset {
-        if tree_fp == "" { tree_fp = pack_tree_fp(p, q.rev, ordered, scanned_files, scanned_hashes) }
+        if tree_fp == "" { tree_fp = pack_tree_fp(p, q.rev, ordered, scanned_files, scanned_hashes, support_hashes) }
         encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx })
     } else { "" }
     let clip_hint = if cut && next_tok == "" {

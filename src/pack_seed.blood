@@ -477,6 +477,7 @@ priv fn seed_pack_index_stream(
     route_specs: [(str, str, str)],
     mut boosts: Map<str, f64>,
     mut focus: Map<str, u64>,
+    mut support_hashes: Vec<(str, str)>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let sym_qs = [make_sym_query(s) for s in clean_syms]
     let route_qs = [PackRouteQuery { method: r.0.clone(), low_route: bcode.util.lower(r.1), stem: r.2.clone() } for r in route_specs]
@@ -497,17 +498,21 @@ priv fn seed_pack_index_stream(
         hits = collect_seed_hits_revision(mut r, root, paths, sym_qs, route_qs, mut reexports)
     }
 
+    let scoped_paths: Set<str> = Set.new()
     let all_paths: Set<str> = Set.new()
-    for path in paths { let _ = all_paths.insert(path.clone()) }
-    if q.rev == "" && (!q.paths.is_empty() || !q.globs.is_empty()) && !sym_qs.is_empty() {
-        collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports)
+    for path in paths {
+        let _ = scoped_paths.insert(path.clone())
+        let _ = all_paths.insert(path.clone())
+    }
+    if q.rev == "" && (!glob.scopes.is_empty() || !q.paths.is_empty() || !q.globs.is_empty()) && !sym_qs.is_empty() {
+        collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports, mut support_hashes)
     }
     let barrel_exports: Map<str, Vec<(str, str)>> = Map.new()
     if !reexports.is_empty() && !sym_qs.is_empty() {
         for sq in sym_qs {
             let expanded = expand_js_reexports(reexports, all_paths, sq.clean, sq.sym_last, sq.whole)
             for bk in expanded.keys_view() {
-                add_boost(mut boosts, mut focus, bk, 35.0, 1)
+                if scoped_paths.contains(bk) { add_boost(mut boosts, mut focus, bk, 35.0, 1) }
                 if expanded.get_view_str(bk) is .Some(entries) {
                     for ent in entries { add_barrel_export(mut barrel_exports, bk, ent.0, ent.1) }
                 }

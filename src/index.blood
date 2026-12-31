@@ -853,10 +853,11 @@ priv fn resolve_reexport_callers_checkout(
     sym_last: [u8],
     whole: bool,
     mut calls: Vec<bsafe.index.CallEdge>,
+    mut support_hashes: Vec<(str, str)>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
     let all_paths: Set<str> = Set.new()
     for path in paths { let _ = all_paths.insert(path.clone()) }
-    if is_scoped { collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports) }
+    if is_scoped { collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports, mut support_hashes) }
     if reexports.is_empty() { return }
     let sym_last_str = std.text.from_utf8_lossy(sym_last)
     let barrel_exports = expand_js_reexports(reexports, all_paths, sym, sym_last_str, whole)
@@ -1041,9 +1042,14 @@ priv fn scan_callers_batched(
         }
         base += n
     }
-    resolve_reexport_callers_checkout(p, paths, is_scoped, mut reexports, sym, sym_last, whole, mut calls)
+    let support_hashes: Vec<(str, str)> = []
+    resolve_reexport_callers_checkout(p, paths, is_scoped, mut reexports, sym, sym_last, whole, mut calls, mut support_hashes)
     defs.sort_by(order_sym_entries)
     let checked = hash_pairs.len()
+    if !support_hashes.is_empty() {
+        for pair in move support_hashes { hash_pairs.push(move pair) }
+        hash_pairs.sort_by { a, b => a.0.cmp(b.0) }
+    }
     let tree_fp = tree_fingerprint_hashes(hash_pairs)
     CallersScan { defs, calls, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
 }
@@ -1152,7 +1158,8 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
         for e in move snap_calls {
             if unchanged.contains(e.file_path) && call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
         }
-        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls)
+        let no_support: Vec<(str, str)> = []
+        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls, mut no_support)
         defs.sort_by(order_sym_entries)
         let checked = hash_pairs.len()
         let tree_fp = tree_fingerprint_hashes(hash_pairs)
@@ -1193,7 +1200,8 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
         for e in move snap_calls {
             if call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
         }
-        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls)
+        let no_support: Vec<(str, str)> = []
+        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls, mut no_support)
         defs.sort_by(order_sym_entries)
         let checked = hash_pairs.len()
         let tree_fp = tree_fingerprint_hashes(hash_pairs)

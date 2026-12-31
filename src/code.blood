@@ -77,6 +77,15 @@ pub fn clean(raw: [u8]) -> std.bytes.Bytes {
     out
 }
 
+/// Like `clean`, stripping a leading UTF-8 BOM and normalizing invalid UTF-8 while preserving bare `\r` line breaks.
+pub fn clean_keep_cr(raw: [u8]) -> std.bytes.Bytes {
+    let from: u64 = if bcode.util.at(raw, 0, "\u{FEFF}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    let body = raw[from..]
+    if body.is_valid_utf8() { out.push_bytes(body) } else { out.push_str(std.text.from_utf8_lossy(body)) }
+    out
+}
+
 // ---- how the index keeps them -----------------------------------------------------------------------------------
 
 fn put_num(mut out: std.bytes.Bytes, n: u64) {

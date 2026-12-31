@@ -248,8 +248,8 @@ fn blood_outline(text: str) -> Vec<bcode.code.Sym> {
 
 fn parse_symbols(lang: str, data: str) -> Vec<bcode.code.Sym> {
     if lang == "text" { return [] }
+    if lang == "python" { return bcode.py.outline(bcode.code.clean_keep_cr(data)).syms }
     let src = bcode.code.clean(data)
-    if lang == "python" { return bcode.py.outline(src).syms }
     if lang == "vue" { return bcode.vue.outline(src).syms }
     if lang == "typescript" || lang == "javascript" || lang == "tsx" { return bcode.js.outline(src, lang).syms }
     if lang == "blood" { return blood_outline(bcode.util.text(src)) }
@@ -284,7 +284,7 @@ fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
 
 fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
     if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
-    let key = "v9-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let key = "v10-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
     let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
     if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
     cache_miss(p, key, lang, data)

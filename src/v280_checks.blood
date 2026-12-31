@@ -2897,6 +2897,177 @@ fn v0701_stress12_regressions_check(base: str) -> bool
         count_of(r_u, "total") == 4 && count_of(r_q, "total") == 4 &&
             r_q_enc.contains("\"path\":\"use.py\"") && r_q_enc.contains("\"line\":2") &&
             pk_c.contains("lib.py:") && pk_c.contains("use.py:") && !pk_c.contains("shadow_only.py")
+    } && v0701_stress13_regressions_check("$base/s13")?
+}
+
+/// Cold Stress #13 regressions (all 5 findings across CLI and live stdio MCP):
+/// 1. Scoped `pack --symbol deliver --path use.ts` and `-g '!b.ts'` resolve aliases through `b.ts`
+///    but NEVER emit excluded `b.ts` (CLI + MCP `code_pack`).
+/// 2. Scoped `callers deliver use.ts -m 1` cursor invalidates with `cursor_stale_tree` (exit 2 / MCP `isError:true`)
+///    when supporting re-export file `b.ts` is edited.
+/// 3. Python `TabError` (mixed tab/space indentation on line 3) and UTF-8 BOM + `coding: utf8` (exit 1).
+/// 4. Bare `\r` (classic Mac CR) line counting (`lines.py` error on line 2) and PEP 263 2-line scan (`cookie.py` line 3 exit 0).
+/// 5. Non-Git automatic discovery includes `.pyi` stubs (`a.pyi` syntax error exits 1 without explicit path).
+fn v0701_stress13_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1 & 2. Scoped pack exclusion + scoped callers stale-cursor invalidation on supporting re-export edits.
+    let ts_dir = "$base/scoped_reexp"
+    std.sys.Fs.make_dir_all(ts_dir)?
+    bsafe.fixture.write_fixture_tree(ts_dir, [
+        ("api.ts", "export function deliver() { return 1 }\nexport function another() { return 2 }\n"),
+        ("b.ts", "export { deliver as ship } from './api'\n"),
+        ("use.ts", "import { ship } from './b'\nship()\nship()\n"),
+    ])?
+    let p_ts = Policy { root: ts_dir.clone(), index_cache: "$base/idx_s13_ts" }
+
+    // 1a. CLI scoped `pack` with `--path use.ts` and `-g '!b.ts'` must never emit `b.ts`.
+    let pk_path = field(json_of(p_ts, ["pack", "--symbol", "deliver", "--path", "use.ts", "--max-tokens", "8000", "--json"])?, "content")
+    if !pk_path.contains("use.ts:") || pk_path.contains("b.ts:") || pk_path.contains("api.ts:") { return false }
+    let pk_neg = field(json_of(p_ts, ["pack", "--symbol", "deliver", "-g", "!b.ts", "--max-tokens", "8000", "--json"])?, "content")
+    if !pk_neg.contains("use.ts:") || !pk_neg.contains("api.ts:") || pk_neg.contains("b.ts:") { return false }
+
+    // 1b. Live stdio MCP `code_pack` with `paths:["use.ts"]` and `glob:"!b.ts"` must never emit `b.ts`.
+    let mcp_pk_req = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"deliver","paths":["use.ts"],"max_tokens":8000}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"deliver","glob":"!b.ts","max_tokens":8000}}}"#,
+    ], "\n")
+    let mcp_pk_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_pk_req\n")
+        let code = run_counted(["mcp", "--repo", ts_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 2 { return false }
+        let c0 = field(tool_json(replies[0]), "content")
+        let c1 = field(tool_json(replies[1]), "content")
+        c0.contains("use.ts:") && !c0.contains("b.ts:") && !c0.contains("api.ts:") &&
+            c1.contains("use.ts:") && c1.contains("api.ts:") && !c1.contains("b.ts:")
+    }
+    if !mcp_pk_ok { return false }
+
+    // 2a. CLI scoped `callers deliver use.ts -m 1`: valid page 2 before edit, `cursor_stale_tree` (exit 2) after editing `b.ts`.
+    let cal_p1 = json_of(p_ts, ["callers", "deliver", "use.ts", "-m", "1", "-C", "0", "--json"])?
+    let cal_cur = field(cal_p1, "next_cursor")
+    if count_of(cal_p1, "total") != 2 || count_of(cal_p1, "returned") != 1 || cal_cur == "" { return false }
+    let cal_p2 = json_of(p_ts, ["callers", "deliver", "use.ts", "-m", "1", "-C", "0", "--cursor", cal_cur.clone(), "--json"])?
+    if count_of(cal_p2, "returned") != 1 || field(cal_p2, "next_cursor") != "" { return false }
+    std.sys.write_text("$ts_dir/b.ts", "export { another as ship } from './api'\n")?
+    let stale_cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code = run_counted(["callers", "deliver", "use.ts", "-m", "1", "-C", "0", "--cursor", cal_cur.clone(), "--repo", ts_dir.clone(), "--json"], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        code == 2 && out.contains("\"code\":\"cursor_stale_tree\"")
+    }
+    if !stale_cli_ok { return false }
+
+    // 2b. Live stdio MCP `code_callers` cursor invalidation when `b.ts` changes.
+    std.sys.write_text("$ts_dir/b.ts", "export { deliver as ship } from './api'\n")?
+    let mcp_cal_p1 = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"deliver","path":"use.ts","limit":1,"context_lines":0}}}"#
+        std.sys.Stdio.Capture.feed_text("$req1\n")
+        if run_counted(["mcp", "--repo", ts_dir.clone()], bytes) != 0 { return false }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        field(tool_json(out.trim().clone()), "next_cursor")
+    }
+    if mcp_cal_p1 == "" { return false }
+    std.sys.write_text("$ts_dir/b.ts", "export { another as ship } from './api'\n")?
+    let mcp_stale_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"code_callers\",\"arguments\":{\"symbol\":\"deliver\",\"path\":\"use.ts\",\"limit\":1,\"context_lines\":0,\"cursor\":${quoted(mcp_cal_p1)}}}}\n"
+    let stale_mcp_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text(mcp_stale_req)
+        let code = run_counted(["mcp", "--repo", ts_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        code == 0 && out.contains("\"isError\":true") && out.contains("stale snapshot") && out.contains("changed")
+    }
+    if !stale_mcp_ok { return false }
+
+    // 3, 4 & 5. Python TabError, UTF-8 BOM + `utf8`, bare CR line counting & PEP 263, and non-Git `.pyi` auto-discovery.
+    let d_mixed = "$base/py_mixed"
+    let d_bom = "$base/py_bom_utf8"
+    let d_bom_ok = "$base/py_bom_ok"
+    let d_cr_err = "$base/py_cr_err"
+    let d_cr_cookie = "$base/py_cr_cookie"
+    let d_pyi = "$base/py_stub"
+    for d in [d_mixed.clone(), d_bom.clone(), d_bom_ok.clone(), d_cr_err.clone(), d_cr_cookie.clone(), d_pyi.clone()] {
+        std.sys.Fs.make_dir_all(d)?
+    }
+    std.sys.write_text("$d_mixed/mixed.py", "if True:\n\tpass\n        pass\n")?
+    let bom_bad = std.bytes.Bytes.new()
+    bom_bad.push_byte(0xefu8); bom_bad.push_byte(0xbbu8); bom_bad.push_byte(0xbfu8)
+    bom_bad.push_str("# coding: utf8\nx=1\n")
+    std.sys.Fs.write("$d_bom/bom.py", bom_bad.view_of().to_vec())?
+    let bom_good = std.bytes.Bytes.new()
+    bom_good.push_byte(0xefu8); bom_good.push_byte(0xbbu8); bom_good.push_byte(0xbfu8)
+    bom_good.push_str("# coding: utf-8\nx=1\n")
+    std.sys.Fs.write("$d_bom_ok/bom_ok.py", bom_good.view_of().to_vec())?
+    std.sys.write_text("$d_cr_err/lines.py", "x=1\ry=]\r")?
+    std.sys.write_text("$d_cr_cookie/cookie.py", "# note\rx=1\r# coding: invalid\r")?
+    std.sys.write_text("$d_pyi/a.pyi", "n: int = ]\n")?
+
+    let py_cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_mix = run_counted(["check", "--repo", d_mixed.clone(), "--json"], bytes)
+        let o_mix = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_bom = run_counted(["check", "--repo", d_bom.clone(), "--json"], bytes)
+        let o_bom = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_bom_ok = run_counted(["check", "--repo", d_bom_ok.clone(), "--json"], bytes)
+        let o_bom_ok = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_cr_err = run_counted(["check", "--repo", d_cr_err.clone(), "--json"], bytes)
+        let o_cr_err = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_cr_ok = run_counted(["check", "--repo", d_cr_cookie.clone(), "--json"], bytes)
+        let o_cr_ok = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c_pyi = run_counted(["check", "--repo", d_pyi.clone(), "--json"], bytes)
+        let o_pyi = std.sys.Stdio.Capture.stdout_text() ?? ""
+        c_mix == 1 && o_mix.contains("\"rule\":\"python/syntax\"") && o_mix.contains("\"line\":3") && o_mix.contains("TabError") &&
+        c_bom == 1 && o_bom.contains("\"rule\":\"python/encoding\"") && o_bom.contains("\"line\":1") &&
+        c_bom_ok == 0 && o_bom_ok.contains("\"total\":0") &&
+        c_cr_err == 1 && o_cr_err.contains("\"rule\":\"python/syntax\"") && o_cr_err.contains("\"line\":2") &&
+        c_cr_ok == 0 && o_cr_ok.contains("\"total\":0") &&
+        c_pyi == 1 && o_pyi.contains("\"file\":\"a.pyi\"") && o_pyi.contains("\"rule\":\"python/syntax\"") && o_pyi.contains("\"line\":1")
+    }
+    if !py_cli_ok { return false }
+
+    // Live stdio MCP `code_check` verification for TabError, CR line 2, CR line 3 cookie, BOM+utf8, and non-Git `.pyi`.
+    let mcp_checks: Vec<(str, str)> = [
+        (d_mixed, "\"line\":3"),
+        (d_bom, "\"rule\":\"python/encoding\""),
+        (d_cr_err, "\"line\":2"),
+        (d_cr_cookie, "\"total\":0"),
+        (d_pyi, "\"file\":\"a.pyi\""),
+    ]
+    provide { std.sys.Stdio.Capture } {
+        for pair in mcp_checks {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let chk_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_check","arguments":{}}}"#
+            std.sys.Stdio.Capture.feed_text("$chk_req\n")
+            if run_counted(["mcp", "--repo", pair.0.clone()], bytes) != 0 { return false }
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let enc = std.json.encode(tool_json(out.trim().clone()))
+            if !enc.contains(pair.1) { return false }
+        }
+        true
     }
 }
 
@@ -3249,6 +3420,14 @@ test "v0701 Stress #12: spaced Blood host-boundary, TS/JS renamed re-exports, Py
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s12-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress12_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #13: scoped pack exclusion, scoped callers stale re-export cursor, Python TabError/BOM/CR and non-Git .pyi" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s13-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress13_regressions_check(canonical(dir.path())?)?
     }
 }
 

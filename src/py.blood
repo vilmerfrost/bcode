@@ -4,9 +4,29 @@ namespace bcode.py
 // are not checked. Broken brackets, strings or indents give an error line, as `ast.parse` would.
 
 @derive(Copy)
-pub struct Broken { pub line: u64 }
+pub struct Broken { pub line: u64, pub tab_err: bool = false }
 
 struct Lexer { at: u64, line: u64, toks: Vec<bcode.code.Tok> }
+
+fn nl_step(src: [u8], at: u64) -> u64 {
+    if src[at] == '\r' && at + 1 < src.len() && src[at + 1] == '\n' { 2 } else { 1 }
+}
+
+fn py_line_count(src: [u8]) -> u64 {
+    let n = src.len()
+    let i: u64 = if bcode.util.at(src, 0, "\u{FEFF}") { 3 } else { 0 }
+    if i >= n { return 0 }
+    let lines: u64 = 0
+    while i < n {
+        if src[i] == '\r' || src[i] == '\n' {
+            lines += 1
+            i += nl_step(src, i)
+        } else {
+            i += 1
+        }
+    }
+    if src[n - 1] == '\n' || src[n - 1] == '\r' { lines } else { lines + 1 }
+}
 
 /// Skip one string whose opening quote is at `x.at`; `f` when expressions in braces count.
 fn skip_string(src: [u8], mut x: Lexer, f: bool) fails { Broken } {
@@ -19,10 +39,12 @@ fn skip_string(src: [u8], mut x: Lexer, f: bool) fails { Broken } {
         if x.at >= n { fail Broken { line: first } }
         let c = src[x.at]
         if c == '\\' {
-            if x.at + 1 < n && src[x.at + 1] == '\n' { x.line += 1 }
-            // A CR LF pair after a backslash is one line end.
-            else if x.at + 2 < n && src[x.at + 1] == '\r' && src[x.at + 2] == '\n' { x.line += 1; x.at += 1 }
-            x.at += 2
+            if x.at + 1 < n && (src[x.at + 1] == '\n' || src[x.at + 1] == '\r') {
+                x.line += 1
+                x.at += 1 + nl_step(src, x.at + 1)
+            } else {
+                x.at += 2
+            }
             continue
         }
         if c == q {
@@ -31,10 +53,10 @@ fn skip_string(src: [u8], mut x: Lexer, f: bool) fails { Broken } {
             x.at += 1
             continue
         }
-        if c == '\n' {
+        if c == '\n' || c == '\r' {
             if !triple { fail Broken { line: first } }
             x.line += 1
-            x.at += 1
+            x.at += nl_step(src, x.at)
             continue
         }
         if f && c == '{' {
@@ -55,7 +77,7 @@ fn skip_field(src: [u8], mut x: Lexer, triple: bool, first: u64) fails { Broken 
     loop {
         if x.at >= n { fail Broken { line: first } }
         let c = src[x.at]
-        if c == '\n' { x.line += 1; x.at += 1; continue }
+        if c == '\n' || c == '\r' { x.line += 1; x.at += nl_step(src, x.at); continue }
         if spec {
             if c == '{' { x.at += 1; skip_field(src, mut x, triple, first)?; continue }
             if c == '}' { x.at += 1; return }
@@ -69,7 +91,7 @@ fn skip_field(src: [u8], mut x: Lexer, triple: bool, first: u64) fails { Broken 
             if depth == 0 { x.at += 1; return }
             depth -= 1
         } else if c == ':' && depth == 0 { spec = true }
-        else if c == '#' { while x.at < n && src[x.at] != '\n' { x.at += 1 }; continue }
+        else if c == '#' { while x.at < n && src[x.at] != '\n' && src[x.at] != '\r' { x.at += 1 }; continue }
         x.at += 1
     }
 }
@@ -79,51 +101,76 @@ fn push(mut x: Lexer, kind: u8, c: u8, at: u64, line: u64) {
 }
 
 pub fn lex(src: [u8]) -> Vec<bcode.code.Tok> fails { Broken } {
-    let x = Lexer { at: 0, line: 1, toks: Vec.with_capacity(src.len() / 5 + 8) }
+    let start_at: u64 = if bcode.util.at(src, 0, "\u{FEFF}") { 3 } else { 0 }
+    let x = Lexer { at: start_at, line: 1, toks: Vec.with_capacity(src.len() / 5 + 8) }
     let n = src.len()
     let open: Vec<u32> = []
     let fresh = true
     let indents: Vec<u64> = [0]
+    let alt_indents: Vec<u64> = [0]
     let opens = false
     while x.at < n {
         if fresh {
-            // The indent of a line that may start a logical line.
+            // The indent of a line that may start a logical line (CPython TABSIZE=8 + ALTTABSIZE=1).
             let col: u64 = 0
+            let alt: u64 = 0
             while x.at < n {
                 let c = src[x.at]
-                if c == ' ' { col += 1 } else if c == '\t' { col = (col / 8 + 1) * 8 } else if c == 12 { col = 0 } else { break }
+                if c == ' ' { col += 1; alt += 1 }
+                else if c == '\t' { col = (col / 8 + 1) * 8; alt += 1 }
+                else if c == 12 { col = 0; alt = 0 }
+                else { break }
                 x.at += 1
             }
             if x.at >= n { break }
             let c = src[x.at]
-            if c == '\n' { x.line += 1; x.at += 1; continue }
-            if c == '\r' { x.at += 1; continue }
-            if c == '#' { while x.at < n && src[x.at] != '\n' { x.at += 1 }; continue }
-            if c == '\\' && x.at + 1 < n && src[x.at + 1] == '\n' { x.line += 1; x.at += 2; continue }
+            if c == '\n' || c == '\r' { x.line += 1; x.at += nl_step(src, x.at); continue }
+            if c == '#' { while x.at < n && src[x.at] != '\n' && src[x.at] != '\r' { x.at += 1 }; continue }
+            if c == '\\' && x.at + 1 < n && (src[x.at + 1] == '\n' || src[x.at + 1] == '\r') {
+                x.line += 1
+                x.at += 1 + nl_step(src, x.at + 1)
+                continue
+            }
             let now = indents[indents.len() - 1]
+            let alt_now = alt_indents[alt_indents.len() - 1]
             if opens && col <= now { fail Broken { line: x.line } }
-            if col > now { if !opens { fail Broken { line: x.line } }; indents.push(col) }
-            while col < indents[indents.len() - 1] { indents.truncate(indents.len() - 1) }
-            if col != indents[indents.len() - 1] { fail Broken { line: x.line } }
+            if col > now {
+                if !opens { fail Broken { line: x.line } }
+                if alt <= alt_now { fail Broken { line: x.line, tab_err: true } }
+                indents.push(col)
+                alt_indents.push(alt)
+            } else if col == now {
+                if alt != alt_now { fail Broken { line: x.line, tab_err: true } }
+            } else {
+                while col < indents[indents.len() - 1] {
+                    indents.truncate(indents.len() - 1)
+                    alt_indents.truncate(alt_indents.len() - 1)
+                }
+                if col != indents[indents.len() - 1] { fail Broken { line: x.line } }
+                if alt != alt_indents[alt_indents.len() - 1] { fail Broken { line: x.line, tab_err: true } }
+            }
             fresh = false
             x.toks.push(bcode.code.Tok { kind: bcode.code.LINE, c: 0, at: x.at.to_u32(), to: x.at.to_u32(), line: x.line.to_u32(), last: x.line.to_u32(), mate: col.to_u32() })
             opens = false
         }
         let c = src[x.at]
-        if c == ' ' || c == '\t' || c == 12 || c == '\r' { x.at += 1; continue }
-        if c == '\n' {
+        if c == ' ' || c == '\t' || c == 12 { x.at += 1; continue }
+        if c == '\n' || c == '\r' {
             if open.len() == 0 {
                 push(mut x, bcode.code.END, 0, x.at, x.line)
                 fresh = true
             }
             x.line += 1
-            x.at += 1
+            x.at += nl_step(src, x.at)
             continue
         }
-        if c == '#' { while x.at < n && src[x.at] != '\n' { x.at += 1 }; continue }
+        if c == '#' { while x.at < n && src[x.at] != '\n' && src[x.at] != '\r' { x.at += 1 }; continue }
         if c == '\\' {
-            if x.at + 1 < n && src[x.at + 1] == '\n' { x.line += 1; x.at += 2; continue }
-            if x.at + 2 < n && src[x.at + 1] == '\r' && src[x.at + 2] == '\n' { x.line += 1; x.at += 3; continue }
+            if x.at + 1 < n && (src[x.at + 1] == '\n' || src[x.at + 1] == '\r') {
+                x.line += 1
+                x.at += 1 + nl_step(src, x.at + 1)
+                continue
+            }
             fail Broken { line: x.line }
         }
         let at = x.at
@@ -273,11 +320,12 @@ pub fn imports(src: [u8], t: [bcode.code.Tok]) -> Vec<bcode.code.Import> {
 /// Recover declarations line by line when tokenization fails.
 fn rough(src: [u8]) -> Vec<bcode.code.Sym> {
     let out: Vec<bcode.code.Sym> = []
-    let at: u64 = 0
+    let at: u64 = if bcode.util.at(src, 0, "\u{FEFF}") { 3 } else { 0 }
     let line: u64 = 0
     while at < src.len() {
         line += 1
-        let end = std.bytes.find_byte(src, at, src.len(), '\n')
+        let end = at
+        while end < src.len() && src[end] != '\n' && src[end] != '\r' { end += 1 }
         let i = at
         while i < end && bcode.util.is_space(src[i]) { i += 1 }
         let kind: str = ""
@@ -292,20 +340,28 @@ fn rough(src: [u8]) -> Vec<bcode.code.Sym> {
             while i < end && bcode.util.is_word(src[i]) { i += 1 }
             if i > from { out.push(bcode.code.Sym { kind, name: bcode.util.text(src[from..i]), start: line, end: line, parent: "" }) }
         }
-        at = end + 1
+        if end >= src.len() { break }
+        at = end + nl_step(src, end)
     }
     out
 }
 
 pub fn outline(src: [u8]) -> bcode.code.Parsed {
-    let total = bcode.code.line_count(src)
+    let total = py_line_count(src)
     try {
         let t = lex(src)?
         let syms: Vec<bcode.code.Sym> = []
         if t.len() > 0 { let _ = block(src, t, 0, 0, "", mut syms) }
         bcode.code.Parsed { language: "python", engine: "blood-tokens", note: "", total, syms, imports: imports(src, t) }
     } catch {
-        Broken { line } => bcode.code.Parsed { language: "python", engine: "regex", note: "Python parse failed at line $line; partial outline", total, syms: rough(src), imports: [] }
+        Broken { line, tab_err } => {
+            let note = if tab_err {
+                "Python TabError (inconsistent use of tabs and spaces in indentation) at line $line; partial outline"
+            } else {
+                "Python parse failed at line $line; partial outline"
+            }
+            bcode.code.Parsed { language: "python", engine: "regex", note, total, syms: rough(src), imports: [] }
+        }
     }
 }
 
@@ -329,4 +385,32 @@ test "broken python" {
     }
     let p = outline("def ok():\n    pass\nclass C(:\n    async def m(): pass\n")
     assert show(p) == "function ok 1-1;class C 3-3;function m 4-4;" && p.note == "Python parse failed at line 3; partial outline"
+}
+
+test "python TabError and bare CR line counting" {
+    // Mixed tab/space indentation at same level, deeper level, and dedent must raise TabError on the offending line.
+    let mixed = outline("if True:\n\tpass\n        pass\n")
+    assert mixed.note.contains("TabError") && mixed.note.contains("line 3")
+    let rev_mixed = outline("if True:\n        pass\n\tpass\n")
+    assert rev_mixed.note.contains("TabError") && rev_mixed.note.contains("line 3")
+    let four_then_tab = outline("if True:\n    if True:\n\tpass\n")
+    assert four_then_tab.note.contains("TabError") && four_then_tab.note.contains("line 3")
+    let dedent_tab = outline("if True:\n\tif True:\n\t\tpass\n        pass\n")
+    assert dedent_tab.note.contains("TabError") && dedent_tab.note.contains("line 4")
+
+    // Valid CPython indentations (including tab-only, nested tab+spaces, blank/comment lines with tabs).
+    assert outline("if True:\n\tif True:\n\t    pass\n").note == ""
+    assert outline("if True:\n    pass\n\t# comment\n\t\n    pass\n").note == ""
+
+    // Classic Mac bare CR (`\r`) line counting and syntax error reporting.
+    let cr_err = outline("x=1\ry=]\r")
+    assert cr_err.total == 2 && cr_err.note == "Python parse failed at line 2; partial outline"
+    let cr_ok = outline("# note\rx=1\r# coding: invalid\r")
+    assert cr_ok.total == 3 && cr_ok.note == ""
+    let cr_cont = outline("x = 1 + \\\r2\ry = ]\r")
+    assert cr_cont.total == 3 && cr_cont.note == "Python parse failed at line 3; partial outline"
+    let cr_str = outline("s = \"abc\rdef\"\n")
+    assert cr_str.note == "Python parse failed at line 1; partial outline"
+    let cr_triple = outline("s = \"\"\"a\rb\"\"\"\ry=]\r")
+    assert cr_triple.total == 3 && cr_triple.note == "Python parse failed at line 3; partial outline"
 }

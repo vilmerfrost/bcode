@@ -250,13 +250,27 @@ priv fn classify_pep263_name(norm: str) -> Pep263Kind {
     .Unknown
 }
 
+/// True when `raw` normalizes to `"utf-8"` under CPython's `get_normal_name` (required when a UTF-8 BOM is present).
+/// CPython maps ASCII uppercase to lowercase and `_` to `-` without collapsing punctuation, then accepts `"utf-8"` or `"utf-8-*"`.
+priv fn is_cpython_bom_utf8_name(raw: [u8]) -> bool {
+    if raw.len() < 5 { return false }
+    if bcode.util.low(raw[0]) != 'u' || bcode.util.low(raw[1]) != 't' || bcode.util.low(raw[2]) != 'f' ||
+        (raw[3] != '-' && raw[3] != '_') || raw[4] != '8'
+    {
+        return false
+    }
+    if raw.len() == 5 { return true }
+    raw[5] == '-' || raw[5] == '_'
+}
+
 /// Extract the first PEP 263 coding declaration (`coding[:=]\s*[-\w.]+`) on lines 1–2 (skipping a leading UTF-8 BOM).
+/// Treats `\r\n`, `\n`, and bare `\r` as line terminators to match Python's universal newlines.
 priv fn pep263_declared(data: [u8]) -> Option<(str, u64)> {
     let pos: u64 = if has_utf8_bom(data) { 3 } else { 0 }
     for line_idx in 0u64..2 {
         if pos >= data.len() { break }
-        let nl = std.bytes.find_byte(data, pos, data.len(), '\n')
-        let end = if nl > pos && data[nl - 1] == '\r' { nl - 1 } else { nl }
+        let end = pos
+        while end < data.len() && data[end] != '\n' && data[end] != '\r' { end += 1 }
         let i = pos
         while i < end && (data[i] == ' ' || data[i] == '\t' || data[i] == 12) { i += 1 }
         if i < end {
@@ -281,8 +295,8 @@ priv fn pep263_declared(data: [u8]) -> Option<(str, u64)> {
                 scan = hit + 6
             }
         }
-        if nl >= data.len() { break }
-        pos = nl + 1
+        if end >= data.len() { break }
+        pos = if data[end] == '\r' && end + 1 < data.len() && data[end + 1] == '\n' { end + 2 } else { end + 1 }
     }
     .None
 }
@@ -296,8 +310,8 @@ priv fn classify_check_bytes(path: str, data: [u8], max: u64) -> ScopedRead {
             let raw_name = decl.0
             let decl_line = decl.1
             let kind = classify_pep263_name(normalize_pep263_name(raw_name))
-            if bom && kind != .Utf8 {
-                return .EncodingError { line: decl_line, message: "UTF-8 BOM conflicts with declared encoding '$raw_name'" }
+            if bom && (kind != .Utf8 || !is_cpython_bom_utf8_name(raw_name)) {
+                return .EncodingError { line: decl_line, message: "encoding problem: $raw_name with BOM" }
             }
             match kind {
                 .Utf8 => {}
@@ -731,7 +745,7 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
             stats.scanned += 1
             let lang = language_of(path, data)
             if lang == "python" {
-                let parsed = bcode.py.outline(bcode.code.clean(data))
+                let parsed = bcode.py.outline(bcode.code.clean_keep_cr(data))
                 if parsed.note != "" {
                     let err_line = extract_python_error_line(parsed.note)
                     out.push(CheckFinding { file: path.clone(), line: err_line, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
@@ -782,7 +796,7 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
 
 priv fn is_checkable_ext(path: str) -> bool {
     let e = bcode.util.lower(bcode.util.ext(path))
-    e == ".blood" || e == ".py" || e == ".json"
+    e == ".blood" || e == ".py" || e == ".pyi" || e == ".json"
 }
 
 /// Scope-aware `code_check` returning findings separated by committed/staged/dirty state, plus honest coverage.
@@ -1068,7 +1082,33 @@ test "blood/host-boundary ignores comments and strings while flagging real libra
     assert spaced_ok_findings.is_empty()
 
     assert extract_python_error_line("Python parse failed at line 3; partial outline") == 3
+    assert extract_python_error_line("Python TabError (inconsistent use of tabs and spaces in indentation) at line 3; partial outline") == 3
     assert extract_python_error_line("Python parse failed at line 42") == 42
     assert extract_python_error_line("syntax error with no number") == 1
     assert extract_python_error_line("line 0 invalid") == 1
+
+    // CPython 3.12 UTF-8 BOM + coding cookie parity (`utf-8`, `utf_8`, `utf-8-sig` allowed; `utf8`, `u8`, `cp65001` rejected).
+    for ok_bom in ["utf-8", "UTF-8", "utf_8", "utf-8-sig", "utf_8_sig"] {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(0xefu8); buf.push_byte(0xbbu8); buf.push_byte(0xbfu8)
+        buf.push_str("# coding: $ok_bom\nx = 1\n")
+        assert classify_check_bytes("bom.py", buf.view_of(), MAX_FILE) is .Text { .. }
+    }
+    for bad_bom in ["utf8", "UTF8", "utf8-sig", "u8", "cp65001", "utf--8", "latin-1"] {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(0xefu8); buf.push_byte(0xbbu8); buf.push_byte(0xbfu8)
+        buf.push_str("# coding: $bad_bom\nx = 1\n")
+        assert classify_check_bytes("bom.py", buf.view_of(), MAX_FILE) is .EncodingError { line: 1, .. }
+    }
+    // Without a BOM, `# coding: utf8` is accepted.
+    assert classify_check_bytes("nobom.py", "# coding: utf8\nx = 1\n", MAX_FILE) is .Text { .. }
+
+    // Bare `\r` PEP 263 two-line header scanning: line 3 cookie is ignored, line 2 cookie is enforced.
+    assert pep263_declared("# note\rx=1\r# coding: invalid\r") is .None
+    assert classify_check_bytes("cookie.py", "# note\rx=1\r# coding: invalid\r", MAX_FILE) is .Text { .. }
+    assert pep263_declared("# note\r# coding: invalid\rx=1\r") is .Some(_)
+    assert classify_check_bytes("cookie2.py", "# note\r# coding: invalid\rx=1\r", MAX_FILE) is .EncodingError { line: 2, .. }
+
+    // Non-Git auto-discovery includes `.pyi` stubs.
+    assert is_checkable_ext("a.pyi") && is_checkable_ext("sub/B.PYI") && is_checkable_ext("a.py")
 }

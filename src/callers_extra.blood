@@ -3176,7 +3176,7 @@ priv fn resolve_py_import_aliases(
     {
         return
     }
-    let clean_buf = bcode.code.clean(raw)
+    let clean_buf = bcode.code.clean_keep_cr(raw)
     let src: [u8] = clean_buf.view_of()
     let .Ok(t) = (try bcode.py.lex(src)) else { return }
     let tracked = collect_py_tracked_aliases(src, t)
@@ -3668,12 +3668,14 @@ priv fn extract_js_reexport_calls_for_file(
 
 /// For path/glob-scoped caller queries, follow relative JS/TS module imports out from `paths`
 /// through `bsafe.pinned` + `fence(p)` (up to `MAX_REEXPORT_HOPS`) so barrel files outside the
-/// requested path filter still participate in renamed re-export resolution.
+/// requested path filter still participate in renamed re-export resolution, recording each consulted
+/// out-of-scope file's `(rel_path, content_hash)` in `support_hashes` for cursor tree fingerprinting.
 priv fn collect_scoped_js_reexports(
     p: Policy,
     paths: [str],
     mut all_paths: Set<str>,
     mut reexports: Vec<JsReexport>,
+    mut support_hashes: Vec<(str, str)>,
 ) needs { std.sys.Fs } {
     let fp = fence(p)
     let visited: Set<str> = Set.new()
@@ -3713,8 +3715,9 @@ priv fn collect_scoped_js_reexports(
         for spec in specs {
             for cand in resolve_js_module_candidates(cur, spec) {
                 if visited.contains(cand) { break }
-                if read_index_bytes(fp, p.root, cand).is_some() {
+                if read_index_bytes(fp, p.root, cand) is .Some(cand_raw) {
                     let _ = all_paths.insert(cand.clone())
+                    support_hashes.push((cand.clone(), live_content_hash(cand_raw)))
                     if visited.insert(cand.clone()) { queue.push((cand.clone(), depth + 1)) }
                     break
                 }
