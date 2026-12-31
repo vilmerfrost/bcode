@@ -176,7 +176,7 @@ fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
 
 fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
     if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
-    let key = "v6-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let key = "v7-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
     let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
     if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
     cache_miss(p, key, lang, data)

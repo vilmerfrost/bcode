@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: stale `bcode-idx-v1` and `bcode-idx-v2` snapshots must be ignored and rebuilt
-/// into `bcode-idx-v3` by both CLI `bcode callers` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1`, `bcode-idx-v2`, and `bcode-idx-v3` snapshots must be ignored
+/// and rebuilt into `bcode-idx-v4` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1341,11 +1341,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         ("e.js", "export function pay(charge) { return charge(1) }\n"),
         ("f.ts", "export function run(api: { charge?: () => void }) { api.charge!() }\n"),
         ("g.tsx", "export const Page = () => <div>charge(no)</div>\n"),
+        ("h.ts", "export function runParen(charge?: () => void) { return (charge!)() }\n"),
+        ("i.sql", "SELECT charge(1);\n"),
     ]
     bsafe.fixture.write_fixture_tree(root, files)?
 
     // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
-    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`).
+    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1359,19 +1361,21 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     let wt_hash = bsafe.index.worktree_hash(root)
     let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"
     let stale_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
-    let fresh_v3_dir = "$xdg/bcode-idx-v3/repo-$wt_hash"
+    let stale_v3_dir = "$xdg/bcode-idx-v3/repo-$wt_hash"
+    let fresh_v4_dir = "$xdg/bcode-idx-v4/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v3_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v3_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v4_dir)).is_ok() { return false }
 
-    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts"]
+    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v3" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v4" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v3_dir { return false }
+        if cache_index_dir(p) != fresh_v4_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1 & v2 snapshots on disk must ignore both and build v3.
+        // 1. Cold CLI `bcode callers charge` with stale v1/v2/v3 snapshots on disk must ignore all three and build v4.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1381,13 +1385,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v3_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v4_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v3 snapshot so ONLY stale v1/v2 remain; cold native MCP `code_callers` must also ignore them & rebuild v3.
-        std.sys.Fs.remove("$fresh_v3_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v3_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v2_dir)).is_err() { return false }
+        // 2. Remove v4 snapshot so ONLY stale v1/v2/v3 remain; cold native MCP `code_callers` must also ignore them & rebuild v4.
+        std.sys.Fs.remove("$fresh_v4_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v4_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v3_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1399,10 +1403,10 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v3_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v4_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v3 snapshot and keeps exact 5 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v4 snapshot and keeps exact 7 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
@@ -1612,7 +1616,170 @@ fn v0701_multiline_pack_imports_check(base: str) -> bool
     mcp_py_txt.contains("pkg/pylib.py:") && mcp_py_txt.contains("imp_py.py:") && !mcp_py_txt.contains("noise.ts:")
 }
 
-/// All v2.8.0 torture checks (#62-#71), each in its own isolated folder.
+/// #72: Astra Stress #5 regressions: `pack`/`check` `--max-tokens 1` `page_empty`, SQL callers,
+/// parenthesized TS non-null calls, ambient TS object-return signatures, and MCP `-32602` non-object `params`.
+fn v0701_stress5_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. `pack --max-tokens 1` (and header-only budget) must exit 2 with `page_empty` (CLI + MCP).
+    let pk_root = "$base/s5_pack"
+    std.sys.Fs.make_dir_all(pk_root)?
+    bsafe.fixture.write_fixture_tree(pk_root, [
+        ("x.py", "def ping():\n    return 1\n"),
+    ])?
+    let pk_p = Policy { root: pk_root.clone(), index_cache: "$base/idx_s5_pk" }
+    let pk_cases: Vec<Vec<str>> = [
+        ["pack", "--symbol", "ping", "--max-tokens", "1", "--repo", pk_root.clone(), "--json"],
+        ["pack", "--task", "ping", "--max-tokens", "1", "--repo", pk_root.clone(), "--json"],
+        ["pack", "--must-include", "x.py", "--max-tokens", "1", "--repo", pk_root.clone(), "--json"],
+        ["pack", "--symbol", "ping", "--max-tokens", "10", "--repo", pk_root.clone(), "--json"],
+    ]
+    let pk_cli_ok = provide { std.sys.Stdio.Capture } {
+        for args in pk_cases {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(args, bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 2 || !out.contains("\"code\":\"page_empty\"") { break false }
+        } else { true }
+    }
+    if !pk_cli_ok { return false }
+    if !rpc_tool(pk_p, "code_pack", r#"{"symbol":"ping","max_tokens":1}"#).contains("\"isError\":true") { return false }
+    if !rpc_tool(pk_p, "code_pack", r#"{"symbol":"ping","max_tokens":1}"#).contains(PAGE_EMPTY) { return false }
+    if !rpc_tool(pk_p, "code_pack", r#"{"must_include":"x.py","max_tokens":1}"#).contains("\"isError\":true") { return false }
+    let pk_ok = json_of(pk_p, ["pack", "--symbol", "ping", "--max-tokens", "120", "--json"])?
+    if count_of(pk_ok, "returned") != 1 || !field(pk_ok, "content").contains("def ping():") { return false }
+
+    // 2. `check --max-tokens 1` must enforce budget BEFORE the first finding -> exit 2 `page_empty` (CLI + MCP).
+    let chk_root = "$base/s5_check"
+    let chk_ok_root = "$base/s5_check_ok"
+    std.sys.Fs.make_dir_all(chk_root)?
+    std.sys.Fs.make_dir_all(chk_ok_root)?
+    bsafe.fixture.write_fixture_tree(chk_root, [("x.json", "{invalid")])?
+    bsafe.fixture.write_fixture_tree(chk_ok_root, [("ok.json", r#"{"ok":true}"#)])?
+    let chk_p = Policy { root: chk_root.clone() }
+    let chk_cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_empty = run_counted(["check", "--max-tokens", "1", "--repo", chk_root.clone(), "--json"], bytes)
+        let out_empty = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_full = run_counted(["check", "--repo", chk_root.clone(), "--json"], bytes)
+        let out_full = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_clean = run_counted(["check", "--max-tokens", "1", "--repo", chk_ok_root.clone(), "--json"], bytes)
+        let out_clean = std.sys.Stdio.Capture.stdout_text() ?? ""
+        code_empty == 2 && out_empty.contains("\"code\":\"page_empty\"") &&
+            code_full == 1 && out_full.contains("json/syntax") &&
+            code_clean == 0 && out_clean.contains("\"total\":0")
+    }
+    if !chk_cli_ok { return false }
+    let chk_mcp = rpc_tool(chk_p, "code_check", r#"{"max_tokens":1}"#)
+    if !chk_mcp.contains("\"isError\":true") || !chk_mcp.contains(PAGE_EMPTY) { return false }
+
+    // 3. SQL function calls in `callers` (`SELECT ping(1);`, `CREATE FUNCTION run() ... ping(1)` + negative controls).
+    let sql_root = "$base/s5_sql"
+    std.sys.Fs.make_dir_all(sql_root)?
+    bsafe.fixture.write_fixture_tree(sql_root, [
+        ("top.sql", r#"SELECT ping(1);
+SELECT public.ping(2);
+-- SELECT ping(no);
+/* ping(no) */
+SELECT 'ping(no)', $$ping(no)$$;
+"#),
+        ("fn.sql", r#"CREATE FUNCTION ping(x int) RETURNS int AS $$
+  SELECT x;
+$$ LANGUAGE sql;
+CREATE OR REPLACE FUNCTION run() RETURNS int AS $$
+BEGIN
+  PERFORM prep();
+  RETURN ping(1);
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION run_q() RETURNS int AS 'SELECT ping(9);' LANGUAGE sql;
+CREATE TABLE items (id INT(11), name VARCHAR(50), CHECK (id IN (1, 2)));
+INSERT INTO items (id, name) VALUES (1, 'a');
+"#),
+    ])?
+    let sql_p = Policy { root: sql_root.clone(), index_cache: "$base/idx_s5_sql" }
+    let sql_top = json_of(sql_p, ["callers", "ping", "top.sql", "-C", "0", "--json"])?
+    if count_of(sql_top, "total") != 2 { return false }
+    if count_of(item(sql_top, "callers", 0), "line") != 1 || field(item(sql_top, "callers", 0), "caller") != "" { return false }
+    if count_of(item(sql_top, "callers", 1), "line") != 2 || field(item(sql_top, "callers", 1), "callee") != "public.ping" { return false }
+
+    let sql_fn = json_of(sql_p, ["callers", "ping", "fn.sql", "-C", "0", "--json"])?
+    if count_of(sql_fn, "total") != 2 { return false }
+    if count_of(item(sql_fn, "callers", 0), "line") != 7 || field(item(sql_fn, "callers", 0), "caller") != "run" { return false }
+    if count_of(item(sql_fn, "callers", 1), "line") != 10 || field(item(sql_fn, "callers", 1), "caller") != "run_q" { return false }
+    let sql_mcp = tool_json(rpc_tool(sql_p, "code_callers", r#"{"symbol":"ping","context_lines":0}"#))
+    if count_of(sql_mcp, "total") != 4 { return false }
+
+    // 4. Parenthesized TypeScript non-null calls: `(ping!)()`, `(api.ping!)()`, `(ping!)?.()`, `(api.ping!)<T>()`, `((ping!))()`, `(ping)()`.
+    let ts_root = "$base/s5_ts"
+    std.sys.Fs.make_dir_all(ts_root)?
+    bsafe.fixture.write_fixture_tree(ts_root, [
+        ("paren.ts",
+            "export function run(api: { ping?: () => number }, ping?: () => number) {\n  const a = (ping!)()\n  const b = (api.ping!)()\n  const c = (ping!)?.()\n  const d = (api.ping!)<string>()\n  const e = ((ping!))()\n  const f = (ping)()\n  const g = foo(ping)()\n  if (ping) { const x = (ping) }\n  return a + b + c + d + e + f + g\n}\n"),
+        ("ambient_obj.ts",
+            "declare function ping(n: number): { n: number }\nexport function run() { return ping(1) }\ndeclare function multi(n: number): {\n  n: number;\n  s: string;\n}\nexport function impl(n: number): { n: number } { return { n } }\n"),
+    ])?
+    let ts_p = Policy { root: ts_root.clone(), index_cache: "$base/idx_s5_ts" }
+    let ts_callers = json_of(ts_p, ["callers", "ping", "paren.ts", "-C", "0", "--json"])?
+    if count_of(ts_callers, "total") != 6 { return false }
+    for idx in 0..6u64 {
+        let hit = item(ts_callers, "callers", idx)
+        if field(hit, "caller") != "run" || count_of(hit, "line") != idx + 2 { return false }
+    }
+    let ts_mcp = tool_json(rpc_tool(ts_p, "code_callers", r#"{"symbol":"ping","path":"paren.ts","context_lines":0}"#))
+    if count_of(ts_mcp, "total") != 6 { return false }
+
+    // 5. Ambient TS signature with object return type preserves full `{ n: number }` and exact `1..1` range.
+    let ol_cli = json_of(ts_p, ["outline", "ambient_obj.ts", "--json"])?
+    if count_of(ol_cli, "total") != 4 { return false }
+    let s0 = item(ol_cli, "symbols", 0)
+    if field(s0, "name") != "ping" || count_of(s0, "start_line") != 1 || count_of(s0, "end_line") != 1 ||
+        field(s0, "signature") != "declare function ping(n: number): { n: number }"
+    {
+        return false
+    }
+    let s2 = item(ol_cli, "symbols", 2)
+    if field(s2, "name") != "multi" || count_of(s2, "start_line") != 3 || count_of(s2, "end_line") != 6 ||
+        field(s2, "signature") != "declare function multi(n: number): { n: number; s: string; }"
+    {
+        return false
+    }
+    let s3 = item(ol_cli, "symbols", 3)
+    if field(s3, "name") != "impl" || field(s3, "signature") != "export function impl(n: number): { n: number }" {
+        return false
+    }
+    let ol_mcp = tool_json(rpc_tool(ts_p, "code_outline", r#"{"path":"ambient_obj.ts"}"#))
+    if field(item(ol_mcp, "symbols", 0), "signature") != "declare function ping(n: number): { n: number }" {
+        return false
+    }
+
+    // 6. Malformed MCP `tools/call` with non-object `params` returns JSON-RPC `-32602` (`invalid params: expected object`).
+    let bad_reqs: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":false}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":"bad"}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":null}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call"}"#,
+    ]
+    for req in bad_reqs {
+        let resp = respond(ts_p, req, false)
+        if !resp.contains("\"code\":-32602") || !resp.contains("invalid params: expected object") || resp.contains("unknown tool") {
+            return false
+        }
+    }
+    true
+}
+
+/// All v2.8.0 torture checks (#62-#72), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1627,7 +1794,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?),
      ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?),
      ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?),
-     ("TS non-null calls, TSX element text vs exprs, ambient TS decls and MCP code_glob default", v0701_stress4_ts_tsx_mcp_check("$at/v0701_stress4")?)]
+     ("TS non-null calls, TSX element text vs exprs, ambient TS decls and MCP code_glob default", v0701_stress4_ts_tsx_mcp_check("$at/v0701_stress4")?),
+     ("pack/check page_empty, SQL/paren-nonnull callers, ambient TS object-return sigs and MCP -32602", v0701_stress5_regressions_check("$at/v0701_stress5")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -1874,9 +2042,9 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
     }
 }
 
-test "v0701 stale bcode-idx-v1/v2 snapshots are ignored and rebuilt into v3 for CLI and MCP callers" {
+test "v0701 stale bcode-idx-v1/v2/v3 snapshots are ignored and rebuilt into v4 for CLI and MCP callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v3-up-")?
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v4-up-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stale_v1_snapshot_upgrade_check(canonical(dir.path())?)?
     }
@@ -1895,5 +2063,13 @@ test "v0701 pack multiline import prefilter (JS/TS, Python, Go, Rust) across CLI
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-ml-imp-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_multiline_pack_imports_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #5: pack/check page_empty, SQL/paren-nonnull callers, ambient TS object-return sigs and MCP -32602" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s5-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress5_regressions_check(canonical(dir.path())?)?
     }
 }

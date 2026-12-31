@@ -438,9 +438,12 @@ priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces:
 }
 
 /// True when a TS postfix `!` ending at `end` precedes a call (`(`), generic call (`<`),
-/// optional chain (`?.`), or member access (`.`).
+/// optional chain (`?.`), member access (`.`), or closing `)` of a parenthesized callee (`(ping!)()`, `(api.ping!)?.()`).
 priv fn js_postfix_bang_before_call(src: [u8], end: u64) -> bool {
     let next = skip_js_ws_and_comments(src, end)
+    while next < src.len() && src[next] == ')' {
+        next = skip_js_ws_and_comments(src, next + 1)
+    }
     if next >= src.len() { return false }
     let nb = src[next]
     if nb == '(' || nb == '.' { return true }
@@ -802,8 +805,14 @@ priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileF
         let .Some(ff) = ff_opt else { return .None }
         if lang == .TypeScript || lang == .JavaScript {
             match san {
-                .Some(clean) => extract_js_fn_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls),
-                .None => extract_js_fn_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls),
+                .Some(clean) => {
+                    extract_js_fn_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls)
+                    extract_js_paren_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls)
+                },
+                .None => {
+                    extract_js_fn_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls)
+                    extract_js_paren_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls)
+                },
             }
         }
         if lang == .Vue {
@@ -816,6 +825,8 @@ priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileF
     let .Some(ff) = bsafe.index.extract_file_facts(rel, raw, raw.len(), 0) else { return .None }
     if lang == .Python {
         extract_python_fstring_calls(rel, raw, ff.symbols, mut ff.calls)
+    } else if lang == .Sql {
+        extract_sql_calls(rel, raw, mut ff.symbols, mut ff.calls)
     }
     .Some(move ff)
 }

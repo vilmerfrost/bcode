@@ -240,10 +240,11 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             "{\"file\":${quoted(f.file)},\"line\":${f.line},\"severity\":${quoted(f.severity)},\"scope\":${quoted(f.scope)},\"rule\":${quoted(f.rule)},\"message\":${quoted(f.message)}}"
         } else { "${f.file}:${f.line} [${f.severity}/${f.scope}] ${f.rule}: ${f.message}" }
         let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
-        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        if used + row.len() + extra > cap { more = true; next_idx = idx; break }
         used += row.len() + extra
         rows.push(move row)
     }
+    if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
     let cov = bsafe.coverage.ScopeCoverage {
         requested_scope: scope_kind.clone(),

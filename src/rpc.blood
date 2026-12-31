@@ -403,6 +403,7 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
     else if method == "tools/call" {
+        if !(params is .Object { .. }) { return rpc_error(id, -32602, "invalid params: expected object") }
         let tool_name = field(params, "name")
         info.cmd = match tool_name {
             "code_search" => "rpc-search",

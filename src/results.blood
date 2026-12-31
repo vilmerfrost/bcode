@@ -254,10 +254,16 @@ fn Rows.result(rows: Rows, key: str, json: bool) -> str {
     "{\"$key\":[${std.text.join(rows.items, ",")}],\"count\":$shown,${total}\"tokens\":${rows.used},\"truncated\":${rows.cut}$next}"
 }
 
-/// Whether the text before a `{` ends with a Blood effect/clause keyword (`needs`, `fails`, `where`).
-priv fn before_blood_clause(out: str) -> bool {
+/// Whether the text before a `{` ends with a Blood effect/clause keyword (`needs`, `fails`, `where`)
+/// or a TypeScript type-position delimiter/keyword (`:`, `|`, `&`, `<`, `,`, `=`, `=>`, `is`, `extends`, `asserts`, `readonly`),
+/// so `{ ... }` belongs to the declaration signature rather than opening a function/class body.
+priv fn before_sig_brace(out: str) -> bool {
     let t = out.trim()
-    for kw in ["needs", "fails", "where"] {
+    if t.is_empty() { return false }
+    let last = t.byte(t.len() - 1)
+    if last == ':' || last == '|' || last == '&' || last == '<' || last == ',' || last == '=' { return true }
+    if t.ends_with("=>") { return true }
+    for kw in ["needs", "fails", "where", "is", "extends", "asserts", "readonly"] {
         if t == kw || (t.ends_with(kw) && t.len() > kw.len() && bcode.util.is_space(t.byte(t.len() - kw.len() - 1))) {
             return true
         }
@@ -265,7 +271,8 @@ priv fn before_blood_clause(out: str) -> bool {
     false
 }
 
-// A bounded declaration header, preserving full Blood `needs { ... }` / `fails { ... }` clauses without a function body.
+// A bounded declaration header, preserving full Blood `needs { ... }` / `fails { ... }` clauses
+// and TypeScript balanced object return types without a function body.
 fn signature(lines: [view str], sym: bcode.code.Sym) -> str {
     if sym.start == 0 || sym.start > lines.len() { return "" }
     if sym.kind == "test" { return "test ${quoted(sym.name)}" }
@@ -275,7 +282,8 @@ fn signature(lines: [view str], sym: bcode.code.Sym) -> str {
     let out: str = ""
     let depth: u64 = 0
     let clause_depth: u64 = 0
-    for i in sym.start - 1..std.num.min(sym.start + 10, lines.len()) {
+    let hi = if sym.end >= sym.start { std.num.min(sym.end, sym.start + 10) } else { sym.start + 10 }
+    for i in sym.start - 1..std.num.min(hi, lines.len()) {
         let line = std.text.trim_view(lines[i])
         if line.starts_with("@") && !line.contains("fn ") && !line.contains("struct ") && !line.contains("enum ") { continue }
         if out != "" { out.push(" ") }
@@ -291,7 +299,7 @@ fn signature(lines: [view str], sym: bcode.code.Sym) -> str {
                 continue
             }
             if depth == 0 && c == '{' {
-                if before_blood_clause(out) {
+                if before_sig_brace(out) {
                     clause_depth = 1
                     out.push("{")
                     continue
