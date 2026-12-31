@@ -394,6 +394,12 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     if field(v, "jsonrpc") != "2.0" || method == "" { return rpc_error("null", -32600, "Invalid Request") }
     let id = std.json.encode(v.get("id") ?? return "")
     let params = v.get("params") ?? std.json.Value.Null
+    if method != "initialize" && method != "ping" && method != "tools/list" && method != "tools/call" {
+        return rpc_error(id, -32601, "Method not found")
+    }
+    if !params.is_null() && !(params is .Object { .. }) {
+        return rpc_error(id, -32602, "invalid params: expected object")
+    }
     let result: str = ""
     if method == "initialize" {
         let requested = field(params, "protocolVersion")

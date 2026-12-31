@@ -197,12 +197,31 @@ priv fn is_js_non_callee_kw(w: [u8]) -> bool {
     false
 }
 
+/// True when `t[from..hi]` consists solely of TypeScript postfix assertions: `!`, `as <type>`, `satisfies <type>`.
+priv fn js_ts_assert_suffix_ok(clean: [u8], t: [bcode.code.Tok], from: u64, hi: u64) -> bool {
+    let j = from
+    while j < hi {
+        if t[j].is_op('!') { j += 1; continue }
+        if t[j].kind == bcode.code.NAME && t[j].c == 0 && (t[j].is(clean, "as") || t[j].is(clean, "satisfies")) {
+            if j + 1 >= hi { return false }
+            let next_j = bcode.js.past_type(clean, t, j + 1, false)
+            if next_j <= j + 1 || next_j > hi { return false }
+            j = next_j
+            continue
+        }
+        return false
+    }
+    true
+}
+
 /// Extract parenthesized JS/TS calls such as `(ping!)()`, `(api.ping!)()`, `(ping!)?.()`,
-/// `(api.ping!)<T>()`, and `(ping)()` that `bsafe.index` skips because `)` stands between
-/// the callee identifier and `(`.
+/// `(api.ping!)<T>()`, `(ping)()`, and TypeScript type-assertion / `satisfies` calls
+/// `(ping as any)()`, `(obj.ping as Foo<T>)()`, `(ping satisfies Fn)()`, `(<any>ping)()`
+/// that `bsafe.index` skips because `)` stands between the callee identifier and `(`.
 priv fn extract_js_paren_calls(
     rel: str,
     clean: [u8],
+    is_ts: bool,
     is_jsx: bool,
     syms: [bsafe.index.SymbolEntry],
     mut out_calls: Vec<bsafe.index.CallEdge>,
@@ -221,7 +240,7 @@ priv fn extract_js_paren_calls(
             if prev.kind == bcode.code.NAME && !is_js_value_prefix_kw(prev.view(clean)) { continue }
         }
         let k = close + 1
-        if k < n && t[k].is_op('!') { k += 1 }
+        while k < n && t[k].is_op('!') { k += 1 }
         if k < n && t[k].op_is(clean, "?.") { k += 1 }
         k = bcode.js.past_angles(clean, t, k)
         if k >= n || !t[k].is_op('(') { continue }
@@ -231,11 +250,34 @@ priv fn extract_js_paren_calls(
 
         let lo = open + 1
         let hi = close
-        while lo + 1 < hi && t[lo].is_op('(') && t[lo].mate != bcode.code.NONE && t[lo].mate.to_u64() == hi - 1 {
-            lo += 1
-            hi -= 1
+        loop {
+            let progressed = false
+            while lo + 1 < hi && t[lo].is_op('(') && t[lo].mate != bcode.code.NONE && t[lo].mate.to_u64() == hi - 1 {
+                lo += 1
+                hi -= 1
+                progressed = true
+            }
+            while hi > lo && t[hi - 1].is_op('!') {
+                hi -= 1
+                progressed = true
+            }
+            if is_ts && !is_jsx && lo < hi && (t[lo].is_op('<') || t[lo].op_is(clean, "<<")) {
+                let after_cast = bcode.js.past_angles(clean, t, lo)
+                if after_cast > lo && after_cast < hi {
+                    lo = after_cast
+                    progressed = true
+                }
+            }
+            if is_ts && lo + 1 < hi && t[lo].is_op('(') && t[lo].mate != bcode.code.NONE {
+                let mate = t[lo].mate.to_u64()
+                if mate > lo && mate + 1 < hi && js_ts_assert_suffix_ok(clean, t, mate + 1, hi) {
+                    lo += 1
+                    hi = mate
+                    progressed = true
+                }
+            }
+            if !progressed { break }
         }
-        while hi > lo && t[hi - 1].is_op('!') { hi -= 1 }
         if lo >= hi || t[lo].kind != bcode.code.NAME || t[lo].c != 0 { continue }
 
         let callee = t[lo].text(clean)
@@ -245,6 +287,10 @@ priv fn extract_js_paren_calls(
         while j < hi && t[j].is_op('!') { j += 1 }
         let valid = true
         while j < hi {
+            if is_ts && t[j].kind == bcode.code.NAME && t[j].c == 0 && (t[j].is(clean, "as") || t[j].is(clean, "satisfies")) {
+                valid = js_ts_assert_suffix_ok(clean, t, j, hi)
+                break
+            }
             if !(t[j].is_op('.') || t[j].op_is(clean, "?.")) || j + 1 >= hi || t[j + 1].kind != bcode.code.NAME || t[j + 1].c != 0 {
                 valid = false
                 break

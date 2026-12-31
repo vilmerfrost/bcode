@@ -228,11 +228,13 @@ const CHECK_HELP: str = r#"Pure-Blood scope-aware repository check separating co
   bcode check --scope changed --base main --json
 
 Usage: bcode check [OPTIONS]
-  --scope KIND   all (default), changed, committed, staged or dirty
+  --scope KIND   all (default), changed, committed, staged or dirty (changed/committed/staged require Git)
   --base REF     base revision for committed changes
   --path PATH    explicit files to check (repeatable)
   --cursor TOKEN continue paginated findings from next_cursor
   --repo DIR  --max-tokens N  --json  --config FILE
+Runs built-in blood-static, python-tokens (strings, brackets and indentation), json-syntax and git-diff-check.
+Oversized (>2 MiB) or unreadable files increment coverage.omitted with partial_reason and are never counted as scanned.
 Exit 0 clean, 1 findings, 2 usage or repository error, 3 I/O.
 "#
 

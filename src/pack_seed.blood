@@ -105,7 +105,46 @@ priv struct SeedPass1Hit {
     handler_imports: Vec<str> = []
 }
 
+/// Language family ID for importer compatibility gating: stem-based importer discovery only links
+/// files within the same compatible language family so e.g. Python `from lib import ...` never
+/// matches a TypeScript `lib.ts` seed.
+priv fn import_lang_family(path: str) -> u8 {
+    let ext = bcode.util.lower(bcode.util.ext(path))
+    if ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts" ||
+       ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" ||
+       ext == ".vue" || ext == ".svelte"
+    {
+        return 1
+    }
+    if ext == ".py" || ext == ".pyi" { return 2 }
+    if ext == ".blood" { return 3 }
+    if ext == ".go" { return 4 }
+    if ext == ".rs" { return 5 }
+    if ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" { return 6 }
+    if ext == ".sh" || ext == ".bash" || ext == ".zsh" { return 7 }
+    if ext == ".sql" { return 8 }
+    if ext == ".java" { return 9 }
+    if ext == ".kt" || ext == ".kts" { return 10 }
+    if ext == ".rb" { return 11 }
+    if ext == ".php" { return 12 }
+    if ext == ".swift" { return 13 }
+    if ext == ".cs" { return 14 }
+    if ext == ".bicep" { return 15 }
+    0
+}
+
+priv fn import_lang_compatible_fam(seed_path: str, seed_fam: u8, imp_path: str, imp_fam: u8) -> bool {
+    if seed_fam != 0 || imp_fam != 0 { return seed_fam == imp_fam }
+    bcode.util.lower(bcode.util.ext(seed_path)) == bcode.util.lower(bcode.util.ext(imp_path))
+}
+
+priv fn import_lang_compatible(seed_path: str, imp_path: str) -> bool {
+    import_lang_compatible_fam(seed_path, import_lang_family(seed_path), imp_path, import_lang_family(imp_path))
+}
+
 priv struct ImporterTarget {
+    seed_path: str
+    lang_family: u8
     names: Vec<str>
     stem: str
     idx_dir: str
@@ -234,7 +273,9 @@ priv fn scan_seed_file_pass2(
     imp_targets: [ImporterTarget],
     caller_qs: [HandlerCallerQuery],
 ) -> Vec<(str, f64, u64)> {
+    let rel_fam = import_lang_family(rel)
     let want_imp = for it in imp_targets {
+        if !import_lang_compatible_fam(it.seed_path, it.lang_family, rel, rel_fam) { continue }
         let dir_hit = !it.idx_dir.is_empty() && bcode.util.inside(rel, it.idx_dir)
         if dir_hit {
             if std.bytes.find(raw, 0, raw.len(), "import") < raw.len() ||
@@ -255,6 +296,7 @@ priv fn scan_seed_file_pass2(
     let out: Vec<(str, f64, u64)> = []
     if want_imp {
         for it in imp_targets {
+            if !import_lang_compatible_fam(it.seed_path, it.lang_family, rel, rel_fam) { continue }
             for imp in ff.imports {
                 if import_matches_names(rel, imp.target, it.names) {
                     out.push((rel.clone(), it.weight, imp.line))
@@ -462,7 +504,7 @@ priv fn seed_pack_index_stream(
                 let target_low = bcode.util.lower(raw_target)
                 for pi in 0..paths.len() {
                     if paths[pi] == h.rel_path { continue }
-                    if lower_paths[pi].contains(target_low) || is_schema_like_path(paths[pi], rq.stem) {
+                    if (lower_paths[pi].contains(target_low) && import_lang_compatible(h.rel_path, paths[pi])) || is_schema_like_path(paths[pi], rq.stem) {
                         add_boost(mut boosts, mut focus, paths[pi], 55.0, 1)
                     }
                 }
@@ -481,7 +523,7 @@ priv fn seed_pack_index_stream(
         let w = imp_weights.get(k) ?? 0.0
         if w <= 0.0 { continue }
         let (stem, idx_dir) = import_prefilter(k)
-        imp_targets.push(ImporterTarget { names: import_names_for_path(k), stem, idx_dir, weight: w })
+        imp_targets.push(ImporterTarget { seed_path: k.clone(), lang_family: import_lang_family(k), names: import_names_for_path(k), stem, idx_dir, weight: w })
     }
     if imp_targets.is_empty() && caller_qs.is_empty() { return }
 

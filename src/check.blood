@@ -52,39 +52,87 @@ priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } 
     move out
 }
 
+priv enum ScopedRead {
+    Text { data: str }
+    InvalidUtf8
+    Binary
+    Oversized
+    Unreadable
+}
+
+@derive(Copy)
+priv struct CheckReadStats {
+    scanned: u64 = 0
+    oversized: u64 = 0
+    invalid_utf8: u64 = 0
+    binary: u64 = 0
+    unreadable: u64 = 0
+}
+
+priv fn classify_check_bytes(data: [u8], max: u64) -> ScopedRead {
+    if data.len() > max { return .Oversized }
+    if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return .Binary }
+    match (try std.bytes.to_str(data)) {
+        .Ok(s) => .Text { data: move s },
+        .Err(_) => .InvalidUtf8,
+    }
+}
+
 /// Read the staged blob of `path` directly from the Git index and object database.
-priv fn read_staged_blob(p: Policy, path: str) -> Option<str> needs { std.sys.Fs } {
-    if !allowed(p, path) { return .None }
-    let r = repository(p) ?? return .None
+priv fn read_staged_blob(p: Policy, path: str) -> ScopedRead needs { std.sys.Fs } {
+    if !allowed(p, path) { return .Unreadable }
+    let r = repository(p) ?? return .Unreadable
     defer bgit.close(move r)
     let ix = bgit.index.index()
-    if (try ix.open(r.place.gitdir)) is .Err(_) { return .None }
-    let .Some(idx) = ix.find(path) else { return .None }
+    if (try ix.open(r.place.gitdir)) is .Err(_) { return .Unreadable }
+    let .Some(idx) = ix.find(path) else { return .Unreadable }
     let row = ix.rows[idx]
-    if row.intent || row.ent.mode == bgit.tree.LINK || row.ent.mode == bgit.tree.GITLINK { return .None }
+    if row.intent || row.ent.mode == bgit.tree.LINK || row.ent.mode == bgit.tree.GITLINK { return .Unreadable }
     let store = bgit.odb.store(r.place.root, r.place.common)
     defer bgit.odb.close(move store)
-    let _ = store.scan() ?? return .None
+    let _ = store.scan() ?? return .Unreadable
     let buf: Vec<u8> = []
-    if (try store.want(row.ent.oid, bgit.odb.BLOB, mut buf)) is .Err(_) { return .None }
-    (try as_text(buf, MAX_FILE)).ok()
+    if (try store.want(row.ent.oid, bgit.odb.BLOB, mut buf)) is .Err(_) { return .Unreadable }
+    classify_check_bytes(buf, MAX_FILE)
 }
 
 /// Read the committed blob of `path` at `HEAD`.
-priv fn read_committed_blob(p: Policy, path: str) -> Option<str> needs { std.sys.Fs } {
-    if !allowed(p, path) { return .None }
-    let r = repository(p) ?? return .None
+priv fn read_committed_blob(p: Policy, path: str) -> ScopedRead needs { std.sys.Fs } {
+    if !allowed(p, path) { return .Unreadable }
+    let r = repository(p) ?? return .Unreadable
     defer bgit.close(move r)
-    let f = r.show_file("HEAD", path) ?? return .None
-    if f.mode == bgit.tree.LINK { return .None }
-    (try as_text(f.data, MAX_FILE)).ok()
+    let f = r.show_file("HEAD", path) ?? return .Unreadable
+    if f.mode == bgit.tree.LINK { return .Unreadable }
+    classify_check_bytes(f.data, MAX_FILE)
+}
+
+/// True when `path` exists as a non-symlink blob at `HEAD`.
+priv fn has_committed_blob(p: Policy, path: str) -> bool needs { std.sys.Fs } {
+    if !allowed(p, path) { return false }
+    let r = repository(p) ?? return false
+    defer bgit.close(move r)
+    let f = r.show_file("HEAD", path) ?? return false
+    f.mode != bgit.tree.LINK
+}
+
+/// Read the working-tree copy of `path` through the pinned reader with explicit oversized/binary/UTF-8 classification.
+priv fn read_working_scoped(p: Policy, path: str) -> ScopedRead needs { std.sys.Fs } {
+    if !allowed(p, path) { return .Unreadable }
+    match (try bsafe.pinned.read_file_safe(fence(p), p.root, path, MAX_FILE)) {
+        .Ok(f) => {
+            if f.rel != path { return .Unreadable }
+            classify_check_bytes(f.bytes, MAX_FILE)
+        },
+        .Err(bsafe.pinned.PinnedError.TooLarge { .. }) => .Oversized,
+        .Err(_) => .Unreadable,
+    }
 }
 
 /// Load file contents from the exact source matching `scope` (`committed` -> HEAD, `staged` -> index, `dirty` -> worktree).
-priv fn read_scoped_content(p: Policy, path: str, scope: str) -> Option<str> needs { std.sys.Fs } {
+priv fn read_scoped_content(p: Policy, path: str, scope: str) -> ScopedRead needs { std.sys.Fs } {
     if scope == "staged" { return read_staged_blob(p, path) }
     if scope == "committed" { return read_committed_blob(p, path) }
-    (try working(p, path)).ok()
+    read_working_scoped(p, path)
 }
 
 priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFinding>) {
@@ -113,25 +161,56 @@ priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFin
     }
 }
 
-priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFinding>) needs { std.sys.Fs } {
-    let .Some(data) = read_scoped_content(p, path, scope) else { return }
-    let lang = language_of(path, data)
-    if lang == "python" {
-        let parsed = bcode.py.outline(bcode.code.clean(data))
-        if parsed.note != "" {
-            out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
-        }
-    } else if lang == "blood" {
-        check_blood_file(path, data, scope, mut out)
-    } else if bcode.util.ext(path) == ".json" {
-        if (try std.json.Value.parse_bytes(data)) is .Err(_) {
-            out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "json/syntax", message: "invalid JSON" })
-        }
+priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFinding>, mut stats: CheckReadStats) needs { std.sys.Fs } {
+    let ext = bcode.util.lower(bcode.util.ext(path))
+    match read_scoped_content(p, path, scope) {
+        .Text { data } => {
+            stats.scanned += 1
+            let lang = language_of(path, data)
+            if lang == "python" {
+                let parsed = bcode.py.outline(bcode.code.clean(data))
+                if parsed.note != "" {
+                    out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
+                }
+            } else if lang == "blood" {
+                check_blood_file(path, data, scope, mut out)
+            } else if ext == ".json" {
+                if (try std.json.Value.parse_bytes(data)) is .Err(_) {
+                    out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "json/syntax", message: "invalid JSON" })
+                }
+            }
+        },
+        .InvalidUtf8 => {
+            stats.invalid_utf8 += 1
+            if ext == ".json" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "json/syntax", message: "invalid UTF-8 (JSON must be valid UTF-8)" })
+            } else if ext == ".blood" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "blood/encoding", message: "invalid UTF-8" })
+            } else if ext == ".py" || ext == ".pyi" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/encoding", message: "invalid UTF-8" })
+            }
+        },
+        .Binary => {
+            stats.binary += 1
+            if ext == ".json" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "json/syntax", message: "binary NUL byte in JSON" })
+            } else if ext == ".blood" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "blood/encoding", message: "binary NUL byte in Blood source" })
+            } else if ext == ".py" || ext == ".pyi" {
+                out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/encoding", message: "binary NUL byte in Python source" })
+            }
+        },
+        .Oversized => {
+            stats.oversized += 1
+        },
+        .Unreadable => {
+            stats.unreadable += 1
+        },
     }
 }
 
 priv fn is_checkable_ext(path: str) -> bool {
-    let e = bcode.util.ext(path)
+    let e = bcode.util.lower(bcode.util.ext(path))
     e == ".blood" || e == ".py" || e == ".json"
 }
 
@@ -144,7 +223,7 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
     let req = page_req_sum("check", p.root, [scope_kind.clone(), q.base.clone()], [q.paths.clone()], [])
     let pc = decode_page_cursor(q.cursor, req)?
     let split = split_git_scope(p, q)?
-    if !split.is_git && (scope_kind == "committed" || scope_kind == "staged") {
+    if !split.is_git && (scope_kind == "changed" || scope_kind == "committed" || scope_kind == "staged") {
         fail bgit.bad_args("scope $scope_kind requires a Git repository")
     }
     let targets: Vec<(str, str)> = []
@@ -173,7 +252,7 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             if seen.insert(rel.clone()) {
                 let tag = if split.dirty.contains(rel) || split.untracked.contains(rel) { "dirty" }
                     else if split.staged.contains(rel) { "staged" }
-                    else if read_committed_blob(p, rel).is_some() { "committed" }
+                    else if has_committed_blob(p, rel) { "committed" }
                     else { "dirty" }
                 targets.push((rel, tag))
             }
@@ -198,8 +277,9 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         }
     }
     let findings: Vec<CheckFinding> = []
-    for item in targets { check_one_file(p, item.0, item.1, mut findings) }
-    let checks_run: Vec<str> = ["blood-static", "python-syntax", "json-syntax"]
+    let read_stats = CheckReadStats {}
+    for item in targets { check_one_file(p, item.0, item.1, mut findings, mut read_stats) }
+    let checks_run: Vec<str> = ["blood-static", "python-tokens", "json-syntax"]
     if (try repository(p)) is .Ok(r) {
         defer bgit.close(move r)
         checks_run.push("git-diff-check")
@@ -227,7 +307,7 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             }
         }
     }
-    let unavailable: Vec<str> = ["external-compiler (run blood check / vitest / pytest separately)"]
+    let unavailable: Vec<str> = ["external-compiler (run blood check / python -m py_compile / vitest / pytest separately)"]
     let total = findings.len()
     failed = total
     let rows: Vec<str> = []
@@ -246,16 +326,26 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
     }
     if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let skipped_read = read_stats.oversized + read_stats.invalid_utf8 + read_stats.binary + read_stats.unreadable
+    let total_omitted = split.withheld + skipped_read
+    let reasons: Vec<str> = []
+    if split.withheld > 0 { reasons.push("fenced paths withheld") }
+    if read_stats.oversized > 0 { reasons.push("oversized_file") }
+    if read_stats.invalid_utf8 > 0 { reasons.push("invalid_utf8") }
+    if read_stats.binary > 0 { reasons.push("binary_file") }
+    if read_stats.unreadable > 0 { reasons.push("unreadable_file") }
+    let partial_text = std.text.join(reasons, "; ")
     let cov = bsafe.coverage.ScopeCoverage {
         requested_scope: scope_kind.clone(),
         effective_scope: if q.paths.is_empty() { scope_kind.clone() } else { std.text.join(q.paths, ",") },
-        scanned: targets.len(),
+        scanned: read_stats.scanned,
         excluded: 0,
-        omitted: split.withheld,
-        partial_reason: if split.withheld > 0 { .Some("fenced paths withheld") } else { .None },
+        omitted: total_omitted,
+        partial_reason: if partial_text == "" { .None } else { .Some(partial_text.clone()) },
     }
     if !q.json {
-        let head = "checked ${targets.len()} files (${split.committed.len()} committed, ${split.staged.len()} staged, ${split.dirty.len() + split.untracked.len()} dirty, ${split.withheld} withheld): $total findings"
+        let omit_note = if skipped_read > 0 { ", $skipped_read omitted ($partial_text)" } else { "" }
+        let head = "checked ${read_stats.scanned} files (${split.committed.len()} committed, ${split.staged.len()} staged, ${split.dirty.len() + split.untracked.len()} dirty, ${split.withheld} withheld$omit_note): $total findings"
         let body = if rows.is_empty() { head } else { "$head\n${std.text.join(rows, "\n")}" }
         if more && next_tok != "" { return "$body\n[truncated: next page --cursor $next_tok]" }
         return body

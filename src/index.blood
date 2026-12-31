@@ -804,14 +804,15 @@ priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileF
         }
         let .Some(ff) = ff_opt else { return .None }
         if lang == .TypeScript || lang == .JavaScript {
+            let is_ts = lang == .TypeScript
             match san {
                 .Some(clean) => {
                     extract_js_fn_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls)
-                    extract_js_paren_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls)
+                    extract_js_paren_calls(rel, clean, is_ts, is_jsx, ff.symbols, mut ff.calls)
                 },
                 .None => {
                     extract_js_fn_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls)
-                    extract_js_paren_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls)
+                    extract_js_paren_calls(rel, raw, is_ts, is_jsx, ff.symbols, mut ff.calls)
                 },
             }
         }

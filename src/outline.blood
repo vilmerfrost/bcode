@@ -2,8 +2,92 @@ namespace bcode
 
 // Declarations by line: the parsers behind outline, pack and symbol reads, and their cache.
 
+/// Parse a SQL dollar-quote delimiter (`$$` or `$tag$` where `tag` matches `[A-Za-z_][A-Za-z0-9_]*`) starting at `at`.
+priv fn sql_dollar_tag(line: str, at: u64) -> Option<(str, u64)> {
+    let n = line.len()
+    if at >= n || line.byte(at) != '$' { return .None }
+    let k = at + 1
+    if k >= n { return .None }
+    if line.byte(k) == '$' { return .Some((r#"$$"#, k + 1)) }
+    let first = line.byte(k)
+    if !(std.text.is_ascii_alpha(first) || first == '_' || first >= 128) { return .None }
+    k += 1
+    while k < n && (std.text.is_ascii_alnum(line.byte(k)) || line.byte(k) == '_' || line.byte(k) >= 128) { k += 1 }
+    if k < n && line.byte(k) == '$' { return .Some((line[at..k + 1].clone(), k + 1)) }
+    .None
+}
+
+/// SQL declaration outline tracking dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), single/double quoted literals
+/// (with `''` / `""` escapes across lines), `--` line comments, and nested `/* ... */` block comments so internal
+/// semicolons never truncate `CREATE FUNCTION` / `CREATE PROCEDURE` / `CREATE TRIGGER` bodies.
+priv fn sql_outline(text: str) -> Vec<bcode.code.Sym> {
+    let syms: Vec<bcode.code.Sym> = []
+    let block_depth: u64 = 0
+    let quote: u8 = 0
+    let dollar_tag: str = ""
+    let pending = false
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if !pending && block_depth == 0 && quote == 0 && dollar_tag == "" {
+            let (kind, name) = declaration("sql", line)
+            if name != "" {
+                syms.push(bcode.code.Sym { kind, name, start: n, end: n, parent: "" })
+                pending = true
+            }
+        }
+        let raw: [u8] = line
+        let len = raw.len()
+        let i: u64 = 0
+        while i < len {
+            if dollar_tag != "" {
+                let hit = std.bytes.find(raw, i, len, dollar_tag)
+                if hit >= len { break }
+                i = hit + dollar_tag.len()
+                dollar_tag = ""
+                continue
+            }
+            let c = raw[i]
+            if block_depth > 0 {
+                if c == '/' && i + 1 < len && raw[i + 1] == '*' { block_depth += 1; i += 2; continue }
+                if c == '*' && i + 1 < len && raw[i + 1] == '/' { block_depth -= 1; i += 2; continue }
+                i += 1
+                continue
+            }
+            if quote != 0 {
+                if c == quote {
+                    if i + 1 < len && raw[i + 1] == quote { i += 2; continue }
+                    quote = 0
+                }
+                i += 1
+                continue
+            }
+            if c == '-' && i + 1 < len && raw[i + 1] == '-' { break }
+            if c == '/' && i + 1 < len && raw[i + 1] == '*' { block_depth = 1; i += 2; continue }
+            if c == '\'' || c == '"' { quote = c; i += 1; continue }
+            if c == '$' {
+                if sql_dollar_tag(line, i) is .Some(tag) {
+                    dollar_tag = tag.0
+                    i = tag.1
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if c == ';' && pending {
+                syms[syms.len() - 1].end = n
+                pending = false
+            }
+            i += 1
+        }
+        if pending { syms[syms.len() - 1].end = n }
+    }
+    move syms
+}
+
 // Track braces across lines, skipping comments and quoted text.
 fn simple(lang: str, text: str) -> Vec<bcode.code.Sym> {
+    if lang == "sql" { return sql_outline(text) }
     let syms: Vec<bcode.code.Sym> = []
     let depth: u64 = 0
     let parens: u64 = 0
@@ -176,7 +260,7 @@ fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
 
 fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
     if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
-    let key = "v7-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let key = "v8-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
     let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
     if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
     cache_miss(p, key, lang, data)
@@ -220,6 +304,27 @@ test "a Blood declaration reaches to its last line" {
 test "a C signature over several lines keeps its body" {
     let syms = simple("c", "int add(int a,\n        int b)\n{\n    return a + b;\n}\nint one(void) { return 1; }\n")
     assert [(s.name.clone(), s.start, s.end) for s in syms] == [("add", 1, 5), ("one", 6, 6)]
+}
+
+test "SQL dollar-quoted and multiline bodies keep full line ranges" {
+    let sql = r#"CREATE FUNCTION run() RETURNS int AS $$
+SELECT ping(1);
+$$ LANGUAGE SQL;
+CREATE OR REPLACE FUNCTION calc(x int) RETURNS int AS $body$
+DECLARE
+  s text := 'a; b'; -- ;
+BEGIN
+  /* nested /* ; */ comment */
+  PERFORM prep();
+  RETURN ping(x);
+END;
+$body$ LANGUAGE plpgsql;
+CREATE FUNCTION q() RETURNS int AS '
+SELECT ''a;b'';
+' LANGUAGE sql;
+"#
+    let syms = simple("sql", sql)
+    assert [(s.name.clone(), s.start, s.end) for s in syms] == [("run", 1, 3), ("calc", 4, 12), ("q", 13, 15)]
 }
 
 test "a cache entry with lost content is a miss" {

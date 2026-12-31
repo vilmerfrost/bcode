@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: stale `bcode-idx-v1`, `bcode-idx-v2`, and `bcode-idx-v3` snapshots must be ignored
-/// and rebuilt into `bcode-idx-v4` by both CLI `bcode callers` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1`..`v4` snapshots must be ignored
+/// and rebuilt into `bcode-idx-v5` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1343,11 +1343,12 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         ("g.tsx", "export const Page = () => <div>charge(no)</div>\n"),
         ("h.ts", "export function runParen(charge?: () => void) { return (charge!)() }\n"),
         ("i.sql", "SELECT charge(1);\n"),
+        ("j.ts", "export function runAssert(charge?: () => void) { return (charge as any)() }\n"),
     ]
     bsafe.fixture.write_fixture_tree(root, files)?
 
     // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
-    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`).
+    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`/`j.ts`).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1362,20 +1363,22 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"
     let stale_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
     let stale_v3_dir = "$xdg/bcode-idx-v3/repo-$wt_hash"
-    let fresh_v4_dir = "$xdg/bcode-idx-v4/repo-$wt_hash"
+    let stale_v4_dir = "$xdg/bcode-idx-v4/repo-$wt_hash"
+    let fresh_v5_dir = "$xdg/bcode-idx-v5/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v3_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v4_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v4_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v5_dir)).is_ok() { return false }
 
-    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql"]
+    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql", "j.ts"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v4" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v5" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v4_dir { return false }
+        if cache_index_dir(p) != fresh_v5_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1/v2/v3 snapshots on disk must ignore all three and build v4.
+        // 1. Cold CLI `bcode callers charge` with stale v1..v4 snapshots on disk must ignore all four and build v5.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1385,13 +1388,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v4_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v5_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v4 snapshot so ONLY stale v1/v2/v3 remain; cold native MCP `code_callers` must also ignore them & rebuild v4.
-        std.sys.Fs.remove("$fresh_v4_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v4_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v3_dir)).is_err() { return false }
+        // 2. Remove v5 snapshot so ONLY stale v1..v4 remain; cold native MCP `code_callers` must also ignore them & rebuild v5.
+        std.sys.Fs.remove("$fresh_v5_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v5_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v4_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1403,10 +1406,10 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v4_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v5_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v4 snapshot and keeps exact 7 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v5 snapshot and keeps exact 8 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
@@ -1779,7 +1782,141 @@ INSERT INTO items (id, name) VALUES (1, 'a');
     true
 }
 
-/// All v2.8.0 torture checks (#62-#72), each in its own isolated folder.
+/// #73: Astra Stress #6 surgical finisher:
+/// 1. `check` invalid-UTF-8/oversized/non-Git `--scope changed` honesty (never counts unread files as `scanned`).
+/// 2. SQL dollar-quoted & multi-statement `CREATE FUNCTION` outline + `read --symbol` full body range.
+/// 3. TypeScript type-assertion & `satisfies` calls `(ping as any)()`, `(obj.ping as Foo<T>)()`, `(ping satisfies Fn)()`, `(<any>ping)()`.
+/// 4. Cross-language importer gating in `pack --symbol` (`lib.ts` never pulls Python `buy.py`).
+/// 5. Uniform JSON-RPC `-32602` on malformed non-object `params` across ALL MCP methods.
+fn v0701_stress6_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. `check`: invalid UTF-8 JSON fails exit 1 with scanned=0, omitted=1, partial_reason="invalid_utf8";
+    //    5 MiB oversized JSON reports scanned=0, omitted=1, partial_reason="oversized_file";
+    //    non-Git `--scope changed` exits 2 clearly. Both CLI & MCP match.
+    let bad_utf8_dir = "$base/s6_utf8"
+    let big_dir = "$base/s6_big"
+    std.sys.Fs.make_dir_all(bad_utf8_dir)?
+    std.sys.Fs.make_dir_all(big_dir)?
+    std.sys.Fs.write("$bad_utf8_dir/a.json", [255u8])?
+    std.sys.Fs.write("$big_dir/a.json", Vec.filled(5242880u64, '{'))?
+    let p_utf8 = Policy { root: bad_utf8_dir.clone() }
+    let p_big = Policy { root: big_dir.clone() }
+
+    let chk_cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c1 = run_counted(["check", "--repo", bad_utf8_dir.clone(), "--json"], bytes)
+        let o1 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c2 = run_counted(["check", "--repo", big_dir.clone(), "--json"], bytes)
+        let o2 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c3 = run_counted(["check", "--repo", bad_utf8_dir.clone(), "--scope", "changed", "--json"], bytes)
+        let o3 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        c1 == 1 && o1.contains("\"rule\":\"json/syntax\"") && o1.contains("\"scanned\":0") && o1.contains("\"omitted\":1") &&
+            o1.contains("\"partial_reason\":\"invalid_utf8\"") && o1.contains("\"python-tokens\"") &&
+            c2 == 0 && o2.contains("\"scanned\":0") && o2.contains("\"omitted\":1") && o2.contains("\"partial_reason\":\"oversized_file\"") &&
+            c3 == 2 && o3.contains("\"error\":\"bad_args\"") && o3.contains("requires a Git repository")
+    }
+    if !chk_cli_ok { return false }
+    let m1 = tool_json(rpc_tool(p_utf8, "code_check", "{}"))
+    let m1s = std.json.encode(m1)
+    if count_of(m1, "total") != 1 || !m1s.contains("\"scanned\":0") || !m1s.contains("\"omitted\":1") || !m1s.contains("invalid_utf8") { return false }
+    let m2 = tool_json(rpc_tool(p_big, "code_check", "{}"))
+    let m2s = std.json.encode(m2)
+    if count_of(m2, "total") != 0 || !m2s.contains("\"scanned\":0") || !m2s.contains("\"omitted\":1") || !m2s.contains("oversized_file") { return false }
+    let m3 = rpc_tool(p_utf8, "code_check", r#"{"scope":"changed"}"#)
+    if !m3.contains("\"isError\":true") || !m3.contains("requires a Git repository") { return false }
+
+    // 2. SQL dollar-quoted & multi-statement `CREATE FUNCTION` outline + `read --symbol` (CLI & MCP).
+    let sql_dir = "$base/s6_sql"
+    std.sys.Fs.make_dir_all(sql_dir)?
+    bsafe.fixture.write_fixture_tree(sql_dir, [
+        ("x.sql", r#"CREATE FUNCTION run() RETURNS int AS $$
+SELECT ping(1);
+$$ LANGUAGE SQL;
+"#),
+        ("pl.sql", r#"CREATE OR REPLACE FUNCTION calc(x int) RETURNS int AS $body$
+BEGIN
+  PERFORM prep();
+  RETURN ping(x);
+END;
+$body$ LANGUAGE plpgsql;
+"#),
+    ])?
+    let p_sql = Policy { root: sql_dir.clone() }
+    let ol_x = json_of(p_sql, ["outline", "x.sql", "--json"])?
+    if count_of(item(ol_x, "symbols", 0), "start_line") != 1 || count_of(item(ol_x, "symbols", 0), "end_line") != 3 { return false }
+    let rd_x = json_of(p_sql, ["read", "x.sql", "--symbol", "run", "--json"])?
+    if !field(rd_x, "content").contains(r#"$$ LANGUAGE SQL;"#) || count_of(item(rd_x, "slices", 0), "end_line") != 3 { return false }
+    let ol_pl = json_of(p_sql, ["outline", "pl.sql", "--json"])?
+    if count_of(item(ol_pl, "symbols", 0), "start_line") != 1 || count_of(item(ol_pl, "symbols", 0), "end_line") != 6 { return false }
+    let mcp_ol_x = tool_json(rpc_tool(p_sql, "code_outline", r#"{"path":"x.sql"}"#))
+    let mcp_rd_x = tool_json(rpc_tool(p_sql, "code_read", r#"{"path":"x.sql","symbol":"run"}"#))
+    if count_of(item(mcp_ol_x, "symbols", 0), "end_line") != 3 || !field(mcp_rd_x, "content").contains(r#"$$ LANGUAGE SQL;"#) { return false }
+
+    // 3. TypeScript type-assertion & `satisfies` calls with zero false positives (CLI & MCP).
+    let ts_dir = "$base/s6_ts"
+    std.sys.Fs.make_dir_all(ts_dir)?
+    bsafe.fixture.write_fixture_tree(ts_dir, [
+        ("x.ts",
+            "export function run(obj: { ping: unknown }, ping: unknown) {\n  const a = (ping as any)()\n  const b = (obj.ping as Foo<T>)()\n  const c = (ping satisfies Fn)()\n  const d = (<any>ping)()\n  const e = (<Foo<T>>obj.ping)()\n  const f = (ping as unknown as () => number)()\n  const g = ((ping as unknown) as Fn)()\n  const h = (ping as any)?.()\n  const k = (obj.ping as any)<string>()\n  const no1 = ping as any\n  const no2 = (ping as any)\n  const no3 = (ping as any + 1)()\n  const no4 = (ping as any).other()\n  const no5 = foo(ping as any)()\n  return [a, b, c, d, e, f, g, h, k, no1, no2, no3, no4, no5]\n}\n"),
+    ])?
+    let p_ts = Policy { root: ts_dir.clone(), index_cache: "$base/idx_s6_ts" }
+    let ts_cli = json_of(p_ts, ["callers", "ping", "-C", "0", "--json"])?
+    let ts_mcp = tool_json(rpc_tool(p_ts, "code_callers", r#"{"symbol":"ping","context_lines":0}"#))
+    if count_of(ts_cli, "total") != 9 || count_of(ts_mcp, "total") != 9 { return false }
+    for idx in 0..9u64 {
+        let hit = item(ts_cli, "callers", idx)
+        if field(hit, "caller") != "run" || count_of(hit, "line") != idx + 2 { return false }
+    }
+
+    // 4. Cross-language importer gating in `pack --symbol` (CLI & MCP).
+    let pack_dir = "$base/s6_pack"
+    std.sys.Fs.make_dir_all(pack_dir)?
+    bsafe.fixture.write_fixture_tree(pack_dir, [
+        ("lib.ts", "export function chosen() { return 7 }\n"),
+        ("app.ts", "import { chosen } from \"./lib\"\nexport const used = chosen\n"),
+        ("lib.py", "unrelated = 42\ndef py_only():\n    return 42\n"),
+        ("buy.py", "from lib import unrelated\n"),
+    ])?
+    let p_pack = Policy { root: pack_dir.clone(), index_cache: "$base/idx_s6_pack" }
+    let pk_cli = std.json.encode(json_of(p_pack, ["pack", "--symbol", "chosen", "--json"])?)
+    let pk_mcp = std.json.encode(tool_json(rpc_tool(p_pack, "code_pack", r#"{"symbol":"chosen"}"#)))
+    if !pk_cli.contains("lib.ts") || !pk_cli.contains("app.ts") || pk_cli.contains("buy.py") || pk_cli.contains("lib.py") { return false }
+    if !pk_mcp.contains("lib.ts") || !pk_mcp.contains("app.ts") || pk_mcp.contains("buy.py") || pk_mcp.contains("lib.py") { return false }
+    let pk_py = std.json.encode(json_of(p_pack, ["pack", "--symbol", "py_only", "--json"])?)
+    if !pk_py.contains("lib.py") || !pk_py.contains("buy.py") || pk_py.contains("lib.ts") || pk_py.contains("app.ts") { return false }
+
+    // 5. Consistent `-32602` on malformed non-object `params` across ALL MCP methods.
+    for meth in ["initialize", "ping", "tools/list", "tools/call"] {
+        for bad_val in ["false", "[]", "\"bad\"", "123"] {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$meth\",\"params\":$bad_val}"
+            let resp = respond(p_ts, req, false)
+            if !resp.contains("\"code\":-32602") || !resp.contains("invalid params: expected object") { return false }
+        }
+    }
+    for meth in ["initialize", "ping", "tools/list"] {
+        for ok_req in [
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"$meth\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"$meth\",\"params\":null}",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"$meth\",\"params\":{}}",
+        ] {
+            let resp = respond(p_ts, ok_req, false)
+            if !resp.contains("\"result\":") || resp.contains("\"error\":") { return false }
+        }
+    }
+    let unk = respond(p_ts, r#"{"jsonrpc":"2.0","id":11,"method":"bogus/method","params":false}"#, false)
+    unk.contains("\"code\":-32601")
+}
+
+/// All v2.8.0 torture checks (#62-#73), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1795,7 +1932,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?),
      ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?),
      ("TS non-null calls, TSX element text vs exprs, ambient TS decls and MCP code_glob default", v0701_stress4_ts_tsx_mcp_check("$at/v0701_stress4")?),
-     ("pack/check page_empty, SQL/paren-nonnull callers, ambient TS object-return sigs and MCP -32602", v0701_stress5_regressions_check("$at/v0701_stress5")?)]
+     ("pack/check page_empty, SQL/paren-nonnull callers, ambient TS object-return sigs and MCP -32602", v0701_stress5_regressions_check("$at/v0701_stress5")?),
+     ("check read-error honesty, SQL dollar-quote outline, TS assertion calls, pack lang-gate and MCP -32602", v0701_stress6_regressions_check("$at/v0701_stress6")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -2042,9 +2180,9 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
     }
 }
 
-test "v0701 stale bcode-idx-v1/v2/v3 snapshots are ignored and rebuilt into v4 for CLI and MCP callers" {
+test "v0701 stale bcode-idx-v1..v4 snapshots are ignored and rebuilt into v5 for CLI and MCP callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v4-up-")?
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v5-up-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stale_v1_snapshot_upgrade_check(canonical(dir.path())?)?
     }
@@ -2071,5 +2209,13 @@ test "v0701 Stress #5: pack/check page_empty, SQL/paren-nonnull callers, ambient
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s5-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress5_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #6: check read-error honesty, SQL dollar-quote outline, TS assertion calls, pack lang-gate and MCP -32602" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s6-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress6_regressions_check(canonical(dir.path())?)?
     }
 }
