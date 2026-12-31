@@ -200,9 +200,10 @@ fn cursor_refusal_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks }
     if page_error(p, ["pack", "--task", "hit", "--cursor", token.clone()]) != CURSOR_OTHER { return false }
     if !bad_request(p, "code_glob", r#"{"pattern":"*","cursor":7}"#) || !bad_request(p, "code_pack", r#"{"task":"hit","cursor":"x"}"#) { return false }
     // The sums are no signature. A cursor made up around a secret still shows only what the fence lets through.
+    let live_fp = search_checkout_tree_fp(p, Query { op: "search", arg: "hit" }, ["a.txt", "b.txt", "c.txt", "d.txt"])
     for place in [".env", "bad.pem", "../../etc/passwd", "a"] {
         let q = Query { op: "search", arg: "hit" }
-        q.cursor = next_cursor(p, q, [], Cursor { path: place.clone(), line: 1 })
+        q.cursor = next_cursor_tree(p, q, [], live_fp, Cursor { path: place.clone(), line: 1 })
         let body = execute(p, q)?
         if body.contains(MARK) || body.contains(".env") || body.contains("bad.pem") || !body.contains("d.txt") || !body.contains("\"total\":4,") { return false }
     }

@@ -271,13 +271,200 @@ fn v280_latency_schema_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Ta
     true
 }
 
-/// All v2.8.0 torture checks (#62-#65), each in its own isolated folder.
+/// #66: QA regression checks covering all 7 v2.8.0 audit blockers + newline-clipped pack & text continuation.
+fn v280_qa_regressions_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/qa_reg"
+    std.sys.Fs.make_dir_all(root)?
+
+    // Blocker 1: stale cursors MUST exit 2 (`cursor_stale_tree`) across `search --total first`, `pack` same-size edit, and batch `outline`.
+    let r1 = "$root/b1"
+    std.sys.Fs.make_dir_all(r1)?
+    bsafe.fixture.write_fixture_tree(r1, [
+        ("a.ts", "export function calcA() { return 3 }\n// needle line 1\n"),
+        ("b.ts", "export function calcB() { return 9 }\n// needle line 2\n"),
+    ])?
+    let p1 = Policy { root: r1.clone(), index_cache: "$base/idx_b1" }
+    // 1a. Prepending a matching line during `search --total first`
+    let s1 = json_of(p1, ["search", "needle", "--total", "first", "-m", "1", "--json"])?
+    let s1_cur = field(s1, "next_cursor")
+    if s1_cur == "" { return false }
+    std.sys.write_text("$r1/a.ts", "// needle prepended\nexport function calcA() { return 3 }\n// needle line 1\n")?
+    if page_error(p1, ["search", "needle", "--total", "first", "-m", "1", "--cursor", s1_cur]) != CURSOR_STALE { return false }
+    // 1b. Same-size edit (`return 3 -> return 4`) during `pack`
+    std.sys.write_text("$r1/a.ts", "export function calcA() { return 3 }\n// needle line 1\n")?
+    let pk1 = json_of(p1, ["pack", "--task", "calcA calcB", "--max-tokens", "60", "--json"])?
+    let pk1_cur = field(pk1, "next_cursor")
+    if pk1_cur == "" { return false }
+    std.sys.write_text("$r1/a.ts", "export function calcA() { return 4 }\n// needle line 1\n")?
+    if page_error(p1, ["pack", "--task", "calcA calcB", "--max-tokens", "60", "--cursor", pk1_cur]) != CURSOR_STALE { return false }
+    // 1c. Renaming a function during `outline a.ts b.ts`
+    let o1 = json_of(p1, ["outline", "a.ts", "b.ts", "--max-tokens", "180", "--json"])?
+    let o1_cur = field(o1, "next_cursor")
+    if o1_cur == "" { return false }
+    std.sys.write_text("$r1/a.ts", "export function calcX() { return 4 }\n// needle line 1\n")?
+    if page_error(p1, ["outline", "a.ts", "b.ts", "--max-tokens", "180", "--cursor", o1_cur]) != CURSOR_STALE { return false }
+
+    // Blocker 2 + Quick Polish: mandatory files + test/doc reservations under tight `--max-tokens 400`, newline-clipped with text continuation.
+    let r2 = "$root/b2"
+    std.sys.Fs.make_dir_all(r2)?
+    let big_body: str = "export function processOrdersBulk() {\n"
+    for i in 0u64..40 { big_body.push("  const orderStep$i = 'orders payload item $i'\n") }
+    big_body.push("}\n")
+    bsafe.fixture.write_fixture_tree(r2, [
+        ("src/big.ts", move big_body),
+        ("src/important.ts", "export const ORDERS_CFG = 42\n"),
+        ("tests/orders.test.ts", "test('orders flow', () => { expect(42).toBe(42) })\n"),
+        ("docs/orders.md", "# Orders Guide\n\nOrders documentation.\n"),
+    ])?
+    let p2 = Policy { root: r2.clone(), index_cache: "$base/idx_b2" }
+    let pk2_args: Vec<str> = [
+        "pack", "--task", "orders", "--must-include", "src/big.ts", "--include", "src/important.ts",
+        "--reserve-tests-pct", "25", "--reserve-docs-pct", "15", "--max-tokens", "400", "--json",
+    ]
+    let pk2 = json_of(p2, pk2_args)?
+    let pk2_content = field(pk2, "content")
+    let pk2_mand = std.json.encode(pk2.get("mandatory_included") ?? return false)
+    let pk2_cur = field(pk2, "next_cursor")
+    if !pk2_mand.contains("src/big.ts") || !pk2_mand.contains("src/important.ts") { return false }
+    if !pk2_content.contains("src/big.ts") || !pk2_content.contains("src/important.ts") ||
+        !pk2_content.contains("tests/orders.test.ts") || !pk2_content.contains("docs/orders.md") { return false }
+    if count_of(pk2, "test_budget_used") == 0 || count_of(pk2, "doc_budget_used") == 0 { return false }
+    if count_of(pk2, "tokens") > 400 || !flag(pk2, "truncated") || !pk2_cur.starts_with("bcur_v1_") { return false }
+    if !pk2_content.ends_with("\n") { return false }
+    // Text mode includes continuation instructions with `--cursor`.
+    let pk2_text = execute(p2, options([
+        "pack", "--task", "orders", "--must-include", "src/big.ts", "--include", "src/important.ts",
+        "--reserve-tests-pct", "25", "--reserve-docs-pct", "15", "--max-tokens", "400",
+    ])?.q)?
+    if !pk2_text.contains("Next page: --cursor bcur_v1_") { return false }
+    // Page 2 resumes cleanly.
+    let pk2_next = json_of(p2, [
+        "pack", "--task", "orders", "--must-include", "src/big.ts", "--include", "src/important.ts",
+        "--reserve-tests-pct", "25", "--reserve-docs-pct", "15", "--max-tokens", "400", "--cursor", pk2_cur, "--json",
+    ])?
+    if count_of(pk2_next, "returned") == 0 { return false }
+
+    // Blocker 3: Route seeding honors HTTP method (`POST /api/sku` prioritizes POST over GET even when GET sorts first).
+    let r3 = "$root/b3"
+    std.sys.Fs.make_dir_all(r3)?
+    bsafe.fixture.write_fixture_tree(r3, [
+        ("src/a_get_sku.ts", "app.get('/api/sku', function getSku() { return 'get-list' })\n"),
+        ("src/z_post_sku.ts", "app.post('/api/sku', function createSku() { return 'post-created' })\n"),
+    ])?
+    let p3 = Policy { root: r3.clone(), index_cache: "$base/idx_b3" }
+    let post_pk = json_of(p3, ["pack", "--route", "POST /api/sku", "--max-tokens", "80", "--json"])?
+    if !field(post_pk, "content").contains("z_post_sku.ts") || !field(post_pk, "content").contains("createSku") { return false }
+    let get_pk = json_of(p3, ["pack", "--route", "GET /api/sku", "--max-tokens", "80", "--json"])?
+    if !field(get_pk, "content").contains("a_get_sku.ts") || !field(get_pk, "content").contains("getSku") { return false }
+
+    // Blockers 4, 5, 6, 7: deps options, manifest comments/multiline pyproject, `--max-tokens 1` `page_empty`, MCP validation.
+    let r4 = "$root/b4"
+    std.sys.Fs.make_dir_all(r4)?
+    let pkg_blood = "Package {\n    name: \"qa\"\n    deps: [\n        // Dep { name: \"ghost_line\", source: .Path { path: \"deps/ghost_line\" } }\n        /* Dep { name: \"ghost_block\", source: .Path { path: \"deps/ghost_block\" } } */\n    ]\n}\n"
+    let pyproj = "[project]\nname = \"qa\"\ndependencies = [\n    \"extras[http]>=1\",\n    \"mypylib>=0.1\",\n]\n"
+    bsafe.fixture.write_fixture_tree(r4, [
+        ("src/main.blood", "pub fn target_cal() -> u64 { 1 }\npub fn caller_one() -> u64 { target_cal() }\n"),
+        ("package.blood", move pkg_blood),
+        ("deps/ghost_line/src/a.blood", "pub fn g1() { /* GHOST_NEEDLE */ }\n"),
+        ("deps/ghost_block/src/b.blood", "pub fn g2() { /* GHOST_NEEDLE */ }\n"),
+        ("package.json", r#"{"name":"qa","dependencies":{"mynode":"1.0.0"}}"#),
+        ("node_modules/mynode/package.json", r#"{"name":"mynode","version":"1.0.0"}"#),
+        ("node_modules/mynode/index.js", "export const a = 'DepNeedle js1'\nexport const b = 'DepNeedle js2'\n"),
+        ("node_modules/mynode/types.ts", "export type T = 'DepNeedle ts1'\n"),
+        ("pyproject.toml", move pyproj),
+        (".venv/lib/python3.12/site-packages/mypylib.py", "def helper():\n    return 'DepNeedle MYPYLIB_NEEDLE'\n"),
+    ])?
+    let p4 = Policy { root: r4.clone(), index_cache: "$base/idx_b4" }
+
+    // Blocker 5a: commented-out Blood `Dep` produces 0 matches.
+    let ghost = json_of(p4, ["deps-search", "GHOST_NEEDLE", "--json"])?
+    if count_of(ghost, "total") != 0 { return false }
+    // Blocker 5b: multiline `pyproject.toml` with `"extras[http]>=1"` discovers `"mypylib>=0.1"`.
+    let mypy = json_of(p4, ["deps-search", "MYPYLIB_NEEDLE", "--json"])?
+    if count_of(mypy, "total") != 1 || field(item(mypy, "matches", 0), "dep_name") != "mypylib" { return false }
+
+    // Blocker 4a: `--lang js` honored in `search --deps`.
+    let only_js = json_of(p4, ["search", "DepNeedle", "--deps", "--lang", "js", "--json"])?
+    if count_of(only_js, "total") != 2 || count_of(only_js, "returned") != 2 || !std.json.encode(only_js).contains("index.js") || std.json.encode(only_js).contains("mypylib.py") { return false }
+    // Blocker 4b: `--all-pages` honored in `search --deps` even with `-m 1`.
+    let all_dep = json_of(p4, ["search", "DepNeedle", "--deps", "--all-pages", "-m", "1", "--json"])?
+    if count_of(all_dep, "total") != 4 || count_of(all_dep, "returned") != 4 { return false }
+    // Blocker 4c: MCP `code_search` rejects `deps:true` with `paths`.
+    if !bad_request(p4, "code_search", r#"{"pattern":"DepNeedle","deps":true,"paths":["nonexistent"]}"#) { return false }
+    // Blocker 4d: `--dep` without `--deps` rejected on CLI and MCP.
+    if complaint(["search", "DepNeedle", "--dep", "mynode"]) == "" { return false }
+    if !bad_request(p4, "code_search", r#"{"pattern":"DepNeedle","dep":"mynode"}"#) { return false }
+
+    // Blocker 6: `--max-tokens 1` returns `PAGE_EMPTY` across `callers`, `deps-search`, and `read` (CLI & MCP).
+    if page_error(p4, ["callers", "target_cal", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
+    if page_error(p4, ["deps-search", "DepNeedle", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
+    if page_error(p4, ["read", "src/main.blood", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
+    if !bad_request(p4, "code_callers", r#"{"symbol":"target_cal","max_tokens":1}"#) { return false }
+    if !bad_request(p4, "code_deps_search", r#"{"pattern":"DepNeedle","max_tokens":1}"#) { return false }
+    if !bad_request(p4, "code_read", r#"{"path":"src/main.blood","max_tokens":1}"#) { return false }
+
+    // Blocker 7: MCP rejects conflicting `limit` + `max_matches` on `code_deps_search` and empty `lines` on `code_read`.
+    bad_request(p4, "code_deps_search", r#"{"pattern":"DepNeedle","limit":1,"max_matches":2}"#) &&
+        bad_request(p4, "code_read", r#"{"path":"src/main.blood","lines":""}"#) &&
+        bad_request(p4, "code_read", r#"{"path":"src/main.blood","lines":"   "}"#)
+}
+
+/// All v2.8.0 torture checks (#62-#66), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let at = "$base/v280"
     [("F33 seeded pack (--route/--symbol/--must-include/reserves) and deps-search", v280_pack_deps_check("$at/pack_deps")?),
      ("L08 repo-relative --glob and --lines START..END alias", v280_l08_glob_lines_check("$at/l08")?),
      ("V06/F33 live-fresh callers and V14 opaque cursor zero-path-leak/stale-tree", v280_callers_v14_check("$at/callers")?),
-     ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?)]
+     ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?),
+     ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?)]
+}
+
+test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v280-qa-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        assert v280_qa_regressions_check(base)?
+        let r = "$base/cli_json"
+        std.sys.Fs.make_dir_all(r)?
+        bsafe.fixture.write_fixture_tree(r, [
+            ("a.ts", "export function calcA() { return 3 }\n// needle 1\n"),
+            ("b.ts", "export function calcB() { return 9 }\n// needle 2\n"),
+            ("package.json", r#"{"name":"qa","dependencies":{"mynode":"1.0.0"}}"#),
+            ("node_modules/mynode/index.js", "export const x = 'DepNeedle'\n"),
+            ("src/c.blood", "pub fn cal_fn() {}\npub fn use_fn() { cal_fn() }\n"),
+        ])?
+        let p = Policy { root: r.clone(), index_cache: "$base/idx_cli" }
+        let s_cur = field(json_of(p, ["search", "needle", "--total", "first", "-m", "1", "--json"])?, "next_cursor")
+        let pk_cur = field(json_of(p, ["pack", "--task", "calcA calcB", "--max-tokens", "60", "--json"])?, "next_cursor")
+        let o_cur = field(json_of(p, ["outline", "a.ts", "b.ts", "--max-tokens", "180", "--json"])?, "next_cursor")
+        std.sys.write_text("$r/a.ts", "// needle 0\nexport function calcX() { return 4 }\n// needle 1\n")?
+        let bytes = std.sync.Atomic.new(0u64)
+        provide { std.sys.Stdio.Capture } {
+            let stale_cases: Vec<Vec<str>> = [
+                ["search", "needle", "--total", "first", "-m", "1", "--repo", r.clone(), "--cursor", s_cur, "--json"],
+                ["pack", "--task", "calcA calcB", "--max-tokens", "60", "--repo", r.clone(), "--cursor", pk_cur, "--json"],
+                ["outline", "a.ts", "b.ts", "--max-tokens", "180", "--repo", r.clone(), "--cursor", o_cur, "--json"],
+            ]
+            for args in stale_cases {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_counted(args, bytes) == 2
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"cursor_stale_tree\"")
+            }
+            let empty_cases: Vec<Vec<str>> = [
+                ["callers", "cal_fn", "--max-tokens", "1", "--repo", r.clone(), "--json"],
+                ["deps-search", "DepNeedle", "--max-tokens", "1", "--repo", r.clone(), "--json"],
+                ["read", "a.ts", "--max-tokens", "1", "--repo", r.clone(), "--json"],
+            ]
+            for args in empty_cases {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_counted(args, bytes) == 2
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"page_empty\"")
+            }
+        }
+    }
 }
 
 test "v280 F33 seeded pack and declared package deps-search" {

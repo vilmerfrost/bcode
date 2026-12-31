@@ -237,6 +237,7 @@ priv fn configure_search_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitEr
     q.base = field(v, "base")
     q.deps = flag(v, "deps")
     q.dep_filter = str_or_array(v, "dep")?
+    if !q.dep_filter.is_empty() && !q.deps { fail bgit.bad_args("dep requires deps: true") }
     if flag(v, "no_total") { q.total_mode = "never" }
     q.all_pages = flag(v, "all_pages")
 }
@@ -266,6 +267,9 @@ priv fn configure_callers_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitE
 }
 
 priv fn configure_deps_search_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
+    let has_lim = if v.get_view("limit") is .Some(x) { !x.is_null() } else { false }
+    let has_mm = if v.get_view("max_matches") is .Some(x) { !x.is_null() } else { false }
+    if has_lim && has_mm { fail bgit.bad_args("use limit or max_matches, never both") }
     let pats = strings(v, "patterns")?
     if !pats.is_empty() {
         for p_item in pats {
@@ -333,13 +337,16 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             let has_start = if v.get_view("start_line") is .Some(x) { !x.is_null() } else { false }
             let has_end = if v.get_view("end_line") is .Some(x) { !x.is_null() } else { false }
             let picked = has_start || has_end || q.start != 1 || q.end != std.u64.MAX
-            let lines_arg = field(v, "lines")
-            if lines_arg != "" {
-                if picked { fail bgit.bad_args("use lines or start_line/end_line, never both") }
-                let (a, b) = parse_lines_range(lines_arg)?
-                q.start = a
-                q.end = b
-                picked = true
+            if v.get_view("lines") is .Some(lx) {
+                if !lx.is_null() {
+                    let lines_arg = lx.as_str() ?? fail bgit.bad_args("wrong type for lines, expected string")
+                    if lines_arg.trim().is_empty() { fail bgit.bad_args("empty lines range; expected START..END (e.g. 10..20)") }
+                    if picked { fail bgit.bad_args("use lines or start_line/end_line, never both") }
+                    let (a, b) = parse_lines_range(lines_arg)?
+                    q.start = a
+                    q.end = b
+                    picked = true
+                }
             }
             let has_sec = q.section != "" || !q.sections.is_empty()
             let ways = (if picked { 1u64 } else { 0 }) + (if q.symbol != "" { 1u64 } else { 0 }) + (if has_sec { 1u64 } else { 0 }) + (if q.around_line > 0 { 1u64 } else { 0 })

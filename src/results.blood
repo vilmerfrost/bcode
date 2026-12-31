@@ -46,9 +46,7 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
             let newline = i + 1 < lines.len()
             let size = lines[i].len() + (if separator { 1 } else { 0 }) + (if newline { 1 } else { 0 })
             if size > cap - out.body.len() {
-                // A prefix is useful only when no complete line fits. Never count it in slices.
-                if out.body.is_empty() { out.body.push(lines[i][..lines[i].floor_char_boundary(cap)]) }
-                else { out.next_slice = si; out.next_line = i + 1 }
+                if !out.body.is_empty() { out.next_slice = si; out.next_line = i + 1 }
                 out.cut = true
                 break
             }
@@ -85,6 +83,7 @@ const READ_CUT: str = "[truncated: read budget reached. Narrow with --start N --
 
 fn read_answer_with(q: Query, extra: str, data: str, cap: u64, next_fn: (Page) -> str) -> str fails { bgit.GitError } {
     let part = page(ranges(q)?, data, cap)
+    if part.cut && part.spans.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next = next_fn(part)
     if q.json {
         let digest = "\"sha256\":${quoted(sha256_hex(data))},\"bytes\":${data.len()},$extra"
@@ -372,11 +371,41 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
     "{\"path\":${quoted(q.arg)},\"language\":${quoted(lang)},\"total_lines\":${bcode.code.line_count(data)},$extra\"symbols\":[${std.text.join(rows.items, ",")}],\"count\":$shown,\"returned\":$shown,\"total\":$total,\"tokens\":${rows.used},\"truncated\":${rows.cut}$next_cur}"
 }
 
+priv struct BatchOutlineLoaded {
+    ok: bool = false
+    real: str = ""
+    data: str = ""
+    hash: str = ""
+    err_code: str = ""
+    err_msg: str = ""
+}
+
 /// Multi-path batched outline (`outline path1 path2 ...` / MCP `code_outline` with `paths`).
+/// Revalidates live content hashes across all target files so any edit between pages returns `cursor_stale_tree`.
 fn batch_outline_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if q.paths.len() > MAX_TARGETS { fail bgit.bad_args("at most $MAX_TARGETS paths") }
     let req = outline_cursor_req(p, q)
-    let pc = decode_page_cursor(q.cursor, req)?
+    let loaded: Vec<BatchOutlineLoaded> = []
+    let fp_raw = std.bytes.Bytes.new()
+    for raw_path in q.paths {
+        let entry = try {
+            let real = working_path(p, raw_path, q.rev)?
+            let data = source(p, real, q.rev, MAX_FILE)?
+            let h = sha256_hex(data)
+            BatchOutlineLoaded { ok: true, real, data, hash: h }
+        } catch { bgit.GitError { code, message } => {
+            let why = failure_text(code, message)
+            let msg = if why == "" { code.slug() } else { why }
+            BatchOutlineLoaded { ok: false, hash: "err:${code.slug()}", err_code: code.slug(), err_msg: msg }
+        } }
+        fp_raw.push_str(raw_path)
+        fp_raw.push_byte(0)
+        fp_raw.push_str(entry.hash)
+        fp_raw.push_byte('\n')
+        loaded.push(move entry)
+    }
+    let tree_fp = bsafe.handle.tree_fingerprint(["outline-batch", std.enc.hex_32(std.crypto.sha256(fp_raw))])
+    let pc = decode_page_cursor_tree(q.cursor, req, tree_fp)?
     let total = q.paths.len()
     let rows: Vec<str> = []
     let used: u64 = 0
@@ -386,28 +415,25 @@ fn batch_outline_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str n
         let raw_path = q.paths[idx]
         let room = if cap > used { cap - used } else { 0u64 }
         if room == 0 && !rows.is_empty() { cut = true; next_idx = idx; break }
-        let one_row = try {
-            let real = working_path(p, raw_path, q.rev)?
-            let data = source(p, real, q.rev, MAX_FILE)?
+        let entry = loaded[idx]
+        let one_row = if entry.ok {
             let sub = q.clone()
-            sub.arg = real.clone()
+            sub.arg = entry.real.clone()
             sub.paths = []
             sub.cursor = ""
-            let out = outline_answer(p, sub, data, if room > 0 { room } else { cap })?
+            let out = outline_answer(p, sub, entry.data, if room > 0 { room } else { cap })?
             if q.json { out } else { "==> $raw_path <==\n$out" }
-        } catch { bgit.GitError { code, message } => {
+        } else {
             failed += 1
-            let why = failure_text(code, message)
-            let msg = if why == "" { code.slug() } else { why }
-            if q.json { "{\"path\":${quoted(raw_path)},\"error\":${quoted(code.slug())},\"message\":${quoted(msg)}}" }
-            else { "==> $raw_path <==\n[error: $msg]" }
-        } }
+            if q.json { "{\"path\":${quoted(raw_path)},\"error\":${quoted(entry.err_code)},\"message\":${quoted(entry.err_msg)}}" }
+            else { "==> $raw_path <==\n[error: ${entry.err_msg}]" }
+        }
         let extra: u64 = if rows.is_empty() { 0 } else { 1 }
         if !rows.is_empty() && used + one_row.len() + extra > cap { cut = true; next_idx = idx; break }
         used += one_row.len() + extra
         rows.push(move one_row)
     }
-    let next_tok = if cut && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let next_tok = if cut && next_idx > pc.offset { encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx }) } else { "" }
     if !q.json {
         let body = std.text.join(rows, "\n\n")
         if cut && next_tok != "" { return "$body\n[truncated: next page --cursor $next_tok]" }
@@ -688,6 +714,8 @@ test "read budgets count only complete lines including their original endings" {
     assert read_answer(q, "", data, 7)?.contains(r#""end_line":2}],"content":"\n🙂\r\n","tokens":7,"truncated":true"#)
     assert read_answer(q, "", data, 8)?.contains(r#""end_line":3}],"content":"\n🙂\r\nx","tokens":8,"truncated":false"#)
     q.start = 2
-    assert read_answer(q, "", data, 3)?.contains(r#""slices":[],"content":"","tokens":0,"truncated":true"#)
-    assert read_answer(q, "", data, 4)?.contains(r#""slices":[],"content":"🙂","tokens":4,"truncated":true"#)
+    for tiny in [1u64, 3u64, 4u64] {
+        let err = try { let _ = read_answer(q, "", data, tiny)?; "" } catch { bgit.GitError { message, .. } => message.clone() }
+        assert err == PAGE_EMPTY
+    }
 }

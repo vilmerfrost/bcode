@@ -335,6 +335,12 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             continue
         }
         let part = page(one.want, texts[one.file], budget[i])
+        if part.cut && part.spans.is_empty() {
+            cut = true
+            failed += 1
+            rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":\"bad_args\",\"code\":\"page_empty\",\"message\":${quoted(PAGE_EMPTY)}}" } else { "==> ${one.path} <==\n[error: $PAGE_EMPTY]\n" })
+            continue
+        }
         used += part.body.len()
         if part.cut { cut = true }
         let next = read_next_cursor(one.req, digests[one.file], 0, part)

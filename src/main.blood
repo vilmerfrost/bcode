@@ -195,6 +195,8 @@ Usage: bcode deps-search [-e PATTERN]... PATTERN [OPTIONS]
   -F, --fixed-strings         literal pattern (default)
   --regex                     regular expression
   -g GLOB, --glob GLOB        include or !exclude globs inside packages (repeatable)
+  --lang LANG                 filter by language (blood, python, ts, js, vue, c, shell, sql, bicep, md)
+  --all-pages                 walk pages automatically up to the 4 MiB safety ceiling
   -m N, --limit N             max matches per page (default 100)
   --cursor TOKEN              continue from next_cursor
   --repo DIR  --max-tokens N  --json  --config FILE
@@ -308,7 +310,8 @@ fn takes_value(op: str, key: str) -> bool {
         "--limit" => op == "search" || op == "deps-search" || op == "git" || op == "dependency" || op == "callers",
         "--cursor" => op == "search" || op == "deps-search" || op == "glob" || op == "read" || op == "outline" || op == "pack" || op == "tree" || op == "dependency" || op == "git" || op == "check" || op == "callers",
         "--context" => op == "search" || op == "read" || op == "callers",
-        "--before-context" | "--after-context" | "--total" | "--lang" => op == "search",
+        "--before-context" | "--after-context" | "--total" => op == "search",
+        "--lang" => op == "search" || op == "deps-search",
         "--base" => op == "search" || op == "check",
         "--scope" => op == "check",
         "--kind" | "--min-lines" => op == "outline",
@@ -505,6 +508,7 @@ priv fn apply_bool_flag(mut q: Query, key: str) -> bool {
             "--regex" => { q.regex = true; return true }
             "--ignore-case" => { q.ignore_case = true; return true }
             "--fixed-strings" => return true
+            "--all-pages" => { q.all_pages = true; return true }
             _ => {}
         }
     }
@@ -605,6 +609,7 @@ fn options(raw: Vec<str>) -> Options fails { bgit.GitError } {
     }
     if o.q.stats && o.q.arg == "" { o.q.arg = "*" }
     if o.q.regex && seen.contains("--fixed-strings") { fail bgit.bad_args("use --regex or -F, never both") }
+    if o.q.op == "search" && !o.q.dep_filter.is_empty() && !o.q.deps { fail bgit.bad_args("--dep requires --deps") }
     if seen.contains("--no-total") && seen.contains("--total") { fail bgit.bad_args("use --no-total or --total, never both") }
     if o.q.op == "pack" && o.q.reserve_tests_pct + o.q.reserve_docs_pct > 100 {
         fail bgit.bad_args("reserve percentages must sum to at most 100")

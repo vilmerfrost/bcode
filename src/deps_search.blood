@@ -88,9 +88,66 @@ priv fn balanced_dep_block(rest: str) -> str {
     rest.clone()
 }
 
+/// Strip Blood `//` line comments and nested `/* ... */` block comments while preserving string literals.
+priv fn strip_blood_comments(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    let n = src.len()
+    let in_str = false
+    let block_depth: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if block_depth > 0 {
+            if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+                block_depth += 1
+                i += 2
+            } else if c == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+                block_depth -= 1
+                if block_depth == 0 { out.push_byte(' ') }
+                i += 2
+            } else {
+                if c == '\n' { out.push_byte('\n') }
+                i += 1
+            }
+            continue
+        }
+        if in_str {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                out.push_byte(src.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            block_depth = 1
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    bcode.util.text(out)
+}
+
 /// Discover dependencies declared in `package.blood` (local `.Path` deps + cached `package.lock` Blood deps).
 priv fn collect_blood_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen: Set<str>, mut unresolved: Vec<str>) needs { std.sys.Fs } {
-    let text = working(p, "package.blood") ?? return
+    let raw = working(p, "package.blood") ?? return
+    let text = strip_blood_comments(raw)
     let parts = text.split("Dep {")
     for idx in 1..parts.len() {
         let body = balanced_dep_block(parts[idx])
@@ -167,27 +224,43 @@ priv fn collect_pyproject_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen:
             in_poetry = line.starts_with("[tool.poetry.dependencies]") || line.starts_with("[tool.poetry.group.")
             continue
         }
-        if line.starts_with("dependencies") && line.contains("[") {
-            in_deps_array = true
+        let scan_start: u64 = 0
+        if !in_deps_array {
+            let eq = line.find("=") ?? line.len()
+            if eq < line.len() && line[..eq].trim() == "dependencies" {
+                let br = line.find_from("[", eq + 1) ?? line.len()
+                if br < line.len() {
+                    in_deps_array = true
+                    scan_start = br + 1
+                }
+            }
         }
         if in_deps_array {
-            // Pull all double- or single-quoted strings on the line.
-            let i: u64 = 0
+            // Pull quoted strings and stop ONLY on an unquoted `]` (ignoring `]` inside strings or `#` comments).
+            let i = scan_start
             while i < line.len() {
                 let c = line.byte(i)
+                if c == '#' { break }
                 if c == '"' || c == '\'' {
                     let q = c
                     let start = i + 1
                     i += 1
-                    while i < line.len() && line.byte(i) != q { i += 1 }
+                    while i < line.len() {
+                        let ch = line.byte(i)
+                        if q == '"' && ch == '\\' && i + 1 < line.len() { i += 2; continue }
+                        if ch == q { break }
+                        i += 1
+                    }
                     if i < line.len() {
                         let dep = pep508_name(line[start..i].clone())
                         if dep != "" && !names.contains(dep) { names.push(move dep) }
                     }
+                } else if c == ']' {
+                    in_deps_array = false
+                    break
                 }
                 i += 1
             }
-            if line.contains("]") { in_deps_array = false }
             continue
         }
         if in_poetry {
@@ -255,13 +328,23 @@ priv fn search_one_dep(p: Policy, q: Query, finder: Finder, glob: Filters, dep: 
         [f.path.clone() for f in checkout_files(own, glob, Walk { stat: false, ignore: false, nested: false })?]
     }
     let files = [path.clone() for path in raw_paths if !path.ends_with(".min.js") && glob.matches(path)]
+    let want_lang = if q.lang != "" { normalize_lang(q.lang) } else { "" }
+    let chunk_cap: u64 = if q.all_pages { 16384 } else { 512 }
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
     let rounds = std.tasks.par_map(make_chunks(files.len(), workers)) { span =>
         let part: Vec<DepHit> = []
         let scanned: u64 = 0
         for idx in span.0..span.1 {
             let path = files[idx]
+            if want_lang != "" {
+                let ext_lang = if is_markdown(path) { "markdown" } else { language(path) }
+                if ext_lang != "text" && ext_lang != want_lang { continue }
+            }
             let data = try { working(own, path)? } catch { bgit.GitError { .. } => continue }
+            if want_lang != "" {
+                let actual = if is_markdown(path) { "markdown" } else { language_of(path, data) }
+                if actual != want_lang { continue }
+            }
             scanned += 1
             let found = find_lines(q, finder, data, 0, REGEX_FUEL, spent)
             if found.total == 0 { continue }
@@ -273,7 +356,7 @@ priv fn search_one_dep(p: Policy, q: Query, finder: Finder, glob: Filters, dep: 
                     dep_name: dep.dep_name.clone(), ecosystem: dep.ecosystem.clone(), version: dep.version.clone(),
                     source: dep.source.clone(), path: path.clone(), line: h.line, text,
                 })
-                if part.len() >= 512 { break }
+                if part.len() >= chunk_cap { break }
             }
         }
         (move part, scanned)
@@ -299,6 +382,10 @@ priv fn order_dep_hits(a: DepHit, b: DepHit) -> std.Ordering {
 
 /// Package dependency search (`bcode deps-search` / `bcode search --deps` / MCP `code_deps_search`).
 fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    if !q.paths.is_empty() { fail bgit.bad_args("paths cannot be combined with deps:true") }
+    if q.all_pages && q.cursor != "" { fail bgit.bad_args("use --all-pages or --cursor, never both") }
+    if q.rev != "" { fail bgit.bad_args("--ref cannot be combined with --deps") }
+    if q.changed_only || q.base != "" { fail bgit.bad_args("--changed-only/--base cannot be combined with --deps") }
     let search_q = q.clone()
     if search_q.patterns.is_empty() && search_q.arg != "" { search_q.patterns.push(search_q.arg.clone()) }
     if search_q.arg == "" && !search_q.patterns.is_empty() { search_q.arg = search_q.patterns[0].clone() }
@@ -323,7 +410,7 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
 
     let req = page_req_sum(
         "deps-search", p.root,
-        [search_q.arg.clone()],
+        [search_q.arg.clone(), search_q.lang.clone()],
         [search_q.globs.clone(), search_q.patterns.clone(), search_q.dep_filter.clone()],
         [search_q.regex, search_q.ignore_case]
     )
@@ -344,7 +431,10 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
     let used: u64 = 0
     let more = false
     let next_idx: u64 = 0
-    let lim = if search_q.limit == 0 { 100u64 } else { search_q.limit }
+    let effective_cap = if search_q.all_pages {
+        std.num.min(MAX_ALL_PAGES_BYTES - 4096, std.num.max(cap * MAX_ALL_PAGES_COUNT, cap))
+    } else { cap }
+    let lim = if search_q.all_pages { 1000000u64 } else if search_q.limit == 0 { 100u64 } else { search_q.limit }
     for idx in pc.offset..hits.len() {
         if rows.len() >= lim { more = true; next_idx = idx; break }
         let h = hits[idx]
@@ -354,10 +444,11 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
             "[${h.dep_name} (${h.source})] ${h.path}:${h.line}:${h.text}"
         }
         let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
-        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        if used + row.len() + extra > effective_cap { more = true; next_idx = idx; break }
         used += row.len() + extra
         rows.push(move row)
     }
+    if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
     let mode = if search_q.regex { "regex" } else { "literal" }
     if !search_q.json {
@@ -368,6 +459,7 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
         }
         return body
     }
+    let capped_kv = if search_q.all_pages && more { "\"all_pages_capped\":true," } else { "" }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"mode\":${quoted(mode)},\"deps_searched\":${std.json.encode(deps_searched)},\"deps_unresolved\":${std.json.encode(unres_filtered)},\"files_searched\":$files_searched,\"tokens\":$used,\"truncated\":$more$next_cur}"
+    "{\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"mode\":${quoted(mode)},\"deps_searched\":${std.json.encode(deps_searched)},\"deps_unresolved\":${std.json.encode(unres_filtered)},\"files_searched\":$files_searched,$capped_kv\"tokens\":$used,\"truncated\":$more$next_cur}"
 }

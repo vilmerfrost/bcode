@@ -14,10 +14,10 @@ const MAX_ALL_PAGES_BYTES: u64 = 4194304
 const MAX_ALL_PAGES_COUNT: u64 = 256
 
 /// `from` is the place behind which this page starts.
-struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64>, from: Cursor = Cursor {}, skip_before: bool = false }
+struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64>, from: Cursor = Cursor {}, skip_before: bool = false, file_hashes: Vec<str> = [] }
 
 /// What a worker makes of one file. `data` stays only when rows are cut from it.
-struct Looked { index: u64, skipped: bool = false, searched: bool = false, data: str = "", found: Found = Found {}, syms: Vec<bcode.code.Sym> = [], doc: Option<Doc> = .None, size: u64 = 0 }
+struct Looked { index: u64, skipped: bool = false, searched: bool = false, data: str = "", hash: str = "", found: Found = Found {}, syms: Vec<bcode.code.Sym> = [], doc: Option<Doc> = .None, size: u64 = 0 }
 
 fn skipped_text(reason: str) -> bool { reason == "invalid UTF-8" || reason == "file over ${MAX_FILE / 1048576} MiB" }
 
@@ -64,6 +64,7 @@ priv fn collect(q: Query, files: Vec<str>, move round: Vec<Vec<Looked>>, mut sca
     }
     for part in move round {
         for item in move part {
+            if item.hash != "" && item.index < scan.file_hashes.len() { scan.file_hashes[item.index] = item.hash.clone() }
             if item.skipped { scan.rows.skipped += 1; continue }
             if item.searched { scan.rows.files_searched += 1 }
             if q.op == "pack" { scan.index.add(item.size, move item.doc); continue }
@@ -74,16 +75,51 @@ priv fn collect(q: Query, files: Vec<str>, move round: Vec<Vec<Looked>>, mut sca
     }
 }
 
+priv fn lang_ext_skip(q: Query, path: str) -> bool {
+    if q.lang == "" { return false }
+    let want = normalize_lang(q.lang)
+    let ext_lang = if is_markdown(path) { "markdown" } else { language(path) }
+    ext_lang != "text" && ext_lang != want
+}
+
 /// Whether `path` can be skipped before opening during `scan_checkout`/`scan_revision`.
 priv fn can_skip_file(scan: Scan, q: Query, path: str) -> bool {
     if scan.skip_before && scan.from.path != "" && path < scan.from.path { return true }
-    if q.lang != "" {
-        let want = normalize_lang(q.lang)
-        let ext_lang = if is_markdown(path) { "markdown" } else { language(path) }
-        // Only skip when the file has a known different extension; extensionless files may have a shebang.
-        if ext_lang != "text" && ext_lang != want { return true }
+    lang_ext_skip(q, path)
+}
+
+/// Combine sorted `(rel_path, content_hash)` entries into a `V14` `tree_fingerprint`.
+priv fn finalize_search_tree_fp(files: [str], hashes: [str]) -> str {
+    let raw = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        let h = if i < hashes.len() { hashes[i] } else { "" }
+        if h == "" { continue }
+        raw.push_str(files[i])
+        raw.push_byte(0)
+        raw.push_str(h)
+        raw.push_byte('\n')
     }
-    false
+    let hex = std.enc.hex_32(std.crypto.sha256(raw))
+    bsafe.handle.tree_fingerprint(["search", hex])
+}
+
+/// Compute content-hash `tree_fingerprint` across all candidate files in scope (parallel, without touching `files_searched`).
+fn search_checkout_tree_fp(p: Policy, q: Query, files: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let hashes = Vec.filled(files.len(), "")
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let rounds = std.tasks.par_map(make_chunks(files.len(), workers)) { span =>
+        let part: Vec<(u64, str)> = []
+        for idx in span.0..span.1 {
+            if lang_ext_skip(q, files[idx]) { continue }
+            let h = try { sha256_hex(working(p, files[idx])?) } catch { bgit.GitError { .. } => "!" }
+            part.push((idx, move h))
+        }
+        move part
+    }
+    for part in move rounds {
+        for pair in move part { hashes[pair.0] = pair.1 }
+    }
+    finalize_search_tree_fp(files, hashes)
 }
 
 fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
@@ -96,10 +132,15 @@ fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64)
             for index in base + span.0..base + span.1 {
                 if can_skip_file(scan, q, files[index]) { continue }
                 let data = try { working(p, files[index])? } catch { bgit.GitError { message, .. } => {
-                    if skipped_text(message) { part.push(Looked { index, skipped: true }) }
+                    part.push(Looked { index, skipped: skipped_text(message), hash: "!" })
                     continue
                 } }
-                let .Some(item) = look_at(p, q, scan, index, files[index], data, cap) else { continue }
+                let file_hash = sha256_hex(data)
+                let .Some(item) = look_at(p, q, scan, index, files[index], data, cap) else {
+                    part.push(Looked { index, hash: move file_hash })
+                    continue
+                }
+                item.hash = move file_hash
                 if !item.found.hits.is_empty() { item.data = move data }
                 part.push(move item)
             }
@@ -194,21 +235,20 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
         effective_scope: eff_scope,
     }
     let scan = Scan { rows, find: if q.op == "search" { pattern(q)? } else { Finder { re: .None } }, index: corpus(q.arg), spent: std.sync.Atomic.new(0u64) }
-    if q.rev == "" && q.op != "pack" { scan.from = resume(p, q, glob.scopes)? }
-    if scan.from.has_snapshot && !scan.from.snapshot_patterns.is_empty() {
-        scan.rows.pattern_totals = scan.from.snapshot_patterns.clone()
-        scan.rows.pattern_totals_frozen = true
-    }
+    let search_fp = search_tree_fp(q)
+    let scanned_files: Vec<str> = []
+    if q.rev == "" && q.op == "glob" { scan.from = resume(p, q, glob.scopes)? }
     let changed_filter: Option<Set<str>> = if q.op == "search" && (q.changed_only || q.base != "") { .Some(changed_path_set(p, q)?) } else { .None }
     if q.op == "pack" && q.arg == "" {
-        return pack_answer(p, q, glob.scopes, mut scan.index, cap, false)?
+        return pack_answer(p, q, glob.scopes, mut scan.index, cap, false, [], [])?
     }
     if q.rev != "" {
         let r = repository(p)?
         defer bgit.close(move r)
         let oid = r.resolve(q.rev)?
         q.rev = oid.hex()
-        if q.op != "pack" { scan.from = resume(p, q, glob.scopes)? }
+        search_fp = search_tree_fp(q)
+        if q.op != "pack" { scan.from = resume_tree(p, q, glob.scopes, search_fp)? }
         if scan.from.has_snapshot && !scan.from.snapshot_patterns.is_empty() {
             scan.rows.pattern_totals = scan.from.snapshot_patterns.clone()
             scan.rows.pattern_totals_frozen = true
@@ -233,12 +273,29 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
             scan.rows.last = Cursor { path: f.path.clone(), file_idx: idx + 1, line: WHOLE }
         }
     } else {
-        scan.skip_before = q.total_mode == "never" || scan.from.has_snapshot
         let raw_files = [f.path.clone() for f in checkout_files(p, glob, Walk { stat: false })?]
         let files = if changed_filter is .Some(cs) { [f.clone() for f in raw_files if cs.contains(f)] } else { move raw_files }
+        if q.op == "search" && q.cursor != "" {
+            search_fp = search_checkout_tree_fp(p, q, files)
+            scan.from = resume_tree(p, q, glob.scopes, search_fp)?
+            if scan.from.has_snapshot && !scan.from.snapshot_patterns.is_empty() {
+                scan.rows.pattern_totals = scan.from.snapshot_patterns.clone()
+                scan.rows.pattern_totals_frozen = true
+            }
+        }
+        scan.skip_before = q.total_mode == "never" || scan.from.has_snapshot
         resolve_cursor_files(mut scan.from, files)
         candidates = files.len()
+        scan.file_hashes = Vec.filled(files.len(), "")
+        scanned_files = files.clone()
         scan_checkout(p, q, files, mut scan, cap)?
+        if q.op == "search" && q.cursor == "" && scan.rows.more {
+            search_fp = if scan.skip_before {
+                search_checkout_tree_fp(p, q, scanned_files)
+            } else {
+                finalize_search_tree_fp(scanned_files, scan.file_hashes)
+            }
+        }
     }
     if scan.from.has_snapshot { scan.rows.total = scan.from.snapshot_total }
     // A resumed --no-total scan can skip earlier matches.
@@ -256,7 +313,7 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
             notice.push("hint: $REGEX_HINT")
         }
     }
-    if q.op == "pack" { return pack_answer(p, q, glob.scopes, mut scan.index, cap, scan.rows.cut)? }
+    if q.op == "pack" { return pack_answer(p, q, glob.scopes, mut scan.index, cap, scan.rows.cut, scanned_files, scan.file_hashes)? }
     if scan.rows.more {
         if scan.rows.items.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
         if from_all_pages { scan.rows.all_pages_capped = true }
@@ -265,7 +322,7 @@ priv fn enumerate_once(p: Policy, mut q: Query, cap: u64, mut notice: str, from_
             scan.rows.last.snapshot_total = scan.rows.total
             scan.rows.last.snapshot_patterns = scan.rows.pattern_totals.clone()
         }
-        scan.rows.next = next_cursor(p, q, glob.scopes, scan.rows.last)
+        scan.rows.next = next_cursor_tree(p, q, glob.scopes, search_fp, scan.rows.last)
     }
     scan.rows.result(if q.op == "glob" { "files" } else { "matches" }, q.json)
 }

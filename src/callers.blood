@@ -162,10 +162,11 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
         let (matched, snippet) = snippet_for(data, h.line, ctx_lines)
         let row = if q.json { format_caller_json(h, matched, snippet) } else { format_caller_text(h, matched, snippet) }
         let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
-        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        if used + row.len() + extra > cap { more = true; next_idx = idx; break }
         used += row.len() + extra
         rows.push(move row)
     }
+    if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
 
     let next_tok = if more && next_idx > pc.offset {
         encode_page_cursor_tree(req, live.tree_fp, PageCursor { offset: next_idx })

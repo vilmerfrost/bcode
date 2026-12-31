@@ -86,8 +86,9 @@ test "pack places an exact declaration ahead of repeated calls" {
         std.sys.write_text("${p.root}/calls.blood", "fn a() { execute(); execute(); execute() }\n// example: fn execute\n")?
         std.sys.write_text("${p.root}/lib.blood", "fn other() {}\nfn execute() {\n    other()\n}\n")?
         let body = execute(p, Query { op: "pack", arg: "fn execute", json: false, budget: 36 })?
-        assert body.starts_with("lib.blood:2..4\nfn execute")
-        assert body.len() <= 36
+        assert body.starts_with("lib.blood:2..4\nfn execute() {\n")
+        let cut_at = body.find("[truncated:") ?? body.len()
+        assert cut_at <= 36 && body.contains("Next page: --cursor ")
         let single = execute(p, Query { op: "pack", arg: "execute", json: false, budget: 36 })?
         assert single.starts_with("lib.blood:2..4")
     }

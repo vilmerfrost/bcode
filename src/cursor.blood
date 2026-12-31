@@ -168,11 +168,10 @@ priv fn search_tree_fp(q: Query) -> str {
     if q.rev == "" { "checkout" } else { "rev:${q.rev}" }
 }
 
-/// Build an opaque `bcur_v1_...` cursor for search/glob with ZERO plaintext path bytes.
-fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
+/// Build an opaque `bcur_v1_...` cursor for search/glob bound to `tree_fp` with ZERO plaintext path bytes.
+fn next_cursor_tree(p: Policy, q: Query, scopes: Vec<str>, tree_fp: str, last: Cursor) -> str {
     let req = request_sum(p, q, scopes)
     let ph = if last.path_hash != "" { last.path_hash.clone() } else { path_digest_16(last.path) }
-    let tree = search_tree_fp(q)
     if last.has_snapshot {
         let hint = "s:$ph:${last.file_idx}"
         if last.snapshot_patterns.len() > 1 {
@@ -180,12 +179,17 @@ fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
             let candidate = "$hint:p:$p_str"
             if candidate.len() <= 64 { hint = move candidate }
         }
-        let tok = bsafe.handle.CursorToken.new(req, tree, std.num.min(last.line, WHOLE), last.snapshot_total, hint)
+        let tok = bsafe.handle.CursorToken.new(req, tree_fp, std.num.min(last.line, WHOLE), last.snapshot_total, hint)
         return bsafe.handle.encode_cursor(tok)
     }
     let hint = "h:$ph"
-    let tok = bsafe.handle.CursorToken.new(req, tree, std.num.min(last.line, WHOLE), last.file_idx, hint)
+    let tok = bsafe.handle.CursorToken.new(req, tree_fp, std.num.min(last.line, WHOLE), last.file_idx, hint)
     bsafe.handle.encode_cursor(tok)
+}
+
+/// Build an opaque `bcur_v1_...` cursor for search/glob with default tree fingerprint.
+fn next_cursor(p: Policy, q: Query, scopes: Vec<str>, last: Cursor) -> str {
+    next_cursor_tree(p, q, scopes, search_tree_fp(q), last)
 }
 
 priv fn is_hex_16(s: str) -> bool {
@@ -197,13 +201,12 @@ priv fn is_hex_16(s: str) -> bool {
     true
 }
 
-/// Decode and revalidate a search/glob `bcur_v1_...` cursor.
-fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError } {
+/// Decode and revalidate a search/glob `bcur_v1_...` cursor against `tree_fp`.
+fn resume_tree(p: Policy, q: Query, scopes: Vec<str>, tree_fp: str) -> Cursor fails { bgit.GitError } {
     if q.cursor == "" { return Cursor {} }
     check_canonical_cursor(q.cursor)?
     let req = request_sum(p, q, scopes)
-    let tree = search_tree_fp(q)
-    let tok = match bsafe.handle.decode_and_revalidate_cursor(q.cursor, req, tree) {
+    let tok = match bsafe.handle.decode_and_revalidate_cursor(q.cursor, req, tree_fp) {
         .Ok(t) => t,
         .Err(e) => fail map_cursor_err(e),
     }
@@ -229,6 +232,11 @@ fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError
         return Cursor { path_hash: parts[1].clone(), file_idx: fidx, line: tok.offset, snapshot_total: tok.limit, has_snapshot: true, snapshot_patterns: pats }
     }
     fail bgit.bad_args(CURSOR_BAD)
+}
+
+/// Decode and revalidate a search/glob `bcur_v1_...` cursor with default tree fingerprint.
+fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError } {
+    resume_tree(p, q, scopes, search_tree_fp(q))?
 }
 
 /// Fixed texts without a path or a value of the caller. JSON errors may carry them.
