@@ -953,6 +953,104 @@ fn v0701_js_regex_div_check(base: str) -> bool
         let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(sym)},\"context_lines\":0}"))
         if count_of(mcp_v, "total") != 0 || count_of(mcp_v, "returned") != 0 { return false }
     }
+    v0701_js_expr_brace_and_postfix_check(base)?
+}
+
+/// Astra QA Re-Check #3: expression-brace classification (`function() {}`, `class {}`, ternary `: {}`,
+/// `export default {}`, `async function f() {}`, `class C extends B {}`, `+{}\n/`) vs statement blocks
+/// (`{} /"/`, `function g() {} /"/`, `if (x) {} /"/`, `label: {} /"/`, `class C {} /"/`) and postfix
+/// `++`/`--` edge cases (`a!++ /`, `obj.return++ /`, `of++ /`) across CLI, MCP, and saved snapshots.
+fn v0701_js_expr_brace_and_postfix_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v0701_js_expr_brace"
+    std.sys.Fs.make_dir_all(root)?
+    let fn_expr = "export function fn_expr_foo() {}\nconst q = function() {} / fn_expr_foo() / 2\n"
+    let cls_expr = "export function cls_expr_foo() {}\nconst q = class {} / cls_expr_foo() / 2\n"
+    let tern_obj = "export function tern_obj_foo() {}\nconst q = false ? 0 : {valueOf: () => 10} / tern_obj_foo() / 2\n"
+    let exp_def = "export function exp_def_foo() {}\nexport default {} / exp_def_foo() / 2\n"
+    let async_fn = "export function async_fn_foo() {}\nconst q = async function f() {} / async_fn_foo() / 2\n"
+    let cls_ext = "export function cls_ext_foo() {}\nconst q = class C extends B {} / cls_ext_foo() / 2\n"
+    let plus_nl = "export function plus_nl_foo() {}\nconst q = +{}\n/ plus_nl_foo() / 2\n"
+    let bang_inc = "export function bang_inc_foo() {}\nconst q = a!++ / bang_inc_foo() / 2\n"
+    let dot_ret = "export function dot_ret_foo() {}\nconst q = obj.return++ / dot_ret_foo() / 2\n"
+    let of_inc = "export function of_inc_foo() {}\nconst q = of++ / of_inc_foo() / 2\n"
+    let blk_re = "export function blk_re_foo() {}\n{} /\"/; blk_re_foo()\n"
+    let fnd_re = "export function fnd_re_foo() {}\nfunction g() {} /\"/; fnd_re_foo()\n"
+    let if_re = "export function if_re_foo() {}\nif (x) {} /\"/; if_re_foo()\n"
+    let lbl_re = "export function lbl_re_foo() {}\nlabel: {} /\"/; lbl_re_foo()\n"
+    let cls_re = "export function cls_re_foo() {}\nclass C {} /\"/; cls_re_foo()\n"
+    let neg_re = "export function neg_lbl() {}\nexport function neg_blk() {}\nexport function neg_forof() {}\nlabel: {} /neg_lbl()/.test(\"x\")\n{} /neg_blk()/.test(\"x\")\nfor (const x of /neg_forof()/) {}\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("fn_expr.js", fn_expr),
+        ("cls_expr.js", cls_expr),
+        ("tern_obj.js", tern_obj),
+        ("exp_def.js", exp_def),
+        ("async_fn.js", async_fn),
+        ("cls_ext.js", cls_ext),
+        ("plus_nl.js", plus_nl),
+        ("bang_inc.ts", bang_inc),
+        ("dot_ret.js", dot_ret),
+        ("of_inc.js", of_inc),
+        ("blk_re.js", blk_re),
+        ("fnd_re.js", fnd_re),
+        ("if_re.js", if_re),
+        ("lbl_re.js", lbl_re),
+        ("cls_re.js", cls_re),
+        ("neg_re.js", neg_re),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_v0701_expr_brace" }
+
+    // Build and persist the saved index snapshot first, then verify saved snapshot, CLI, and MCP.
+    let _ = load_live_index(p)?
+    let snap_dir = cache_index_dir(p)
+    let .Ok(snap) = (try bsafe.index.read_snapshot(snap_dir)) else { return false }
+
+    let expect_one: Vec<(str, str, u64)> = [
+        ("fn_expr_foo", "fn_expr.js", 2),
+        ("cls_expr_foo", "cls_expr.js", 2),
+        ("tern_obj_foo", "tern_obj.js", 2),
+        ("exp_def_foo", "exp_def.js", 2),
+        ("async_fn_foo", "async_fn.js", 2),
+        ("cls_ext_foo", "cls_ext.js", 2),
+        ("plus_nl_foo", "plus_nl.js", 3),
+        ("bang_inc_foo", "bang_inc.ts", 2),
+        ("dot_ret_foo", "dot_ret.js", 2),
+        ("of_inc_foo", "of_inc.js", 2),
+        ("blk_re_foo", "blk_re.js", 2),
+        ("fnd_re_foo", "fnd_re.js", 2),
+        ("if_re_foo", "if_re.js", 2),
+        ("lbl_re_foo", "lbl_re.js", 2),
+        ("cls_re_foo", "cls_re.js", 2),
+    ]
+    for c in expect_one {
+        // 1. Saved on-disk snapshot contains the exact caller edge.
+        let snap_hits: u64 = 0
+        for e in snap.calls {
+            if e.callee_name == c.0 && e.file_path == c.1 && e.line == c.2 { snap_hits += 1 }
+        }
+        if snap_hits != 1 { return false }
+        // 2. CLI `--json` (uses warm saved snapshot).
+        let cli_v = json_of(p, ["callers", c.0.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 1 || count_of(cli_v, "returned") != 1 { return false }
+        if field(item(cli_v, "callers", 0), "path") != c.1 || count_of(item(cli_v, "callers", 0), "line") != c.2 { return false }
+        // 3. Scoped CLI `--json` (live path).
+        let scoped_v = json_of(p, ["callers", c.0.clone(), "-C", "0", "-g", c.1.clone(), "--json"])?
+        if count_of(scoped_v, "total") != 1 || count_of(item(scoped_v, "callers", 0), "line") != c.2 { return false }
+        // 4. MCP `code_callers`.
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(c.0)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 1 || field(item(mcp_v, "callers", 0), "path") != c.1 ||
+            count_of(item(mcp_v, "callers", 0), "line") != c.2 { return false }
+    }
+    // Negative cases: regexes after statement blocks and `for (... of /re/)` must NOT emit callers.
+    for sym in ["neg_lbl", "neg_blk", "neg_forof"] {
+        for e in snap.calls { if e.callee_name == sym { return false } }
+        let cli_v = json_of(p, ["callers", sym.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 0 || count_of(cli_v, "returned") != 0 { return false }
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(sym)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 0 || count_of(mcp_v, "returned") != 0 { return false }
+    }
     true
 }
 
@@ -1125,29 +1223,46 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
         let astra: [u8] = "export function foo() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nfoo()\n"
         let .Some(san) = sanitize_js_slice(astra) else { assert false; return }
         assert std.bytes.count_byte(san, '\n') == std.bytes.count_byte(astra, '\n')
-        // Unambiguous division, `.if(` method call, and unary `+ /a/` need zero edits.
+        // Unambiguous division, expression braces (`function() {}`, `class {}`, ternary `: {}`,
+        // `export default {}`, `async function`, `class C extends B`, `+{}\n/`), `.if(`, and unary `+ /a/` need zero edits.
         let clean_cases: Vec<str> = [
             "const q = (a + b) / foo() / 2\n",
             "const q = obj.if(true) / foo() / 2\n",
             "const x = + /a/.test(s)\n",
             "const x = ++a / foo() / 2\n",
+            "const q = function() {} / foo() / 2\n",
+            "const q = class {} / foo() / 2\n",
+            "const q = false ? 0 : {valueOf: () => 10} / foo() / 2\n",
+            "export default {} / foo() / 2\n",
+            "const q = async function f() {} / foo() / 2\n",
+            "const q = class C extends B {} / foo() / 2\n",
+            "const q = +{}\n/ foo() / 2\n",
+            "for (x of /foo()/) {}\n",
         ]
         for s in clean_cases {
             let b: [u8] = s
             assert sanitize_js_slice(b).is_none()
         }
-        // Postfix `++`/`--`/TS `!` before `/` and control-flow `)` / `${` regexes keep exact byte length and line count.
+        // Postfix `++`/`--`/TS `!` before `/` and control-flow `)` / statement-block `}` / `${` regexes keep exact byte length and line count.
         let same_len_cases: Vec<str> = [
             "const q = a++ / foo() / 2\n",
             "const q = a-- / foo() / 2\n",
             "const q = arr[i]++ / foo() / 2\n",
             "const q = (a)++ / foo() / 2\n",
             "const q = a! / foo() / 2\n",
+            "const q = a!++ / foo() / 2\n",
+            "const q = obj.return++ / foo() / 2\n",
+            "const q = obj.return / foo() / 2\n",
+            "const q = of++ / foo() / 2\n",
             "if (true) /foo()/.test(\"x\")\n",
             "while (x) /foo()/.test(\"x\")\n",
             "for (;;) /\"/.test(\"x\"); foo()\n",
             "with (o) /\"/.test(\"ok\"); export { foo } from './x'\n",
             "if (true) { a() } /foo()/.test(\"x\")\n",
+            "{} /\"/; foo()\n",
+            "function g() {} /\"/; foo()\n",
+            "class C {} /\"/; foo()\n",
+            "label: {} /\"/; foo()\n",
             "export default /\"/.test(\"ok\"); foo()\n",
             "const s = `$${/foo()/.test(\"x\")}`\n",
         ]
@@ -1157,14 +1272,28 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             assert out.len() == b.len()
             assert std.bytes.count_byte(out, '\n') == std.bytes.count_byte(b, '\n')
         }
-        // Template interpolation regex does NOT produce a false caller `foo`, and statement-block `}` regex works.
+        // Template interpolation regex does NOT produce a false caller `foo`, and all 6 Astra Re-Check #3
+        // repros + statement-block regexes report `foo` on line 2.
         let tpl_re: [u8] = "export function foo() {}\nconst s = `$${/foo()/.test(\"x\")}`\n"
         let .Some(tpl_ff) = extract_file_facts_safe("tpl_re.ts", tpl_re) else { assert false; return }
         for e in tpl_ff.calls { assert e.callee_name != "foo" }
-        let ts_bang: [u8] = "export function foo() {}\nconst q = a! / foo() / 2\n"
-        let .Some(bang_ff) = extract_file_facts_safe("bang.ts", ts_bang) else { assert false; return }
-        let saw_bang_foo = false
-        for e in bang_ff.calls { if e.callee_name == "foo" && e.line == 2 { saw_bang_foo = true } }
-        assert saw_bang_foo
+        let line2_cases: Vec<(str, str)> = [
+            ("bang.ts", "export function foo() {}\nconst q = a! / foo() / 2\n"),
+            ("bang_inc.ts", "export function foo() {}\nconst q = a!++ / foo() / 2\n"),
+            ("dot_ret.js", "export function foo() {}\nconst q = obj.return++ / foo() / 2\n"),
+            ("of_inc.js", "export function foo() {}\nconst q = of++ / foo() / 2\n"),
+            ("fn_expr.js", "export function foo() {}\nconst q = function() {} / foo() / 2\n"),
+            ("cls_expr.js", "export function foo() {}\nconst q = class {} / foo() / 2\n"),
+            ("tern_obj.js", "export function foo() {}\nconst q = false ? 0 : {valueOf: () => 10} / foo() / 2\n"),
+            ("lbl_blk.js", "export function foo() {}\nlabel: {} /\"/; foo()\n"),
+            ("bare_blk.js", "export function foo() {}\n{} /\"/; foo()\n"),
+        ]
+        for pair in line2_cases {
+            let raw: [u8] = pair.1
+            let .Some(ff) = extract_file_facts_safe(pair.0, raw) else { assert false; return }
+            let saw_foo = false
+            for e in ff.calls { if e.callee_name == "foo" && e.line == 2 { saw_foo = true } }
+            assert saw_foo
+        }
     }
 }
