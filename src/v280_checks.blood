@@ -344,6 +344,29 @@ fn v280_qa_regressions_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Ta
     ])?
     if count_of(pk2_next, "returned") == 0 { return false }
 
+    // Polish regression: single oversized source excerpt clipped under `--max-tokens 180` (`truncated: true`, `next_cursor: null`)
+    // MUST emit an accurate, directly runnable line-range continuation instruction in text mode and JSON `hint`.
+    let r2s = "$root/b2_single"
+    std.sys.Fs.make_dir_all(r2s)?
+    let single_src: str = "// header 1\n// header 2\n// header 3\n\nexport function bulkInvoiceWorker() {\n"
+    for i in 0u64..30 { single_src.push("  const invoiceStep$i = 'invoice payload item $i'\n") }
+    single_src.push("}\n")
+    bsafe.fixture.write_fixture_tree(r2s, [("src/single_big.ts", move single_src)])?
+    let p2s = Policy { root: r2s.clone(), index_cache: "$base/idx_b2s" }
+    let pk_one_json = json_of(p2s, ["pack", "--task", "bulkInvoiceWorker", "--max-tokens", "180", "--json"])?
+    if !flag(pk_one_json, "truncated") || field(pk_one_json, "next_cursor") != "" || count_of(pk_one_json, "tokens") > 180 { return false }
+    let pk_one_body = field(pk_one_json, "content")
+    let pk_one_hint = field(pk_one_json, "hint")
+    if !pk_one_body.ends_with("\n") || !pk_one_body.contains("src/single_big.ts:5..36\n") { return false }
+    // Lines 5, 6, 7 fit inside 180 bytes (header 25 B + line 5 39 B + line 6 49 B + line 7 49 B = 162 B; line 8 would be 211 B).
+    let want_hint = "excerpt clipped at line 7; continue with: bcode read src/single_big.ts --lines 8..36"
+    if pk_one_hint != want_hint { return false }
+    let pk_one_text = execute(p2s, options(["pack", "--task", "bulkInvoiceWorker", "--max-tokens", "180"])?.q)?
+    if !pk_one_text.ends_with("[truncated: $want_hint]") { return false }
+    // Verify the suggested `bcode read ... --lines 8..36` command executes cleanly and resumes at the exact next line (line 8 = invoiceStep2).
+    let resumed = json_of(p2s, ["read", "src/single_big.ts", "--lines", "8..36", "--json"])?
+    if !field(resumed, "content").starts_with("  const invoiceStep2 = 'invoice payload item 2'\n") { return false }
+
     // Blocker 3: Route seeding honors HTTP method (`POST /api/sku` prioritizes POST over GET even when GET sorts first).
     let r3 = "$root/b3"
     std.sys.Fs.make_dir_all(r3)?

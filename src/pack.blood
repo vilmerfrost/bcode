@@ -13,6 +13,9 @@ struct Doc {
     content_hash: str = ""
     tf: Vec<u64>
     part: str
+    start_line: u64 = 1
+    end_line: u64 = 0
+    excerpt_cut: bool = false
     score: f64 = 0.0
     seed_boost: f64 = 0.0
     mandatory: bool = false
@@ -105,9 +108,9 @@ fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> ne
     }
     let file = lower_path[(lower_path.rfind("/") ?? 0)..lower_path.len()].clone()
     let titled = [has_part(file, term) for term in c.terms]
-    let part = excerpt(path, line, syms, c.terms, data, cap)
+    let (part, start_line, end_line, excerpt_cut) = excerpt(path, line, syms, c.terms, data, cap)
     let content_hash = sha256_hex(data)
-    .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), content_hash, tf, part })
+    .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), content_hash, tf, part, start_line, end_line, excerpt_cut })
 }
 
 fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
@@ -119,7 +122,8 @@ fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
 }
 
 /// The declaration that the terms name best, else the lines from the first hit on.
-fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> str {
+/// Returns `(formatted_excerpt, start_line, end_line, excerpt_cut)`.
+fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> (str, u64, u64, bool) {
     let lines = std.text.lines_views(data)
     let start = if line == 0 { 1u64 } else { line }
     let end = start + 12
@@ -135,14 +139,18 @@ fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, dat
         if score > best { start = s.start; end = s.end; best = score }
     }
     end = std.num.min(end, lines.len())
-    if start > end { return "" }
+    if start > end { return ("", 1, 0, false) }
     let out = "$path:$start..$end\n"
+    let cut = false
     for i in start - 1..end {
         out.push(lines[i])
         out.push("\n")
-        if out.len() > cap { break }
+        if out.len() > cap {
+            if i + 1 < end { cut = true }
+            break
+        }
     }
-    move out
+    (move out, start, end, cut)
 }
 
 /// Parse `"POST /api/orders"` or `"/api/orders"` into `(lower_method, route_path, resource_stem)`.
@@ -373,13 +381,14 @@ priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap:
             let data = source(p, mpath, q.rev, MAX_FILE)?
             let syms = symbols(p, language_of(mpath, data), data)
             let fl = focus.get(mpath) ?? 1u64
-            let part = excerpt(mpath, fl, syms, seed_terms, data, cap)
+            let (part, start_line, end_line, excerpt_cut) = excerpt(mpath, fl, syms, seed_terms, data, cap)
             let content_hash = sha256_hex(data)
             let n = c.terms.len()
             present.insert(mpath.clone(), c.docs.len())
             c.docs.push(Doc {
                 declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
                 path: mpath.clone(), size: data.len(), content_hash, tf: Vec.filled(n, 0u64), part,
+                start_line, end_line, excerpt_cut,
                 seed_boost: 10000.0, mandatory: true,
             })
         }
@@ -392,13 +401,14 @@ priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap:
             c.docs[idx].seed_boost += boost
         } else if (try source(p, k, q.rev, MAX_FILE)) is .Ok(data) {
             let syms = symbols(p, language_of(k, data), data)
-            let part = excerpt(k, fl, syms, seed_terms, data, cap)
+            let (part, start_line, end_line, excerpt_cut) = excerpt(k, fl, syms, seed_terms, data, cap)
             let content_hash = sha256_hex(data)
             let n = c.terms.len()
             present.insert(k.clone(), c.docs.len())
             c.docs.push(Doc {
                 declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
                 path: k.clone(), size: data.len(), content_hash, tf: Vec.filled(n, 0u64), part,
+                start_line, end_line, excerpt_cut,
                 seed_boost: boost,
             })
         }
@@ -421,6 +431,35 @@ priv fn clip_lines(s: str, cap: u64, allow_partial: bool) -> str {
         }
     }
     if allow_partial { clip(s, cap) } else { "" }
+}
+
+/// Number of complete content lines emitted after the 1-line header of a pack excerpt.
+priv fn shown_excerpt_lines(piece: str) -> u64 {
+    let first_nl = piece.find("\n") ?? return 0
+    if first_nl + 1 >= piece.len() { return 0 }
+    std.bytes.count_byte(piece[first_nl + 1..], '\n')
+}
+
+/// Split `d` at `kept`, advancing the continuation chunk's `start_line` by the complete lines kept.
+priv fn split_doc(d: Doc, move kept: str, clear_mandatory: bool) -> (Doc, Option<Doc>) {
+    let rest = d.part[kept.len()..].clone()
+    let kept_lines = shown_excerpt_lines(kept)
+    let head = d.clone()
+    head.part = move kept
+    if rest.is_empty() { return (move head, .None) }
+    let cont = d.clone()
+    if clear_mandatory { cont.mandatory = false }
+    cont.start_line = d.start_line + kept_lines
+    cont.part = "${d.path} (continued):\n$rest"
+    (move head, .Some(move cont))
+}
+
+/// Build the continuation hint when `pack` clips an excerpt on line boundaries with `next_cursor: null`.
+priv fn clipped_continuation(path: str, clipped_at: u64, next_line: u64, end_line: u64, rev: str) -> str {
+    let target = if path.contains(" ") { quoted(path) } else { path.clone() }
+    let ref_flag = if rev == "" { "" } else { " --ref $rev" }
+    let hi = std.num.max(end_line, next_line)
+    "excerpt clipped at line $clipped_at; continue with: bcode read $target --lines $next_line..$hi$ref_flag"
 }
 
 priv fn sum_part_bytes(list: [Doc]) -> u64 {
@@ -474,18 +513,11 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
                 out.push(d.clone())
             } else {
                 let kept = clip_lines(d.part, share, true)
-                let rest = d.part[kept.len()..].clone()
-                let head = d.clone()
-                head.part = move kept
+                let (head, cont) = split_doc(d, move kept, true)
                 used_m += head.part.len()
                 out.push(move head)
                 any_clipped = true
-                if !rest.is_empty() {
-                    let cont = d.clone()
-                    cont.mandatory = false
-                    cont.part = "${d.path} (continued):\n$rest"
-                    leftovers.push(move cont)
-                }
+                if cont is .Some(c_doc) { leftovers.push(move c_doc) }
             }
         }
     }
@@ -507,17 +539,11 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
             } else {
                 let kept = clip_lines(d.part, room, false)
                 if kept != "" {
-                    let rest = d.part[kept.len()..].clone()
-                    let head = d.clone()
-                    head.part = move kept
+                    let (head, cont) = split_doc(d, move kept, false)
                     used_s += head.part.len()
                     out.push(move head)
                     any_clipped = true
-                    if !rest.is_empty() {
-                        let cont = d.clone()
-                        cont.part = "${d.path} (continued):\n$rest"
-                        leftovers.push(move cont)
-                    }
+                    if cont is .Some(c_doc) { leftovers.push(move c_doc) }
                 } else { leftovers.push(move d) }
             }
         } else { leftovers.push(move d) }
@@ -532,17 +558,11 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
             } else {
                 let kept = clip_lines(d.part, room, used_t == 0)
                 if kept != "" {
-                    let rest = d.part[kept.len()..].clone()
-                    let head = d.clone()
-                    head.part = move kept
+                    let (head, cont) = split_doc(d, move kept, false)
                     used_t += head.part.len()
                     out.push(move head)
                     any_clipped = true
-                    if !rest.is_empty() {
-                        let cont = d.clone()
-                        cont.part = "${d.path} (continued):\n$rest"
-                        leftovers.push(move cont)
-                    }
+                    if cont is .Some(c_doc) { leftovers.push(move c_doc) }
                 } else { leftovers.push(move d) }
             }
         } else { leftovers.push(move d) }
@@ -557,17 +577,11 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
             } else {
                 let kept = clip_lines(d.part, room, used_d == 0)
                 if kept != "" {
-                    let rest = d.part[kept.len()..].clone()
-                    let head = d.clone()
-                    head.part = move kept
+                    let (head, cont) = split_doc(d, move kept, false)
                     used_d += head.part.len()
                     out.push(move head)
                     any_clipped = true
-                    if !rest.is_empty() {
-                        let cont = d.clone()
-                        cont.part = "${d.path} (continued):\n$rest"
-                        leftovers.push(move cont)
-                    }
+                    if cont is .Some(c_doc) { leftovers.push(move c_doc) }
                 } else { leftovers.push(move d) }
             }
         } else { leftovers.push(move d) }
@@ -629,15 +643,32 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
     let mandatory_included: Vec<str> = []
     let test_budget_used: u64 = 0
     let doc_budget_used: u64 = 0
+    let clipped_path: str = ""
+    let clipped_at: u64 = 0
+    let clipped_next: u64 = 0
+    let clipped_end: u64 = 0
     for idx in pc.offset..ordered.len() {
         let d = ordered[idx]
         if body.len() >= cap { cut = true; more = true; next_idx = idx; break }
-        if d.part.len() > cap - body.len() {
+        let room = cap - body.len()
+        let clipped_here = d.part.len() > room
+        if clipped_here {
             cut = true
             if count > 0 { more = true; next_idx = idx; break }
         }
-        let piece = clip_lines(d.part, cap - body.len(), true)
+        let piece = clip_lines(d.part, room, true)
         let plen = piece.len()
+        if clipped_here || d.excerpt_cut {
+            let shown = shown_excerpt_lines(piece)
+            let last_ln = if shown > 0 { d.start_line + shown - 1 } else { d.start_line }
+            let next_ln = if shown > 0 { last_ln + 1 } else { d.start_line }
+            if next_ln <= d.end_line {
+                clipped_path = d.path.clone()
+                clipped_at = last_ln
+                clipped_next = next_ln
+                clipped_end = d.end_line
+            }
+        }
         body.push(piece)
         count += 1
         if d.mandatory { mandatory_included.push(d.path.clone()) }
@@ -646,15 +677,24 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
         if idx + 1 < ordered.len() && body.len() >= cap { cut = true; more = true; next_idx = idx + 1; break }
     }
     let next_tok = if more && next_idx > pc.offset { encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx }) } else { "" }
+    let clip_hint = if cut && next_tok == "" {
+        if clipped_path != "" { clipped_continuation(clipped_path, clipped_at, clipped_next, clipped_end, q.rev) }
+        else { "output capped at $cap bytes; raise --max-tokens or --budget" }
+    } else { "" }
     if !q.json {
         if more && next_tok != "" {
             let nl = if body.is_empty() || body.ends_with("\n") { "" } else { "\n" }
             return "$body$nl[truncated: $count of $total excerpts shown. Next page: --cursor $next_tok]"
         }
+        if clip_hint != "" {
+            let nl = if body.is_empty() || body.ends_with("\n") { "" } else { "\n" }
+            return "$body$nl[truncated: $clip_hint]"
+        }
         return body
     }
+    let hint_json = if clip_hint == "" { "" } else { ",\"hint\":${quoted(clip_hint)}" }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"content\":${quoted(body)},\"count\":$count,\"returned\":$count,\"total\":$total,\"tokens\":${body.len()},\"budget\":$cap,\"seeded_by\":${std.json.encode(seeded_by)},\"mandatory_included\":${std.json.encode(mandatory_included)},\"test_budget_used\":$test_budget_used,\"doc_budget_used\":$doc_budget_used,\"truncated\":$cut$next_cur}"
+    "{\"content\":${quoted(body)},\"count\":$count,\"returned\":$count,\"total\":$total,\"tokens\":${body.len()},\"budget\":$cap,\"seeded_by\":${std.json.encode(seeded_by)},\"mandatory_included\":${std.json.encode(mandatory_included)},\"test_budget_used\":$test_budget_used,\"doc_budget_used\":$doc_budget_used,\"truncated\":$cut$hint_json$next_cur}"
 }
 
 fn rank(mut c: Corpus, recent: Map<str, u64>) {
