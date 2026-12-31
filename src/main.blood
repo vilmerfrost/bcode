@@ -22,7 +22,7 @@ Usage: bcode COMMAND [OPTIONS]
   pack [--task QUERY] [--route ROUTE]... [--symbol NAME]... [--must-include FILE]... [--reserve-tests-pct N] [--reserve-docs-pct N] [--path PATH]... [-g GLOB]... [--budget N] [--cursor TOKEN] [--ref REV]
   dependency PACKAGE --symbol NAME [--cursor TOKEN]
   git status|summary|log|refs|show|show-stat|diff|diff-stat|diff-check|changed-files|merge-base|merge-tree|worktrees [REV...] [--branch PAT] [--path-filter PAT] [--locked] [--prunable] [--cursor TOKEN] [-- PATH...]
-  check [--scope all|changed|staged|dirty] [--base REF] [--path PATH]... [--cursor TOKEN]
+  check [--scope all|changed|committed|staged|dirty] [--base REF] [--path PATH]... [--cursor TOKEN]
   mcp [--probe] (alias: rpc)  |  probe-mcp  |  call TOOL JSON_ARGS
   torture-check --all
 
@@ -233,7 +233,7 @@ Usage: bcode check [OPTIONS]
   --path PATH    explicit files to check (repeatable)
   --cursor TOKEN continue paginated findings from next_cursor
   --repo DIR  --max-tokens N  --json  --config FILE
-Exit 0 success, 2 usage or repository error, 3 I/O.
+Exit 0 clean, 1 findings, 2 usage or repository error, 3 I/O.
 "#
 
 const MCP_HELP: str = r#"Run the native Pure-Blood MCP JSON-RPC server on stdio, or probe its health in one call.
@@ -712,7 +712,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
     let failed: u64 = 0
     let body = execute_counted(p, o.q, mut notice, mut failed)?
     if notice != "" { std.sys.Stdio.eprintln(notice) }
-    let status: u8 = if failed > 0 { 2 } else { 0 }
+    let status: u8 = if failed > 0 { if o.q.op == "check" { 1 } else { 2 } } else { 0 }
     if body.is_empty() { return status }
     std.sys.Stdio.write_out(body)?
     if (o.q.op != "read" || o.q.json) && !body.ends_with("\n") { std.sys.Stdio.write_out("\n")? }

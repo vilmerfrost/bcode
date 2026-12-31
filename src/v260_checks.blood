@@ -51,7 +51,7 @@ fn link_read_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fail
     let n: u64 = 0
     for secret in [".env", ".env.local", ".ssh/id_rsa", ".ssh/config", ".aws/credentials", ".gnupg/ring", "docs/server.key", "docs/cert.PEM", "docs/credentials.json", ".git/config", "bcode.toml"] {
         n += 1
-        std.sys.write_text("$root/$secret", MARK)?
+        bsafe.fixture.write_fixture_text("$root/$secret", MARK)?
         std.sys.Fs.symlink(secret, "$root/plain$n.md")?
         std.sys.Fs.symlink("plain$n.md", "$root/twice$n.md")?
         if !refusal(p, "plain$n.md", READ_OPAQUE) || !refusal(p, "twice$n.md", READ_OPAQUE) { return false }
@@ -94,7 +94,7 @@ priv fn link_race_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks }
 fn paths_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let p = Policy { root: root.clone() }
     for dir in ["src/deep", "srcx", "lib", "gen"] { std.sys.Fs.make_dir_all("$root/$dir")? }
-    for file in ["src/a.ts", "src/deep/b.ts", "src/deep/c.js", "srcx/d.ts", "lib/a.ts", "lib/z.ts", "gen/out.ts", "top.ts", "src/deep/no.log"] { std.sys.write_text("$root/$file", "function hit() {}\n")? }
+    for file in ["src/a.ts", "src/deep/b.ts", "src/deep/c.js", "srcx/d.ts", "lib/a.ts", "lib/z.ts", "gen/out.ts", "top.ts", "src/deep/no.log"] { bsafe.fixture.write_fixture_text("$root/$file", "function hit() {}\n")? }
     std.sys.write_text("$root/.gitignore", "gen/\n")?
     std.sys.write_text("$root/src/.gitignore", "*.log\n")?
     std.sys.write_text("$root/src/.env", "hit $MARK")?
@@ -237,7 +237,7 @@ fn batch_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { 
 fn stats_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let p = Policy { root: root.clone() }
     std.sys.Fs.make_dir_all("$root/src")?
-    for i in 0..3 { std.sys.write_text("$root/src/f$i.ts", "12345")? }
+    for i in 0..3 { bsafe.fixture.write_fixture_text("$root/src/f$i.ts", "12345")? }
     std.sys.write_text("$root/README.md", "0123456789")?
     std.sys.write_text("$root/Makefile", "x")?
     std.sys.write_text("$root/.env", MARK)?
@@ -246,7 +246,7 @@ fn stats_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { 
     if all != r#"{"files":5,"bytes":26,"extensions":[{"extension":".ts","files":3,"bytes":15},{"extension":".md","files":1,"bytes":10},{"extension":"","files":1,"bytes":1}],"other":{"extensions":0,"files":0,"bytes":0}}"# { return false }
     if execute(p, options(["glob", "*.ts", "--stats"])?.q)? != "3 files, 15 B\n.ts  3 files, 15 B" { return false }
     if !rpc_tool(p, "code_glob", r#"{"pattern":"*","paths":["src"],"stats":true}"#).contains(r#"\"files\":3,\"bytes\":15"#) { return false }
-    for i in 0..14 { std.sys.write_text("$root/x.e$i", "ab")? }
+    for i in 0..14 { bsafe.fixture.write_fixture_text("$root/x.e$i", "ab")? }
     let v = json_of(p, ["glob", "*", "--stats", "--json"])?
     let other = v.get("other") ?? return false
     let shown = v.get("extensions") ?? return false

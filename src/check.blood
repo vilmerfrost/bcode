@@ -14,6 +14,7 @@ struct CheckFinding {
 }
 
 struct ScopeSplit {
+    is_git: bool = false
     committed: Vec<str> = []
     staged: Vec<str> = []
     dirty: Vec<str> = []
@@ -29,6 +30,7 @@ priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } 
         repository(p) ?? return out
     }
     defer bgit.close(move r)
+    out.is_git = true
     if q.base != "" {
         // Strictly validate `--base REF` so invalid refs never silently produce empty results.
         let _ = r.resolve(q.base)?
@@ -128,8 +130,13 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
     }
 }
 
+priv fn is_checkable_ext(path: str) -> bool {
+    let e = bcode.util.ext(path)
+    e == ".blood" || e == ".py" || e == ".json"
+}
+
 /// Scope-aware `code_check` returning findings separated by committed/staged/dirty state, plus honest coverage.
-fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let scope_kind = if q.scope == "" { "all" } else { bcode.util.lower(q.scope) }
     if scope_kind != "all" && scope_kind != "changed" && scope_kind != "committed" && scope_kind != "staged" && scope_kind != "dirty" {
         fail bgit.bad_args("scope must be all, changed, committed, staged or dirty")
@@ -137,14 +144,37 @@ fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails
     let req = page_req_sum("check", p.root, [scope_kind.clone(), q.base.clone()], [q.paths.clone()], [])
     let pc = decode_page_cursor(q.cursor, req)?
     let split = split_git_scope(p, q)?
+    if !split.is_git && (scope_kind == "committed" || scope_kind == "staged") {
+        fail bgit.bad_args("scope $scope_kind requires a Git repository")
+    }
     let targets: Vec<(str, str)> = []
     let seen: Set<str> = Set.new()
-    if !q.paths.is_empty() && scope_kind == "all" {
+    if !split.is_git {
+        if !q.paths.is_empty() {
+            for raw in q.paths {
+                let rel = working_path(p, raw, "")?
+                if seen.insert(rel.clone()) {
+                    split.dirty.push(rel.clone())
+                    targets.push((rel, "dirty"))
+                }
+            }
+        } else if scope_kind == "all" || scope_kind == "dirty" {
+            let listed = checkout_files(p, Filters {}, Walk { stat: false, ignore: true, nested: false, skip_heavy: true })?
+            for f in listed {
+                if is_checkable_ext(f.path) && seen.insert(f.path.clone()) {
+                    split.dirty.push(f.path.clone())
+                    targets.push((f.path.clone(), "dirty"))
+                }
+            }
+        }
+    } else if !q.paths.is_empty() && scope_kind == "all" {
         for raw in q.paths {
             let rel = working_path(p, raw, "")?
             if seen.insert(rel.clone()) {
                 let tag = if split.dirty.contains(rel) || split.untracked.contains(rel) { "dirty" }
-                    else if split.staged.contains(rel) { "staged" } else { "committed" }
+                    else if split.staged.contains(rel) { "staged" }
+                    else if read_committed_blob(p, rel).is_some() { "committed" }
+                    else { "dirty" }
                 targets.push((rel, tag))
             }
         }
@@ -152,6 +182,12 @@ fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails
         // Order scopes deliberately: staged checks index blobs, committed checks HEAD blobs, dirty checks worktree.
         if scope_kind == "all" || scope_kind == "changed" || scope_kind == "committed" {
             for f in split.committed { if seen.insert("committed:$f") { targets.push((f.clone(), "committed")) } }
+            if scope_kind == "committed" && q.base == "" && !q.paths.is_empty() {
+                for raw in q.paths {
+                    let rel = working_path(p, raw, "")?
+                    if seen.insert("committed:$rel") { targets.push((rel, "committed")) }
+                }
+            }
         }
         if scope_kind == "all" || scope_kind == "changed" || scope_kind == "staged" {
             for f in split.staged { if seen.insert("staged:$f") { targets.push((f.clone(), "staged")) } }
@@ -193,6 +229,7 @@ fn check_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails
     }
     let unavailable: Vec<str> = ["external-compiler (run blood check / vitest / pytest separately)"]
     let total = findings.len()
+    failed = total
     let rows: Vec<str> = []
     let used: u64 = 0
     let more = false

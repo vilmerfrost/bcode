@@ -349,7 +349,7 @@ fn execute_with_notice(p: Policy, q: Query, mut notice: str) -> str needs { std.
 fn execute_counted(p: Policy, q: Query, mut notice: str, mut failed: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let cap = ceiling(p, q)
     if q.op == "tree" { return tree_answer(p, q, cap)? }
-    if q.op == "check" { return check_answer(p, q, cap)? }
+    if q.op == "check" { return check_answer(p, q, cap, mut failed)? }
     if q.op == "callers" { return callers_answer(p, q, cap)? }
     if q.op == "deps-search" || (q.op == "search" && q.deps) { return deps_search_answer(p, q, cap)? }
     if q.op == "pack" {

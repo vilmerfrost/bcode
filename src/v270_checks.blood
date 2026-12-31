@@ -331,7 +331,7 @@ fn v270_mcp_parity_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks 
     // `--scope committed` never leaks dirty edits, and an invalid `--base` fails cleanly!
     let bad_staged = "{invalid staged json"
     let bad_oid = put_object(root, "blob", bad_staged)?
-    std.sys.Fs.write("$root/.git/index", index_file([Entry { name: "staged_check.json", oid: bad_oid, size: bad_staged.len() }]))?
+    std.sys.Fs.write_atomic("$root/.git/index", index_file([Entry { name: "staged_check.json", oid: bad_oid, size: bad_staged.len() }]))?
     std.sys.write_text("$root/staged_check.json", "{\"fixed\":true}\n")?
     let staged_chk = tool_json(rpc_tool(p, "code_check", r#"{"scope":"staged"}"#))
     if !std.json.encode(staged_chk).contains("staged_check.json") || count_of(staged_chk, "total") < 1 { return false }

@@ -160,7 +160,7 @@ priv fn moving_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
 
 fn cursor_refusal_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/other")?
-    for name in ["a", "b", "c", "d"] { std.sys.write_text("$root/$name.txt", "hit\n")? }
+    for name in ["a", "b", "c", "d"] { bsafe.fixture.write_fixture_text("$root/$name.txt", "hit\n")? }
     std.sys.write_text("$root/.env", "hit $MARK\n")?
     std.sys.write_text("$root/bad.pem", "hit $MARK\n")?
     let p = Policy { root: root.clone() }

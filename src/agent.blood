@@ -63,10 +63,17 @@ fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
     if !few.starts_with(". (5 files, 5 dirs,") || !few.contains("src/ (3 files)") || few.contains("a.blood") ||
         !few.contains("[truncated: true, 6 of 13 entries shown (entry limit).") || !few.contains("--depth N") { return false }
     q.max_entries = 200
+    let saw_page_empty = false
     for cap in 0u64..200 {
         for json in [false, true] {
             q.json = json
-            let body = tree_answer(p, q, cap)?
+            let body = try { tree_answer(p, q, cap)? } catch {
+                bgit.GitError { code, message } => {
+                    if !(code is .BadArgs) || message != PAGE_EMPTY { return false }
+                    saw_page_empty = true
+                    continue
+                }
+            }
             if !json {
                 // The heading and the hint are outside the budget. The rows between them are not.
                 let from = (body.find("\n") ?? body.len()) + 1
@@ -78,6 +85,7 @@ fn tree_limits_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
             if !flag(v, "truncated") || field(v, "hint") == "" || (integer(v, "tokens", 1) ?? 0) > cap { return false }
         }
     }
+    if !saw_page_empty { return false }
     q.json = false
     q.depth = 1
     let top = execute(p, q)?
@@ -203,7 +211,7 @@ fn deep_tree_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fail
     let root = "$base/deep_tree"
     for d in ["a", "b", "c", "d", "e"] {
         std.sys.Fs.make_dir_all("$root/$d/sub/leaf")?
-        std.sys.write_text("$root/$d/sub/leaf/mod.blood", "fn ok() {}\n")? // 11 bytes each -> 55 bytes total
+        bsafe.fixture.write_fixture_text("$root/$d/sub/leaf/mod.blood", "fn ok() {}\n")? // 11 bytes each -> 55 bytes total
     }
     // Nested .gitignore inside a deep subdir, heavy dir, and secrets in deep & watch dirs.
     std.sys.write_text("$root/a/sub/.gitignore", "*.skip\n")? // 7 bytes
@@ -238,7 +246,7 @@ fn regex_scale_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
     std.sys.Fs.make_dir_all(root)?
     let p = Policy { root: root.clone() }
     let block = Vec.filled(1048576, 97u8)
-    for i in 0u64..9 { std.sys.Fs.write("$root/file$i.ts", block)? }
+    for i in 0u64..9 { bsafe.fixture.write_fixture_bytes("$root/file$i.ts", block)? }
     std.sys.write_text("$root/z.ts", "terminal_search_regression_marker7\n")?
     let pat = "^terminal_search_regression_marker[0-9]$"
     let q = options(["search", pat.clone(), "--regex", "--json"])?.q
@@ -264,7 +272,7 @@ fn regex_scale_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
 fn glob_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/src")?
     let p = Policy { root: root.clone() }
-    for file in ["a.vue", "src/b.ts", "c.js"] { std.sys.write_text("$root/$file", "hit\n")? }
+    for file in ["a.vue", "src/b.ts", "c.js"] { bsafe.fixture.write_fixture_text("$root/$file", "hit\n")? }
     let want = "a.vue\nsrc/b.ts"
     let cases: Vec<Vec<str>> = [["search", "hit", "-l", "-g", "*.vue", "-g", "*.ts"],
                  ["glob", "*.ts", "--glob", "*.vue"], ["glob", "-g", "*.vue", "-g", "*.ts"]]

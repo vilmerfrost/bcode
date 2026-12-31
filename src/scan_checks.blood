@@ -5,7 +5,7 @@ fn scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { b
     let p = Policy { root: root.clone() }
     std.sys.Fs.make_dir_all("$root/src")?
     std.sys.Fs.make_dir_all("$root/.kube")?
-    for i in 100..370 { std.sys.write_text("$root/src/$i", "hit\n")? }
+    for i in 100..370 { bsafe.fixture.write_fixture_text("$root/src/$i", "hit\n")? }
     std.sys.write_text("$root/ kubeconfig", MARK)?
     std.sys.write_text("$root/.kube/config", MARK)?
     std.sys.write_text("$root/src/.gitignore", "skip\n")?

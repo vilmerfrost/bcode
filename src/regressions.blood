@@ -43,7 +43,7 @@ test "a double star without a slash still fences a link target relative to its o
 fn read_refusals(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let p = notice_fixture(base)?
     for exists in [false, true] {
-        if exists { std.sys.write_text("${p.root}/.env", MARK)? }
+        if exists { bsafe.fixture.write_fixture_text("${p.root}/.env", MARK)? }
         for item in notice_cases(base) {
             let reply = rpc_tool(p, "code_read", "{\"path\":${quoted(item.0)}}")
             if !reply.contains("\"isError\":true") || !reply.contains("\"text\":${quoted(item.1)}") ||
@@ -155,7 +155,7 @@ fn roots_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tas
     let file = "$root/bcode.toml"
     let args = "{\"path\":\"visible\",\"root\":${quoted(outside)}}"
     for entry in ["../outside", outside.clone(), "alias"] {
-        std.sys.write_text(file, "allowed_roots = [\".\", ${quoted(entry)}]\n")?
+        bsafe.fixture.write_fixture_text(file, "allowed_roots = [\".\", ${quoted(entry)}]\n")?
         let denied = rpc_tool(policy(root, "")?, "code_read", args)
         if !denied.contains("\"isError\":true") || denied.contains(MARK) { return false }
         let trusted = options(["mcp", "--repo", root.clone(), "--config", file.clone()])?
@@ -338,7 +338,7 @@ fn linked_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails {
     // The same pointer from another folder, then a submodule pointer.
     std.sys.Fs.make_dir_all("$base/thief")?
     for to in ["$base/main/.git/worktrees/side", "$base/main/.git"] {
-        std.sys.write_text("$base/thief/.git", "gitdir: $to\n")?
+        bsafe.fixture.write_fixture_text("$base/thief/.git", "gitdir: $to\n")?
         if !denied(Policy { root: "$base/thief" }, status) { return false }
     }
     std.sys.write_text("$base/main/.git/config", "[core]\nworktree = $base/thief\n")?

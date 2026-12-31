@@ -50,7 +50,7 @@ struct Query {
     path_filter: str = ""
     locked_only: bool = false
     prunable_only: bool = false
-    /// `code_check` scope (`"all"`, `"changed"`, `"staged"`, `"dirty"`).
+    /// `code_check` scope (`"all"`, `"changed"`, `"committed"`, `"staged"`, `"dirty"`).
     scope: str = "all"
     /// One-call MCP probe (`bcode mcp --probe`) or tool invocation (`bcode call`).
     probe: bool = false

@@ -371,6 +371,7 @@ priv fn markdown_outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str
         } else { "${sec.start}..${sec.end} h${sec.level} #${sec.anchor}  ${sec.title} (${span_lines}L, ${sec.bytes}B)" }
         if !rows.add(move row, cap) { next_idx = idx; next_line = sec.start; rows.more = true; break }
     }
+    if rows.more && rows.items.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor_tree(req, file_sha, PageCursor { offset: next_idx }) } else { "" }
     if !q.json {
         let text = std.text.join(rows.items, "\n")
@@ -414,6 +415,7 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
         } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}  $sig" }
         if !rows.add(move row, cap) { next = sym.start; next_idx = idx; rows.more = true; break }
     }
+    if rows.more && rows.items.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor_tree(req, file_sha, PageCursor { offset: next_idx }) } else { "" }
     let note: str = ""
     if lang == "text" {

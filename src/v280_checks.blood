@@ -1142,7 +1142,156 @@ fn v0701_js_recheck4_check(base: str) -> bool
     true
 }
 
-/// All v2.8.0 torture checks (#62-#69), each in its own isolated folder.
+/// Astra Stress #3 part 1: non-Git `check` working-tree fallback + exit 1 on findings + non-Git `committed` error,
+/// and `outline` / `tree` `--max-tokens 1` `page_empty` (exit 2 / MCP `isError: true`).
+fn v0701_non_git_check_and_page_empty(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { std.sys.IoError }
+{
+    let root = "$base/non_git"
+    let empty_dir = "$base/empty_dir"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all(empty_dir)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("broken.json", "{bad\n"),
+        ("good.json", "{\"ok\":true}\n"),
+        ("src/mod.blood", "pub fn alpha(x: u64) -> u64 {\n    x + 1\n}\n"),
+        ("README.md", "# Title\n\nBody text.\n\n## Details\n\nMore text.\n"),
+    ])?
+    let p = Policy { root: root.clone() }
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. CLI non-Git `check`: broken.json -> exit 1 + finding; good.json -> exit 0; committed -> exit 2.
+    let cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_bad = run_counted(["check", "--repo", root.clone(), "--path", "broken.json", "--json"], bytes)
+        let out_bad = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_good = run_counted(["check", "--repo", root.clone(), "--path", "good.json", "--json"], bytes)
+        let out_good = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_all = run_counted(["check", "--repo", root.clone(), "--json"], bytes)
+        let out_all = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_com = run_counted(["check", "--repo", root.clone(), "--scope", "committed", "--path", "broken.json", "--json"], bytes)
+        let out_com = std.sys.Stdio.Capture.stdout_text() ?? ""
+
+        // 2. CLI `outline` (code + markdown) and `tree` `--max-tokens 1` -> exit 2 + `page_empty`.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_ol = run_counted(["outline", "src/mod.blood", "--max-tokens", "1", "--repo", root.clone(), "--json"], bytes)
+        let out_ol = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_md = run_counted(["outline", "README.md", "--max-tokens", "1", "--repo", root.clone(), "--json"], bytes)
+        let out_md = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_tr = run_counted(["tree", "--max-tokens", "1", "--repo", root.clone(), "--json"], bytes)
+        let out_tr = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code_empty_tr = run_counted(["tree", "--max-tokens", "1", "--repo", empty_dir.clone(), "--json"], bytes)
+
+        code_bad == 1 && out_bad.contains("\"rule\":\"json/syntax\"") && out_bad.contains("\"total\":1") && out_bad.contains("\"scanned\":1") &&
+            code_good == 0 && out_good.contains("\"total\":0") &&
+            code_all == 1 && out_all.contains("broken.json") &&
+            code_com == 2 && out_com.contains("\"error\":\"bad_args\"") && out_com.contains("requires a Git repository") &&
+            code_ol == 2 && out_ol.contains("\"code\":\"page_empty\"") &&
+            code_md == 2 && out_md.contains("\"code\":\"page_empty\"") &&
+            code_tr == 2 && out_tr.contains("\"code\":\"page_empty\"") &&
+            code_empty_tr == 0
+    }
+    if !cli_ok { return false }
+
+    // 3. MCP parity for non-Git `code_check` and `code_outline`/`code_tree` `max_tokens: 1`.
+    let mcp_chk = tool_json(rpc_tool(p, "code_check", r#"{"paths":["broken.json"]}"#))
+    if count_of(mcp_chk, "total") != 1 || !std.json.encode(mcp_chk).contains("json/syntax") { return false }
+    let mcp_com = rpc_tool(p, "code_check", r#"{"scope":"committed","paths":["broken.json"]}"#)
+    if !mcp_com.contains("\"isError\":true") || !mcp_com.contains("requires a Git repository") { return false }
+    let mcp_ol = rpc_tool(p, "code_outline", r#"{"path":"src/mod.blood","max_tokens":1}"#)
+    let mcp_md = rpc_tool(p, "code_outline", r#"{"path":"README.md","max_tokens":1}"#)
+    let mcp_tr = rpc_tool(p, "code_tree", r#"{"max_tokens":1}"#)
+    mcp_ol.contains("\"isError\":true") && mcp_ol.contains(PAGE_EMPTY) &&
+        mcp_md.contains("\"isError\":true") && mcp_md.contains(PAGE_EMPTY) &&
+        mcp_tr.contains("\"isError\":true") && mcp_tr.contains(PAGE_EMPTY)
+}
+
+/// Astra Stress #3 part 2: all 4 caller classification gaps (`a.ts`=0, `b.js`=1, `c.py`=1, `d.vue`=1, `e.js`=1)
+/// plus extra TS/JS/Python/Vue edge cases verified across saved snapshot, live CLI (unscoped + scoped) and MCP.
+fn v0701_callers_classification_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/callers_5"
+    std.sys.Fs.make_dir_all(root)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("a.ts", "type Service = { charge(x: number): number }\n"),
+        ("b.js", "export function pay(charge) { return charge?.(1) }\n"),
+        ("c.py", "def pay(charge): return f\"{charge(1)}\"\n"),
+        ("d.vue", "<template><button @click=\"charge(1)\">pay</button></template><script setup>import { charge } from \"./api\"</script>\n"),
+        ("e.js", "export function pay(charge) { return charge(1) }\n"),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_callers_5" }
+    let _ = load_live_index(p)?
+    let .Ok(snap) = (try bsafe.index.read_snapshot(cache_index_dir(p))) else { return false }
+
+    // Saved snapshot must match exact expected per-file counts: a.ts=0, b.js=1, c.py=1, d.vue=1, e.js=1.
+    let expected: Vec<(str, u64)> = [("a.ts", 0), ("b.js", 1), ("c.py", 1), ("d.vue", 1), ("e.js", 1)]
+    for pair in expected {
+        let cnt: u64 = 0
+        for e in snap.calls {
+            if e.file_path == pair.0 && e.callee_name == "charge" { cnt += 1 }
+        }
+        if cnt != pair.1 { return false }
+        let sc = json_of(p, ["callers", "charge", "-C", "0", "-g", pair.0.clone(), "--json"])?
+        if count_of(sc, "total") != pair.1 { return false }
+    }
+    let cli_all = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
+    let mcp_all = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
+    if count_of(cli_all, "total") != 4 || count_of(mcp_all, "total") != 4 { return false }
+    let want_paths = ["b.js", "c.py", "d.vue", "e.js"]
+    for idx in 0..4 {
+        if field(item(cli_all, "callers", idx), "path") != want_paths[idx] { return false }
+        if field(item(mcp_all, "callers", idx), "path") != want_paths[idx] { return false }
+    }
+
+    // Extra edge cases across TS interface/union types, JS optional chaining chains, Python f-string variants,
+    // and Vue directives/mustaches/comments/plain attributes.
+    let ex = "$base/callers_extra"
+    std.sys.Fs.make_dir_all(ex)?
+    bsafe.fixture.write_fixture_tree(ex, [
+        ("types.ts", "export interface Api {\n  charge(x: number): number;\n  nested: { charge(y: number): void };\n}\nexport type Union =\n  | { charge(x: number): number }\n  | { refund(x: number): number }\nconst r = /\"/; type AfterRe = { charge(x: number): number }; charge(9)\n"),
+        ("opt.ts", "export function go(api: any, payFn: any) {\n  api?.charge?.(1)\n  payFn?.<number>(2)\n}\n"),
+        ("fstr.py", "def run(charge):\n    a = f'{charge(1)}'\n    b = rf\"{charge(2):.2f}\"\n    c = f\"\"\"\n{charge(3)}\n\"\"\"\n    d = f\"{{charge(4)}}\"\n    e = \"plain {charge(5)}\"\n    # f\"{charge(6)}\"\n    return a + b + c + d + e\n"),
+        ("comp.vue", "<template>\n  <!-- <button @click=\"charge(0)\">comment</button> -->\n  <div title=\"charge(0)\" v-if=\"charge(1)\" v-show=\"charge(2)\" :val=\"charge(3)\" v-bind:x=\"charge(4)\" v-on:click=\"charge(5)\" v-for=\"x in charge(6)\">{{ charge(7) }}</div>\n  <button @click=\"charge?.(8)\">charge(0)</button>\n</template>\n<script setup lang=\"ts\">\ntype T = { charge(n: number): number }\n</script>\n"),
+    ])?
+    let pe = Policy { root: ex.clone(), index_cache: "$base/idx_callers_extra" }
+    let _ = load_live_index(pe)?
+    let ts_v = json_of(pe, ["callers", "charge", "-C", "0", "-g", "types.ts", "--json"])?
+    if count_of(ts_v, "total") != 1 || count_of(item(ts_v, "callers", 0), "line") != 8 { return false }
+    let opt_v = json_of(pe, ["callers", "charge", "-C", "0", "-g", "opt.ts", "--json"])?
+    let fn_v = json_of(pe, ["callers", "payFn", "-C", "0", "-g", "opt.ts", "--json"])?
+    if count_of(opt_v, "total") != 1 || count_of(fn_v, "total") != 1 { return false }
+    let py_v = json_of(pe, ["callers", "charge", "-C", "0", "-g", "fstr.py", "--json"])?
+    if count_of(py_v, "total") != 3 { return false }
+    let vue_v = json_of(pe, ["callers", "charge", "-C", "0", "-g", "comp.vue", "--json"])?
+    count_of(vue_v, "total") == 8
+}
+
+/// #70: Astra Stress #3 regressions (non-Git `check`, `outline`/`tree` `page_empty`, and 4 caller gaps).
+fn v0701_stress3_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    v0701_non_git_check_and_page_empty(base)? && v0701_callers_classification_check(base)?
+}
+
+/// All v2.8.0 torture checks (#62-#70), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1155,7 +1304,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?),
      ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?),
      ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?),
-     ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?)]
+     ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?),
+     ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -1391,5 +1541,13 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             for e in ff.calls { if e.callee_name == "foo" && e.line == 2 { saw_foo = true } }
             assert saw_foo
         }
+    }
+}
+
+test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s3-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress3_regressions_check(canonical(dir.path())?)?
     }
 }

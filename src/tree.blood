@@ -688,6 +688,7 @@ fn tree_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tas
         shown += 1
         s.nodes[i].row = move row
     }
+    if why == "output budget" && shown == 0 { fail bgit.bad_args(PAGE_EMPTY) }
     let next_offset = pc.offset + shown
     if why == "" && total > next_offset { why = "entry limit" }
     let next_tok = if shown > 0 && next_offset < total { encode_page_cursor(req, PageCursor { offset: next_offset }) } else { "" }

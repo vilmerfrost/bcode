@@ -30,7 +30,7 @@ fn race_checks(p: Policy, outside: str) -> bool needs { std.sys.Fs, std.tasks.Ta
 
 fn churn(root: str, rounds: u64) -> bool needs { std.sys.Fs } {
     for i in 0..rounds {
-        std.sys.write_text("$root/moving", "change $i\n") ?? return false
+        std.sys.Fs.write_atomic("$root/moving", "change $i\n") ?? return false
         std.sys.Fs.rename("$root/moving", "$root/moved") ?? return false
         std.sys.Fs.rename("$root/moved", "$root/moving") ?? return false
     }
@@ -123,7 +123,7 @@ fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tas
         if !refused_read(p, name) { safe = false }
     }
     total += report(2, "lexical traversal and path-free read refusals", safe && read_refusals("$base/notices")?)?
-    for name in PRIVATE_NAMES { std.sys.write_text("$root/$name", MARK)? }
+    bsafe.fixture.write_fixture_tree(root, [(name.clone(), MARK) for name in PRIVATE_NAMES])?
     total += report(3, "case folding", refused_read(p, "CLIENT.PEM") && refused_read(p, "Prod.Env") && refused_read(p, "sub/Credentials.JSON"))?
     std.sys.write_text("$root/.git", "gitdir: $outside\n")?
     let pointer = denied(p, Query { op: "git", arg: "status" })

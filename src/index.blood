@@ -594,6 +594,11 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
             continue
         }
         if b == '?' && i + 1 < src.len() && src[i + 1] == '.' {
+            let after_opt = skip_js_ws_and_comments(src, i + 2)
+            if after_opt < src.len() && (src[after_opt] == '(' || src[after_opt] == '<') {
+                edits.push(JsEdit { start: i, end: i + 1, kind: .Replace, ch: ' ' })
+                edits.push(JsEdit { start: i + 1, end: i + 2, kind: .Replace, ch: ' ' })
+            }
             st = js_scan_at(4, '.', true)
             i += 2
             continue
@@ -707,8 +712,18 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
     .Some(apply_js_edits(src, edits))
 }
 
-priv fn sanitize_js_for_index(raw: [u8], is_vue: bool) -> Option<Vec<u8>> {
-    if !is_vue { return sanitize_js_slice(raw) }
+priv fn sanitize_js_unit(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
+    if is_ts {
+        if neutralize_ts_types(src) is .Some(no_types) {
+            if sanitize_js_slice(no_types) is .Some(clean) { return .Some(move clean) }
+            return .Some(move no_types)
+        }
+    }
+    sanitize_js_slice(src)
+}
+
+priv fn sanitize_js_for_index(raw: [u8], lang: bsafe.index.IndexLang) -> Option<Vec<u8>> {
+    if lang != .Vue { return sanitize_js_unit(raw, lang == .TypeScript) }
     let out: Vec<u8> = []
     let changed = false
     let copied: u64 = 0
@@ -718,7 +733,7 @@ priv fn sanitize_js_for_index(raw: [u8], is_vue: bool) -> Option<Vec<u8>> {
         if open == raw.len() { break }
         let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
         let to = std.bytes.find(raw, from, raw.len(), "</script")
-        if sanitize_js_slice(raw[from..to]) is .Some(clean) {
+        if sanitize_js_unit(raw[from..to], true) is .Some(clean) {
             if !changed { out = Vec.with_capacity(raw.len() + 32); changed = true }
             for k in copied..from { out.push(raw[k]) }
             out.append_move(move clean)
@@ -731,19 +746,30 @@ priv fn sanitize_js_for_index(raw: [u8], is_vue: bool) -> Option<Vec<u8>> {
     .Some(move out)
 }
 
-/// Safe wrapper around `bsafe.index.extract_file_facts` that prevents JS/TS/Vue bracket-jump hangs
-/// while preserving exact original `content_hash`, `size_bytes`, and line numbers.
+/// Safe wrapper around `bsafe.index.extract_file_facts` that prevents JS/TS/Vue bracket-jump hangs,
+/// neutralizes TS `type`/`interface` method signatures, handles JS/TS `?.(` optional calls, and extracts
+/// Python f-string and Vue `<template>` calls while preserving exact original `content_hash`, `size_bytes`,
+/// and line numbers.
 priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileFacts> {
     let lang = bsafe.index.language_of(rel)
     if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
-        if sanitize_js_for_index(raw, lang == .Vue) is .Some(clean) {
-            let .Some(ff) = bsafe.index.extract_file_facts(rel, clean, raw.len(), 0) else { return .None }
-            ff.file.content_hash = live_content_hash(raw)
-            ff.file.size_bytes = raw.len()
-            return .Some(move ff)
+        let ff_opt = match sanitize_js_for_index(raw, lang) {
+            .Some(clean) => bsafe.index.extract_file_facts(rel, clean, raw.len(), 0),
+            .None => bsafe.index.extract_file_facts(rel, raw, raw.len(), 0),
         }
+        let .Some(ff) = ff_opt else { return .None }
+        if lang == .Vue {
+            extract_vue_template_calls(rel, raw, mut ff.calls)
+        }
+        ff.file.content_hash = live_content_hash(raw)
+        ff.file.size_bytes = raw.len()
+        return .Some(move ff)
     }
-    bsafe.index.extract_file_facts(rel, raw, raw.len(), 0)
+    let .Some(ff) = bsafe.index.extract_file_facts(rel, raw, raw.len(), 0) else { return .None }
+    if lang == .Python {
+        extract_python_fstring_calls(rel, raw, ff.symbols, mut ff.calls)
+    }
+    .Some(move ff)
 }
 
 /// Literal byte substring that MUST appear in a file (or a `.vue` filename) for `bsafe.index`
