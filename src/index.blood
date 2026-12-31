@@ -119,20 +119,79 @@ priv fn is_js_ident_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128
 }
 
-priv fn is_js_regex_kw(w: [u8]) -> bool {
+priv fn is_js_bsafe_regex_kw(w: [u8]) -> bool {
     for k in ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "else", "do", "await", "yield"] {
         if std.bytes.eq(w, k) { return true }
     }
     false
 }
 
+priv fn is_js_ec_extra_regex_kw(w: [u8]) -> bool {
+    std.bytes.eq(w, "default") || std.bytes.eq(w, "instanceof")
+}
+
+priv fn is_js_expr_kw(w: [u8]) -> bool {
+    for k in ["return", "typeof", "in", "of", "delete", "void", "throw", "await", "yield", "default", "instanceof"] {
+        if std.bytes.eq(w, k) { return true }
+    }
+    false
+}
+
+/// 1 for `if`/`while`/`with`, 2 for `for` (which also allows `for await (...)`), 0 otherwise.
+priv fn js_ctrl_kw_kind(w: [u8]) -> u8 {
+    if std.bytes.eq(w, "for") { return 2 }
+    if std.bytes.eq(w, "if") || std.bytes.eq(w, "while") || std.bytes.eq(w, "with") { return 1 }
+    0
+}
+
 /// Exact match for `bsafe.index` `regex_may_start`: `/` starts a regex after operators,
-/// open delimiters, start-of-input, or prefix keywords, and divides after values/closers.
-priv fn js_regex_may_start(prev_kind: u8, prev_ch: u8, prev_regex_kw: bool) -> bool {
+/// open delimiters, start-of-input, or prefix keywords, and divides after values/closers/open-template.
+priv fn js_bsafe_regex_may_start(prev_kind: u8, prev_ch: u8, prev_bsafe_kw: bool) -> bool {
     if prev_kind == 0 { return true }
-    if prev_kind == 2 || prev_kind == 3 { return false }
+    if prev_kind == 2 || prev_kind == 3 || prev_kind == 5 { return false }
     if prev_kind == 4 { return !(prev_ch == ')' || prev_ch == ']' || prev_ch == '}' || prev_ch == '<') }
-    prev_regex_kw
+    prev_bsafe_kw
+}
+
+/// Accurate ECMAScript regex-vs-division disambiguation:
+/// - Control-flow header `)` (`if (...)`, `while (...)`, `for (...)`, `for await (...)`, `with (...)`) allows regex.
+/// - Statement-block `}` allows regex; expression `{ ... }` closer divides.
+/// - Template interpolation `${` allows regex; closed template `` `...` `` divides.
+/// - Postfix `++`/`--` (and TS postfix `!`) produce values (`prev_kind == 2`), so `/` divides.
+priv fn js_ec_regex_may_start(
+    prev_kind: u8,
+    prev_ch: u8,
+    prev_ec_kw: bool,
+    prev_ctrl_close: bool,
+    prev_block_close: bool,
+) -> bool {
+    if prev_kind == 0 || prev_kind == 5 { return true }
+    if prev_kind == 2 || prev_kind == 3 { return false }
+    if prev_kind == 4 {
+        if prev_ch == ')' { return prev_ctrl_close }
+        if prev_ch == '}' { return prev_block_close }
+        return !(prev_ch == ']' || prev_ch == '<')
+    }
+    prev_ec_kw
+}
+
+priv fn js_can_precede_postfix(prev_kind: u8, prev_ch: u8, prev_ec_kw: bool, prev_ctrl_close: bool, saw_nl: bool) -> bool {
+    if saw_nl { return false }
+    if prev_kind == 1 { return !prev_ec_kw }
+    if prev_kind == 4 { return prev_ch == ']' || (prev_ch == ')' && !prev_ctrl_close) }
+    false
+}
+
+priv fn js_is_expr_brace(prev_kind: u8, prev_ch: u8, prev_expr_kw: bool) -> bool {
+    if prev_kind == 5 { return true }
+    if prev_kind == 1 { return prev_expr_kw }
+    if prev_kind == 4 {
+        return prev_ch == '=' || prev_ch == '(' || prev_ch == '[' || prev_ch == ',' || prev_ch == '?' ||
+            prev_ch == '+' || prev_ch == '-' || prev_ch == '*' || prev_ch == '/' || prev_ch == '%' ||
+            prev_ch == '&' || prev_ch == '|' || prev_ch == '^' || prev_ch == '!' || prev_ch == '~' ||
+            prev_ch == '<'
+    }
+    false
 }
 
 /// Exact match for `bsafe.index` `regex_end`, including escaped `\/`, character classes `[...]`,
@@ -143,7 +202,11 @@ priv fn js_regex_end(src: [u8], at: u64) -> u64 {
     let limit = std.num.min(at + 1000, src.len())
     while i < limit && src[i] != '\n' {
         let b = src[i]
-        if b == '\\' { i += 2; continue }
+        if b == '\\' {
+            if i + 1 < src.len() && src[i + 1] == '\n' { return at }
+            i += 2
+            continue
+        }
         if b == '[' { inside = true } else if b == ']' { inside = false } else if b == '/' && !inside {
             i += 1
             while i < src.len() && std.text.is_ascii_alpha(src[i]) { i += 1 }
@@ -201,38 +264,83 @@ priv struct JsScope {
     risky: bool
     angle: u64
     seen_eq: bool
+    ctrl_head: bool
+    block_brace: bool
+}
+
+@derive(Copy, Eq)
+priv enum JsEditKind {
+    Insert
+    Blank
+    NeutralRegex
 }
 
 @derive(Copy)
 priv struct JsEdit {
-    pos: u64
+    start: u64
+    end: u64
+    kind: JsEditKind
     ch: u8
 }
 
-/// Advance through a template-literal body starting at `pos` until `` ` `` or `${`.
-priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces: u64) -> u64 {
+priv fn apply_js_edits(src: [u8], edits: [JsEdit]) -> Vec<u8> {
+    let extra: u64 = 0
+    for ed in edits {
+        if ed.kind == .Insert { extra += 1 }
+    }
+    let out: Vec<u8> = Vec.with_capacity(src.len() + extra)
+    let prev: u64 = 0
+    for ed in edits {
+        for k in prev..ed.start { out.push(src[k]) }
+        match ed.kind {
+            .Insert => out.push(ed.ch),
+            .Blank => {
+                for _ in ed.start..ed.end { out.push(' ') }
+            },
+            .NeutralRegex => {
+                let len = ed.end - ed.start
+                if len >= 3 {
+                    out.push(' ')
+                    out.push('0')
+                    for _ in 2..len { out.push(' ') }
+                } else {
+                    for _ in 0..len { out.push(' ') }
+                }
+            },
+        }
+        prev = ed.end
+    }
+    for k in prev..src.len() { out.push(src[k]) }
+    move out
+}
+
+/// Advance through a template-literal body starting at `pos` until `` ` `` (returns `(next, false)`)
+/// or `${` (returns `(next, true)`).
+priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces: u64) -> (u64, bool) {
     let i = pos
     while i < src.len() {
         let c = src[i]
         if c == '\\' { i += 2; continue }
-        if c == '`' { return i + 1 }
+        if c == '`' { return (i + 1, false) }
         if c == '$' && i + 1 < src.len() && src[i + 1] == '{' {
             tpl_braces.push(braces)
             braces = 0
-            return i + 2
+            return (i + 2, true)
         }
         i += 1
     }
-    src.len()
+    (src.len(), false)
 }
 
-/// Guard against EVERY backward-jump `over(code, k)` loop in `bsafe.index` JS/TS parsing without
-/// changing line count, line numbers, or valid ES static `import`/`export` extraction:
-/// 1. Matches `bsafe.index` JS lexing (comments, line continuations, strings, template literals
-///    with nested `${...}`, regex literals with `\/` and `[...]`, numbers, `?.`, `=>`) and exact
-///    mismatched-bracket `pair` stack semantics.
-/// 2. Neutralizes line-start / post-`;` `import.` / `import?.` expressions at any depth via a
-///    same-line `@` prefix so `read_js_import` never scans them while preserving `import.meta.*` calls.
+/// Sanitize JS/TS/Vue slices for `bsafe.index` without changing line count, line numbers, or valid
+/// ES static `import`/`export` extraction:
+/// 1. Tracks accurate ECMAScript regex-vs-division disambiguation (postfix `++`/`--`/TS `!`,
+///    control-flow headers `if`/`while`/`for`/`for await`/`with`, statement blocks `}`, `${`
+///    interpolations, property access `.if(`) and neutralizes any case where `bsafe.index`'s
+///    simpler lexer disagrees (same-length `" 0   "` for hidden regexes; `"  "` for postfix
+///    `++`/`--` before division `/`).
+/// 2. Neutralizes line-start / post-`;` `import.` / `import?.` expressions via a same-line `@`
+///    prefix so `read_js_import` never hangs while preserving `import.meta.*` calls.
 /// 3. Inserts a same-line `;` before any matched closing `)`/`]`/`}` whose scope holds an
 ///    unterminated `import`/`export`/declaration keyword, unclosed `<`, or member `= ... :`.
 priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
@@ -241,22 +349,29 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
     let edits: Vec<JsEdit> = []
     let tpl_braces: Vec<u64> = []
     let braces: u64 = 0
-    // Previous token kind for exact `bsafe.index` regex disambiguation:
-    // 0 = none, 1 = Word, 2 = Number/Regex, 3 = Text, 4 = Mark.
+    // Previous token kind: 0 = none, 1 = Word, 2 = Value (Number/Regex/Postfix), 3 = Text, 4 = Mark, 5 = `${`.
     let prev_kind: u8 = 0
     let prev_ch: u8 = 0
-    let prev_regex_kw = false
+    let prev_bsafe_kw = false
+    let prev_ec_kw = false
+    let prev_expr_kw = false
+    let prev_ctrl_close = false
+    let prev_block_close = false
+    let ctrl_kw: u8 = 0
     let fresh = true
+    let saw_nl = true
     let i: u64 = 0
     while i < src.len() {
         let b = src[i]
-        if b == '\n' { fresh = true; i += 1; continue }
+        if b == '\n' { fresh = true; saw_nl = true; i += 1; continue }
         if b <= ' ' { i += 1; continue }
         if b == '\\' && i + 1 < src.len() && src[i + 1] == '\n' { i += 2; continue }
         if b == '/' && i + 1 < src.len() {
             if src[i + 1] == '/' { i = std.bytes.find_byte(src, i + 2, src.len(), '\n'); continue }
             if src[i + 1] == '*' {
-                i = std.num.min(std.bytes.find(src, i + 2, src.len(), "*/") + 2, src.len())
+                let end = std.num.min(std.bytes.find(src, i + 2, src.len(), "*/") + 2, src.len())
+                if std.bytes.find_byte(src, i + 2, end, '\n') < end { saw_nl = true }
+                i = end
                 continue
             }
         }
@@ -266,19 +381,27 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
             while i < src.len() && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
             i = std.num.min(i, src.len())
             if i < src.len() && src[i] == q { i += 1 }
-            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
+            prev_kind = 3; prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             continue
         }
         if b == '`' {
-            i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
-            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
+            let (next_i, opened) = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
+            i = next_i
+            prev_kind = if opened { 5 } else { 3 }
+            prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             continue
         }
-        if b == '/' && js_regex_may_start(prev_kind, prev_ch, prev_regex_kw) {
+        if b == '/' && js_ec_regex_may_start(prev_kind, prev_ch, prev_ec_kw, prev_ctrl_close, prev_block_close) {
             let end = js_regex_end(src, i)
-            if end > i {
+            if end >= i + 3 {
+                if !js_bsafe_regex_may_start(prev_kind, prev_ch, prev_bsafe_kw) {
+                    edits.push(JsEdit { start: i, end, kind: .NeutralRegex, ch: 0 })
+                }
                 i = end
-                prev_kind = 2; prev_ch = 0; prev_regex_kw = false; fresh = false
+                prev_kind = 2; prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+                prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
                 continue
             }
         }
@@ -293,14 +416,16 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
             }
             let was_fresh = fresh
             let prev_semi = prev_kind == 4 && prev_ch == ';'
+            let after_dot = prev_kind == 4 && prev_ch == '.'
             if number {
-                prev_kind = 2; prev_ch = 0; prev_regex_kw = false; fresh = false
+                prev_kind = 2; prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+                prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
                 continue
             }
             let w = src[start..i]
             if (was_fresh || prev_semi) && std.bytes.eq(w, "import") {
                 if is_js_import_member(src, i) {
-                    edits.push(JsEdit { pos: start, ch: '@' })
+                    edits.push(JsEdit { start, end: start, kind: .Insert, ch: '@' })
                 } else if !is_js_import_direct(src, i) && !scopes.is_empty() {
                     scopes[scopes.len() - 1].risky = true
                 }
@@ -309,22 +434,66 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
             } else if !scopes.is_empty() && is_js_scope_keyword(w) {
                 scopes[scopes.len() - 1].risky = true
             }
-            prev_kind = 1; prev_ch = 0; prev_regex_kw = is_js_regex_kw(w); fresh = false
+            let next_ctrl: u8 = if !after_dot {
+                let ck = js_ctrl_kw_kind(w)
+                if ck != 0 { ck } else if ctrl_kw == 2 && std.bytes.eq(w, "await") { 1 } else { 0 }
+            } else { 0 }
+            let bsafe_kw = is_js_bsafe_regex_kw(w)
+            prev_kind = 1; prev_ch = 0
+            prev_bsafe_kw = bsafe_kw
+            prev_ec_kw = !after_dot && (bsafe_kw || is_js_ec_extra_regex_kw(w))
+            prev_expr_kw = !after_dot && is_js_expr_kw(w)
+            prev_ctrl_close = false; prev_block_close = false
+            ctrl_kw = next_ctrl; fresh = false; saw_nl = false
             continue
         }
         if b == '}' && braces == 0 && !tpl_braces.is_empty() {
             braces = tpl_braces.pop() ?? 0
-            i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
-            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
+            let (next_i, opened) = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
+            i = next_i
+            prev_kind = if opened { 5 } else { 3 }
+            prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
+            continue
+        }
+        if (b == '+' || b == '-') && i + 1 < src.len() && src[i + 1] == b {
+            if js_can_precede_postfix(prev_kind, prev_ch, prev_ec_kw, prev_ctrl_close, saw_nl) {
+                let next = skip_js_ws_and_comments(src, i + 2)
+                if next < src.len() && src[next] == '/' {
+                    edits.push(JsEdit { start: i, end: i + 2, kind: .Blank, ch: 0 })
+                }
+                prev_kind = 2; prev_ch = 0
+            } else {
+                prev_kind = 4; prev_ch = b
+            }
+            prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
+            i += 2
+            continue
+        }
+        if b == '!' && !(i + 1 < src.len() && src[i + 1] == '=') &&
+            js_can_precede_postfix(prev_kind, prev_ch, prev_ec_kw, prev_ctrl_close, saw_nl)
+        {
+            let end = i + 1
+            while end < src.len() && src[end] == '!' && !(end + 1 < src.len() && src[end + 1] == '=') { end += 1 }
+            let next = skip_js_ws_and_comments(src, end)
+            if next < src.len() && src[next] == '/' {
+                edits.push(JsEdit { start: i, end, kind: .Blank, ch: 0 })
+            }
+            prev_kind = 2; prev_ch = 0; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
+            i = end
             continue
         }
         if b == '?' && i + 1 < src.len() && src[i + 1] == '.' {
-            prev_kind = 4; prev_ch = '.'; prev_regex_kw = false; fresh = false
+            prev_kind = 4; prev_ch = '.'; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             i += 2
             continue
         }
         if b == '=' && i + 1 < src.len() && src[i + 1] == '>' {
-            prev_kind = 4; prev_ch = '>'; prev_regex_kw = false; fresh = false
+            prev_kind = 4; prev_ch = '>'; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             i += 2
             continue
         }
@@ -335,33 +504,45 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
                 scopes[top].angle = 0
                 scopes[top].seen_eq = false
             }
-            prev_kind = 4; prev_ch = ';'; prev_regex_kw = false; fresh = false
+            prev_kind = 4; prev_ch = ';'; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             i += 1
             continue
         }
         if b == '(' || b == '[' || b == '{' {
             let kind: u64 = if b == '(' { 0 } else if b == '[' { 1 } else { 2 }
+            let ctrl_head = b == '(' && ctrl_kw != 0
+            let block_brace = b == '{' && !js_is_expr_brace(prev_kind, prev_ch, prev_expr_kw)
             if b == '{' { braces += 1 }
-            scopes.push(JsScope { kind, risky: false, angle: 0, seen_eq: false })
+            scopes.push(JsScope { kind, risky: false, angle: 0, seen_eq: false, ctrl_head, block_brace })
             open[kind] += 1
-            prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
+            prev_kind = 4; prev_ch = b; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
             i += 1
             continue
         }
         if b == ')' || b == ']' || b == '}' {
             let kind: u64 = if b == ')' { 0 } else if b == ']' { 1 } else { 2 }
             if b == '}' && braces > 0 { braces -= 1 }
+            let closed_ctrl = false
+            let closed_block = false
             if open[kind] > 0 {
                 let need_semi = false
                 while !scopes.is_empty() {
-                    let top = scopes.pop() ?? JsScope { kind: 0, risky: false, angle: 0, seen_eq: false }
+                    let top = scopes.pop() ?? JsScope { kind: 0, risky: false, angle: 0, seen_eq: false, ctrl_head: false, block_brace: false }
                     open[top.kind] -= 1
                     if top.risky || top.angle > 0 { need_semi = true }
-                    if top.kind == kind { break }
+                    if top.kind == kind {
+                        closed_ctrl = top.ctrl_head
+                        closed_block = top.block_brace
+                        break
+                    }
                 }
-                if need_semi { edits.push(JsEdit { pos: i, ch: ';' }) }
+                if need_semi { edits.push(JsEdit { start: i, end: i, kind: .Insert, ch: ';' }) }
             }
-            prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
+            prev_kind = 4; prev_ch = b; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+            prev_ctrl_close = closed_ctrl; prev_block_close = closed_block
+            ctrl_kw = 0; fresh = false; saw_nl = false
             i += 1
             continue
         }
@@ -374,19 +555,12 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
                 else if b == ':' && scopes[top].seen_eq { scopes[top].risky = true }
             }
         }
-        prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
+        prev_kind = 4; prev_ch = b; prev_bsafe_kw = false; prev_ec_kw = false; prev_expr_kw = false
+        prev_ctrl_close = false; prev_block_close = false; ctrl_kw = 0; fresh = false; saw_nl = false
         i += 1
     }
     if edits.is_empty() { return .None }
-    let out: Vec<u8> = Vec.with_capacity(src.len() + edits.len())
-    let prev: u64 = 0
-    for ed in edits {
-        for k in prev..ed.pos { out.push(src[k]) }
-        out.push(ed.ch)
-        prev = ed.pos
-    }
-    for k in prev..src.len() { out.push(src[k]) }
-    .Some(move out)
+    .Some(apply_js_edits(src, edits))
 }
 
 priv fn sanitize_js_for_index(raw: [u8], is_vue: bool) -> Option<Vec<u8>> {

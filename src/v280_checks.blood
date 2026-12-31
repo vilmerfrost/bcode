@@ -842,8 +842,118 @@ fn v0701_js_sanitizer_check(base: str) -> bool
     // 5. `extract_file_facts_safe` preserves exact `size_bytes`, `line_count`, and `content_hash` on sanitized files.
     let astra_raw: [u8] = astra_src
     let .Some(astra_ff) = extract_file_facts_safe("repro.ts", astra_raw) else { return false }
-    astra_ff.file.size_bytes == astra_raw.len() && astra_ff.file.line_count == 5 &&
-        astra_ff.file.content_hash == live_content_hash(astra_raw)
+    if !(astra_ff.file.size_bytes == astra_raw.len() && astra_ff.file.line_count == 5 &&
+        astra_ff.file.content_hash == live_content_hash(astra_raw)) { return false }
+
+    // 6. JS/TS/Vue regex-vs-division disambiguation (Astra QA Re-Check #2).
+    v0701_js_regex_div_check(base)?
+}
+
+/// Astra QA Re-Check #2: postfix `++`/`--` before division `/`, control-flow `if`/`while`/`for`/`with`
+/// header `)` before regexes (including quoted regexes hiding calls & static `import`/`export`),
+/// property `.if(`, unary `+ /re/`, saved on-disk snapshot import edges, and `.ts`/`.vue` `import.meta.env.DEV`.
+fn v0701_js_regex_div_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v0701_js_regex_div"
+    std.sys.Fs.make_dir_all(root)?
+    let r1_src = "export function r1_foo() {}\nlet a = 1\nconst q = a++ / r1_foo() / 2\n"
+    let r1_more_src = "export function r1_dec() {}\nexport function r1_idx() {}\nexport function r1_grp() {}\nexport function r1_add() {}\nexport function r1_dot() {}\nexport function r1_pre() {}\nexport function r1_plus() {}\nlet a = 1\nconst c1 = a-- / r1_dec() / 2\nconst c2 = arr[i]++ / r1_idx() / 2\nconst c3 = (a)++ / r1_grp() / 2\nconst c4 = (a + b) / r1_add() / 2\nconst c5 = obj.if(true) / r1_dot() / 2\nconst c6 = ++a / r1_pre() / 2\nconst c7 = + /r1_plus()/.test(s)\n"
+    let r2_src = "export function r2_foo() {}\nif (true) /r2_foo()/.test(\"x\")\n"
+    let r2_ctrl_src = "export function r2_w() {}\nexport function r2_f() {}\nexport function r2_fa() {}\nexport function r2_wi() {}\nwhile (x) /r2_w()/.test(\"x\")\nfor (;;) /r2_f()/.test(\"x\")\nfor await (const z of xs) /r2_fa()/.test(z)\nwith (obj) /r2_wi()/.test(\"x\")\n"
+    let r3_src = "export function r3_foo() {}\nif (true) /\"/.test(\"ok\"); r3_foo()\n"
+    let r3_for_src = "export function r3_for() {}\nfor (;;) /\"/.test(\"x\"); r3_for()\n"
+    let r4_x_src = "export function r4_foo() {}\n"
+    let r4_exp_src = "if (true) /\"/.test(\"ok\"); export { r4_foo } from './x'\n"
+    let r4_imp_src = "if (true) /\"/.test(\"ok\"); import r4_foo from './x'\nr4_foo()\n"
+    let ts_dev_src = "export function ts_ctrl() {}\nif (true) /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nlet n = 1\nconst r = n++ / ts_ctrl() / 2\nif (true) /ts_ctrl()/.test(\"x\")\n"
+    let vue_dev_src = "<template><div /></template>\n<script setup lang=\"ts\">\nexport function vue_ctrl() {}\nif (true) /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nlet n = 1\nconst r = n++ / vue_ctrl() / 2\nif (true) /vue_ctrl()/.test(\"x\")\n</script>\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("repro1.js", r1_src.clone()),
+        ("repro1_more.js", r1_more_src),
+        ("repro2.js", r2_src),
+        ("repro2_ctrl.js", r2_ctrl_src),
+        ("repro3.js", r3_src),
+        ("repro3_for.js", r3_for_src),
+        ("x.js", r4_x_src),
+        ("repro4_export.js", r4_exp_src.clone()),
+        ("repro4_import.js", r4_imp_src),
+        ("ctrl_dev.ts", ts_dev_src),
+        ("CtrlDev.vue", vue_dev_src.clone()),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_v0701_regex_div" }
+
+    // Build and persist the saved index snapshot first, then verify both live view AND persisted on-disk snapshot.
+    let live = load_live_index(p)?
+    let snap_dir = cache_index_dir(p)
+    let .Ok(snap) = (try bsafe.index.read_snapshot(snap_dir)) else { return false }
+
+    // Saved snapshot MUST preserve BOTH `./x` import edges and the `r4_foo()` caller edge.
+    let saw_exp_imp = false
+    let saw_imp_imp = false
+    for imp in snap.imports {
+        if imp.file_path == "repro4_export.js" && imp.target == "x" && imp.line == 1 && imp.is_relative { saw_exp_imp = true }
+        if imp.file_path == "repro4_import.js" && imp.target == "x" && imp.alias == "r4_foo" && imp.line == 1 && imp.is_relative { saw_imp_imp = true }
+    }
+    if !saw_exp_imp || !saw_imp_imp { return false }
+    let importers = live.view.find_importers("x.js")
+    if importers.len() != 2 { return false }
+
+    // Saved snapshot file metadata (`size_bytes`, `line_count`, `content_hash`) matches real unsanitized bytes.
+    let r1_raw: [u8] = r1_src
+    let r4_exp_raw: [u8] = r4_exp_src
+    let vue_raw: [u8] = vue_dev_src
+    let checked_meta: u64 = 0
+    for f in snap.files {
+        if f.rel_path == "repro1.js" {
+            if f.size_bytes != r1_raw.len() || f.line_count != 3 || f.content_hash != live_content_hash(r1_raw) { return false }
+            checked_meta += 1
+        } else if f.rel_path == "repro4_export.js" {
+            if f.size_bytes != r4_exp_raw.len() || f.line_count != 1 || f.content_hash != live_content_hash(r4_exp_raw) { return false }
+            checked_meta += 1
+        } else if f.rel_path == "CtrlDev.vue" {
+            if f.size_bytes != vue_raw.len() || f.line_count != 10 || f.content_hash != live_content_hash(vue_raw) { return false }
+            checked_meta += 1
+        }
+    }
+    if checked_meta != 3 { return false }
+
+    // Positive caller assertions across CLI `--json` (hits warm saved snapshot!), scoped CLI, and MCP `code_callers`.
+    let expect_one: Vec<(str, str, u64)> = [
+        ("r1_foo", "repro1.js", 3),
+        ("r1_dec", "repro1_more.js", 9),
+        ("r1_idx", "repro1_more.js", 10),
+        ("r1_grp", "repro1_more.js", 11),
+        ("r1_add", "repro1_more.js", 12),
+        ("r1_dot", "repro1_more.js", 13),
+        ("r1_pre", "repro1_more.js", 14),
+        ("r3_foo", "repro3.js", 2),
+        ("r3_for", "repro3_for.js", 2),
+        ("r4_foo", "repro4_import.js", 2),
+        ("ts_ctrl", "ctrl_dev.ts", 6),
+        ("vue_ctrl", "CtrlDev.vue", 8),
+    ]
+    for c in expect_one {
+        let cli_v = json_of(p, ["callers", c.0.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 1 || count_of(cli_v, "returned") != 1 { return false }
+        if field(item(cli_v, "callers", 0), "path") != c.1 || count_of(item(cli_v, "callers", 0), "line") != c.2 { return false }
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(c.0)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 1 || field(item(mcp_v, "callers", 0), "path") != c.1 ||
+            count_of(item(mcp_v, "callers", 0), "line") != c.2 { return false }
+    }
+    // Verify snippet text returned for `r1_foo` comes from real unsanitized source (`a++ / r1_foo() / 2`).
+    let r1_cli = json_of(p, ["callers", "r1_foo", "-C", "0", "-g", "repro1.js", "--json"])?
+    if !field(item(r1_cli, "callers", 0), "text").contains("a++ / r1_foo() / 2") { return false }
+
+    // Zero-caller assertions: regexes after `if`/`while`/`for`/`for await`/`with` `)` and unary `+ /re/`.
+    for sym in ["r2_foo", "r2_w", "r2_f", "r2_fa", "r2_wi", "r1_plus"] {
+        let cli_v = json_of(p, ["callers", sym.clone(), "-C", "0", "--json"])?
+        if count_of(cli_v, "total") != 0 || count_of(cli_v, "returned") != 0 { return false }
+        let mcp_v = tool_json(rpc_tool(p, "code_callers", "{\"symbol\":${quoted(sym)},\"context_lines\":0}"))
+        if count_of(mcp_v, "total") != 0 || count_of(mcp_v, "returned") != 0 { return false }
+    }
+    true
 }
 
 /// All v2.8.0 torture checks (#62-#69), each in its own isolated folder.
@@ -1015,5 +1125,46 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
         let astra: [u8] = "export function foo() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nfoo()\n"
         let .Some(san) = sanitize_js_slice(astra) else { assert false; return }
         assert std.bytes.count_byte(san, '\n') == std.bytes.count_byte(astra, '\n')
+        // Unambiguous division, `.if(` method call, and unary `+ /a/` need zero edits.
+        let clean_cases: Vec<str> = [
+            "const q = (a + b) / foo() / 2\n",
+            "const q = obj.if(true) / foo() / 2\n",
+            "const x = + /a/.test(s)\n",
+            "const x = ++a / foo() / 2\n",
+        ]
+        for s in clean_cases {
+            let b: [u8] = s
+            assert sanitize_js_slice(b).is_none()
+        }
+        // Postfix `++`/`--`/TS `!` before `/` and control-flow `)` / `${` regexes keep exact byte length and line count.
+        let same_len_cases: Vec<str> = [
+            "const q = a++ / foo() / 2\n",
+            "const q = a-- / foo() / 2\n",
+            "const q = arr[i]++ / foo() / 2\n",
+            "const q = (a)++ / foo() / 2\n",
+            "const q = a! / foo() / 2\n",
+            "if (true) /foo()/.test(\"x\")\n",
+            "while (x) /foo()/.test(\"x\")\n",
+            "for (;;) /\"/.test(\"x\"); foo()\n",
+            "with (o) /\"/.test(\"ok\"); export { foo } from './x'\n",
+            "if (true) { a() } /foo()/.test(\"x\")\n",
+            "export default /\"/.test(\"ok\"); foo()\n",
+            "const s = `$${/foo()/.test(\"x\")}`\n",
+        ]
+        for s in same_len_cases {
+            let b: [u8] = s
+            let .Some(out) = sanitize_js_slice(b) else { assert false; return }
+            assert out.len() == b.len()
+            assert std.bytes.count_byte(out, '\n') == std.bytes.count_byte(b, '\n')
+        }
+        // Template interpolation regex does NOT produce a false caller `foo`, and statement-block `}` regex works.
+        let tpl_re: [u8] = "export function foo() {}\nconst s = `$${/foo()/.test(\"x\")}`\n"
+        let .Some(tpl_ff) = extract_file_facts_safe("tpl_re.ts", tpl_re) else { assert false; return }
+        for e in tpl_ff.calls { assert e.callee_name != "foo" }
+        let ts_bang: [u8] = "export function foo() {}\nconst q = a! / foo() / 2\n"
+        let .Some(bang_ff) = extract_file_facts_safe("bang.ts", ts_bang) else { assert false; return }
+        let saw_bang_foo = false
+        for e in bang_ff.calls { if e.callee_name == "foo" && e.line == 2 { saw_bang_foo = true } }
+        assert saw_bang_foo
     }
 }
