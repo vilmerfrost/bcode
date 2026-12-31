@@ -4,7 +4,7 @@ namespace bcode
 
 fn probe_mcp(p: Policy, json: bool) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
-    let init = respond(p, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, false)
+    let init = respond(p, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bcode-probe\",\"version\":\"$VERSION\"}}}", false)
     let ping = respond(p, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, false)
     let list = respond(p, LIST_REQUEST, false)
     let sched = scheduler_new(QueueConfig {})

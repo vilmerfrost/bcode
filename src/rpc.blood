@@ -322,6 +322,18 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
         if q.op == "pack" { configure_pack_rpc(v, mut q)? }
         if q.op == "callers" { configure_callers_rpc(v, mut q)? }
         if q.op == "deps-search" { configure_deps_search_rpc(v, mut q)? }
+        if q.op == "check" {
+            if v.get_view("scope") is .Some(sx) {
+                if !sx.is_null() {
+                    let sv = sx.as_str() ?? fail bgit.bad_args("wrong type for scope, expected string")
+                    let low = bcode.util.lower(sv)
+                    if low != "all" && low != "changed" && low != "committed" && low != "staged" && low != "dirty" {
+                        fail bgit.bad_args("scope must be all, changed, committed, staged or dirty")
+                    }
+                    q.scope = low
+                }
+            }
+        }
         if q.op == "glob" {
             let sp = field(v, "path")
             if sp != "" { q.paths.push(sp) }
@@ -402,29 +414,52 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     }
     let result: str = ""
     if method == "initialize" {
-        let requested: str = ""
-        if params.get_view("protocolVersion") is .Some(pv) {
-            let .Some(ver) = pv.as_str() else { return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string") }
-            if ver.trim().is_empty() { return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string") }
-            requested = ver.clone()
+        if !(params is .Object { .. }) {
+            return rpc_error(id, -32602, "invalid params: expected object")
         }
-        if params.get_view("capabilities") is .Some(cap) {
-            if !cap.is_null() && !(cap is .Object { .. }) {
-                return rpc_error(id, -32602, "invalid params: capabilities must be an object")
-            }
+        let .Some(pv) = params.get_view("protocolVersion") else {
+            return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string")
         }
-        if params.get_view("clientInfo") is .Some(ci) {
-            if !(ci is .Object { .. }) { return rpc_error(id, -32602, "invalid params: clientInfo must be an object") }
-            let .Some(cn) = ci.get_view("name") else { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
-            let .Some(cns) = cn.as_str() else { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
-            if cns.trim().is_empty() { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
-            if ci.get_view("version") is .Some(cv) {
-                let .Some(cvs) = cv.as_str() else { return rpc_error(id, -32602, "invalid params: clientInfo.version must be a non-empty string") }
-                if cvs.trim().is_empty() { return rpc_error(id, -32602, "invalid params: clientInfo.version must be a non-empty string") }
+        let .Some(ver) = pv.as_str() else {
+            return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string")
+        }
+        if ver.trim().is_empty() {
+            return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string")
+        }
+        let .Some(cap) = params.get_view("capabilities") else {
+            return rpc_error(id, -32602, "invalid params: capabilities must be an object")
+        }
+        if !(cap is .Object { .. }) {
+            return rpc_error(id, -32602, "invalid params: capabilities must be an object")
+        }
+        let .Some(ci) = params.get_view("clientInfo") else {
+            return rpc_error(id, -32602, "invalid params: clientInfo must be an object")
+        }
+        if !(ci is .Object { .. }) {
+            return rpc_error(id, -32602, "invalid params: clientInfo must be an object")
+        }
+        let .Some(cn) = ci.get_view("name") else {
+            return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string")
+        }
+        let .Some(cns) = cn.as_str() else {
+            return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string")
+        }
+        if cns.trim().is_empty() {
+            return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string")
+        }
+        let .Some(cv) = ci.get_view("version") else {
+            return rpc_error(id, -32602, "invalid params: clientInfo.version must be a string")
+        }
+        if cv.as_str().is_none() {
+            return rpc_error(id, -32602, "invalid params: clientInfo.version must be a string")
+        }
+        if ci.get_view("title") is .Some(ct) {
+            if ct.as_str().is_none() {
+                return rpc_error(id, -32602, "invalid params: clientInfo.title must be a string")
             }
         }
         let version: str = "2025-06-18"
-        for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
+        for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if ver == supported { version = supported.clone() } }
         result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"$VERSION\",\"schemaVersion\":\"$SCHEMA_VERSION\"}}"
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" {

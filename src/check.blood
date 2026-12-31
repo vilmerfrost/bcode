@@ -116,55 +116,138 @@ priv fn is_known_iso8859(norm: str) -> bool {
     let tail = if norm.starts_with("iso_8859_") { norm[9..] }
         else if norm.starts_with("iso8859_") { norm[8..] }
         else { return false }
-    let n = std.text.parse_u64(tail) ?? 0
-    n >= 1 && n <= 16
+    match tail {
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" |
+        "10" | "11" | "13" | "14" | "15" | "16" => true,
+        _ => false,
+    }
 }
 
 priv fn is_known_win_cp(norm: str) -> bool {
     let tail = if norm.starts_with("windows_125") { norm[11..] }
-        else if norm.starts_with("windows125") { norm[10..] }
+        else if norm.starts_with("cswindows125") { norm[12..] }
         else if norm.starts_with("cp125") { norm[5..] }
+        else if norm.starts_with("125") { norm[3..] }
         else { return false }
     tail.len() == 1 && tail.byte(0) >= '0' && tail.byte(0) <= '8'
 }
 
-/// Classify a normalized PEP 263 Python encoding name into UTF-8, ASCII, ASCII-compatible non-UTF-8, non-ASCII-compatible, or unknown.
-priv fn classify_pep263_name(norm: str) -> Pep263Kind {
+priv fn is_pep263_non_ascii_compat(norm: str) -> bool {
     match norm {
-        "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" | "utf8_sig" | "cp65001" | "csutf8" | "utf8_ucs2" | "utf8_ucs4" => return .Utf8,
-        "ascii" | "us_ascii" | "ansi_x3_4_1968" | "646" | "csascii" | "ibm367" | "iso646_us" | "iso_ir_6" | "us" | "cp367" => return .Ascii,
-        "utf_16" | "utf16" | "u16" | "utf_16_be" | "utf_16_le" | "utf_16be" | "utf_16le" | "utf16be" | "utf16le" | "utf16_be" | "utf16_le" |
-        "utf_32" | "utf32" | "u32" | "utf_32_be" | "utf_32_le" | "utf_32be" | "utf_32le" | "utf32be" | "utf32le" | "utf32_be" | "utf32_le" |
+        "utf_16" | "utf16" | "u16" | "csutf16" |
+        "utf_16_be" | "utf_16_le" | "utf_16be" | "utf_16le" | "utf16be" | "utf16le" | "utf16_be" | "utf16_le" |
+        "csutf16be" | "csutf16le" | "unicodebigunmarked" | "unicodelittleunmarked" |
+        "utf_32" | "utf32" | "u32" | "csutf32" |
+        "utf_32_be" | "utf_32_le" | "utf_32be" | "utf_32le" | "utf32be" | "utf32le" | "utf32_be" | "utf32_le" |
+        "csutf32be" | "csutf32le" |
         "ucs_2" | "ucs2" | "ucs_4" | "ucs4" |
-        "cp037" | "cp273" | "cp424" | "cp500" | "cp875" | "cp1026" | "cp1140" | "ibm037" | "ibm500" | "ibm1026" | "ibm1140" => return .NonAsciiCompat,
-        _ => {}
+        "utf_7" | "utf7" | "u7" | "csutf7" | "csunicode11utf7" | "unicode_1_1_utf_7" |
+        "cp037" | "037" | "csibm037" | "ebcdic_cp_ca" | "ebcdic_cp_nl" | "ebcdic_cp_us" | "ebcdic_cp_wt" | "ibm037" | "ibm039" |
+        "cp273" | "273" | "csibm273" | "ibm273" |
+        "cp424" | "424" | "csibm424" | "ebcdic_cp_he" | "ibm424" |
+        "cp500" | "500" | "csibm500" | "ebcdic_cp_be" | "ebcdic_cp_ch" | "ibm500" |
+        "cp875" |
+        "cp1026" | "1026" | "csibm1026" | "ibm1026" |
+        "cp1140" | "1140" | "ccsid01140" | "cp01140" | "csibm01140" | "ebcdic_us_37_euro" | "ibm01140" | "ibm1140" => true,
+        _ => false,
     }
-    if is_known_iso8859(norm) || is_known_win_cp(norm) { return .KnownNonUtf8 }
+}
+
+priv fn is_pep263_known_sbcs(norm: str) -> bool {
     match norm {
+        "iso8859" | "8859" | "iso_8859_1_1987" | "iso_8859_2_1987" | "iso_8859_3_1988" | "iso_8859_4_1988" |
+        "iso_8859_5_1988" | "iso_8859_6_1987" | "iso_8859_7_1987" | "iso_8859_8_1988" | "iso_8859_8_e" |
+        "iso_8859_8_i" | "iso_8859_9_1989" | "iso_8859_10_1992" | "iso_8859_11_2001" | "iso_8859_14_1998" |
+        "iso_8859_16_2001" |
+        "csisolatin1" | "csisolatin2" | "csisolatin3" | "csisolatin4" | "csisolatin5" | "csisolatin6" |
+        "csisolatincyrillic" | "csisolatinarabic" | "csisolatingreek" | "csisolatinhebrew" |
+        "csiso88598e" | "csiso88598i" | "csiso885913" | "csiso885914" | "csiso885915" | "csiso885916" |
+        "iso_ir_100" | "iso_ir_101" | "iso_ir_109" | "iso_ir_110" | "iso_ir_126" | "iso_ir_127" |
+        "iso_ir_138" | "iso_ir_144" | "iso_ir_148" | "iso_ir_157" | "iso_ir_199" | "iso_ir_226" |
+        "iso_celtic" | "cyrillic" | "arabic" | "asmo_708" | "ecma_114" | "ecma_118" | "elot_928" |
+        "greek" | "greek8" | "hebrew" | "thai" |
         "latin" | "latin_1" | "latin1" | "l1" | "latin_2" | "latin2" | "l2" | "latin_3" | "latin3" | "l3" |
         "latin_4" | "latin4" | "l4" | "latin_5" | "latin5" | "l5" | "latin_6" | "latin6" | "l6" |
         "latin_7" | "latin7" | "l7" | "latin_8" | "latin8" | "l8" | "latin_9" | "latin9" | "l9" |
-        "latin_10" | "latin10" | "l10" | "8859" | "iso_ir_100" | "csisolatin1" | "ibm819" | "cp819" |
-        "cp437" | "cp720" | "cp737" | "cp775" | "cp850" | "cp852" |
-        "cp855" | "cp856" | "cp857" | "cp858" | "cp860" | "cp861" | "cp862" | "cp863" | "cp864" | "cp865" |
-        "cp866" | "cp869" | "cp874" | "cp932" | "cp949" | "cp950" | "cp1006" | "cp1125" |
-        "ibm437" | "ibm775" | "ibm850" | "ibm852" | "ibm855" | "ibm857" |
-        "ibm858" | "ibm860" | "ibm861" | "ibm862" | "ibm863" | "ibm864" | "ibm865" | "ibm866" | "ibm869" |
-        "mbcs" | "oem" | "ansi" |
-        "mac_roman" | "macroman" | "macintosh" | "mac_cyrillic" | "maccyrillic" | "mac_greek" | "macgreek" |
-        "mac_iceland" | "maciceland" | "mac_latin2" | "maclatin2" | "mac_turkish" | "macturkish" |
-        "mac_centeuro" | "mac_croatian" | "mac_farsi" | "mac_romanian" |
-        "shift_jis" | "shiftjis" | "sjis" | "s_jis" | "shift_jis_2004" | "shift_jisx0213" | "ms932" | "mskanji" |
-        "euc_jp" | "eucjp" | "ujis" | "u_jis" | "euc_jis_2004" | "euc_jisx0213" |
-        "euc_kr" | "euckr" | "korean" | "ks_c_5601" | "ksc5601" | "ksx1001" | "uhc" | "johab" |
-        "gbk" | "gb2312" | "gb18030" | "gb_2312" | "gb_18030" | "gb2312_80" | "euc_cn" | "euccn" | "chinese" | "hz" | "hz_gb_2312" |
-        "big5" | "big5_tw" | "big5hkscs" | "big5_hkscs" | "hkscs" |
-        "iso2022_jp" | "iso_2022_jp" | "iso2022_jp_1" | "iso2022_jp_2" | "iso2022_jp_2004" | "iso2022_jp_3" | "iso2022_jp_ext" |
-        "iso2022_kr" | "iso_2022_kr" |
-        "koi8_r" | "koi8r" | "koi8_u" | "koi8u" | "koi8_t" | "kz1048" | "ptcp154" | "tis_620" | "tis620" | "hp_roman8" | "roman8" |
-        "utf_7" | "utf7" => .KnownNonUtf8,
-        _ => .Unknown,
+        "latin_10" | "latin10" | "l10" | "ibm819" | "cp819" |
+        "cp437" | "437" | "cspc8codepage437" | "ibm437" |
+        "cp720" | "cp737" |
+        "cp775" | "775" | "cspc775baltic" | "ibm775" |
+        "cp850" | "850" | "cspc850multilingual" | "ibm850" |
+        "cp852" | "852" | "cspcp852" | "ibm852" |
+        "cp855" | "855" | "csibm855" | "ibm855" |
+        "cp856" |
+        "cp857" | "857" | "csibm857" | "ibm857" |
+        "cp858" | "858" | "ccsid00858" | "cp00858" | "csibm00858" | "csibm858" | "ibm00858" | "ibm858" | "pc_multilingual_850_euro" |
+        "cp860" | "860" | "csibm860" | "ibm860" |
+        "cp861" | "861" | "cp_is" | "csibm861" | "ibm861" |
+        "cp862" | "862" | "cspc862latinhebrew" | "ibm862" |
+        "cp863" | "863" | "csibm863" | "ibm863" |
+        "cp864" | "864" | "csibm864" | "ibm864" |
+        "cp865" | "865" | "csibm865" | "ibm865" |
+        "cp866" | "866" | "csibm866" | "ibm866" |
+        "cp869" | "869" | "cp_gr" | "csibm869" | "ibm869" |
+        "cp874" | "874" | "cswindows874" | "ms874" | "windows_874" |
+        "cp1006" |
+        "cp1125" | "1125" | "cp866u" | "ibm1125" | "ruscii" |
+        "mac_arabic" | "mac_croatian" | "mac_cyrillic" | "maccyrillic" | "mac_farsi" |
+        "mac_greek" | "macgreek" | "mac_iceland" | "maciceland" |
+        "mac_latin2" | "maclatin2" | "mac_centeuro" | "maccentraleurope" |
+        "mac_roman" | "macroman" | "macintosh" | "csmacintosh" | "mac" |
+        "mac_romanian" | "mac_turkish" | "macturkish" |
+        "koi8_r" | "cskoi8r" | "koi8_t" | "koi8_u" | "cskoi8u" |
+        "kz1048" | "cskz1048" | "kz_1048" | "rk1048" | "strk1048_2002" |
+        "ptcp154" | "cp154" | "csptcp154" | "cyrillic_asian" | "pt154" |
+        "tis_620" | "cstis620" | "iso_ir_166" | "tis620" | "tis_620_0" | "tis_620_2529_0" | "tis_620_2529_1" |
+        "hp_roman8" | "cp1051" | "cshproman8" | "ibm1051" | "r8" | "roman8" | "palmos" => true,
+        _ => false,
     }
+}
+
+priv fn is_pep263_known_cjk(norm: str) -> bool {
+    match norm {
+        "cp932" | "932" | "cswindows31j" | "ms932" | "ms_kanji" | "mskanji" | "windows_31j" |
+        "cp949" | "949" | "csksc56011987" | "iso_ir_149" | "korean" | "ks_c_5601" | "ks_c_5601_1987" |
+        "ks_c_5601_1989" | "ks_x_1001" | "ksc5601" | "ksc_5601" | "ksx1001" | "ms949" | "uhc" |
+        "cp950" | "950" | "ms950" |
+        "shift_jis" | "csshiftjis" | "s_jis" | "shiftjis" | "sjis" | "x_mac_japanese" |
+        "shift_jis_2004" | "s_jis_2004" | "shiftjis2004" | "sjis_2004" |
+        "shift_jisx0213" | "s_jisx0213" | "shiftjisx0213" | "sjisx0213" |
+        "euc_jp" | "cseucpkdfmtjapanese" | "eucjp" | "u_jis" | "ujis" |
+        "euc_jis_2004" | "euc_jis2004" | "eucjis2004" | "jisx0213" |
+        "euc_jisx0213" | "eucjisx0213" |
+        "euc_kr" | "cseuckr" | "euckr" | "x_mac_korean" |
+        "johab" | "cp1361" | "ms1361" |
+        "gb2312" | "chinese" | "csgb2312" | "csiso58gb231280" | "euc_cn" | "euccn" | "eucgb2312_cn" |
+        "gb2312_1980" | "gb2312_80" | "gb_2312_80" | "iso_ir_58" | "x_mac_simp_chinese" |
+        "gbk" | "936" | "cp936" | "csgbk" | "ms936" | "windows_936" |
+        "gb18030" | "csgb18030" | "gb18030_2000" |
+        "hz" | "hz_gb" | "hz_gb_2312" | "hzgb" |
+        "big5" | "big5_tw" | "csbig5" | "x_mac_trad_chinese" |
+        "big5hkscs" | "big5_hkscs" | "csbig5hkscs" | "hkscs" |
+        "iso2022_jp" | "csiso2022jp" | "iso2022jp" | "iso_2022_jp" |
+        "iso2022_jp_1" | "iso2022jp_1" | "iso_2022_jp_1" |
+        "iso2022_jp_2" | "csiso2022jp2" | "iso2022jp_2" | "iso_2022_jp_2" |
+        "iso2022_jp_2004" | "iso2022jp_2004" | "iso_2022_jp_2004" |
+        "iso2022_jp_3" | "iso2022jp_3" | "iso_2022_jp_3" |
+        "iso2022_jp_ext" | "iso2022jp_ext" | "iso_2022_jp_ext" |
+        "iso2022_kr" | "csiso2022kr" | "iso2022kr" | "iso_2022_kr" => true,
+        _ => false,
+    }
+}
+
+/// Classify a normalized PEP 263 Python 3.12 standard encoding name into UTF-8, ASCII, ASCII-compatible non-UTF-8, non-ASCII-compatible, or unknown.
+priv fn classify_pep263_name(norm: str) -> Pep263Kind {
+    match norm {
+        "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" | "utf8_sig" | "cp65001" | "csutf8" | "utf8_ucs2" | "utf8_ucs4" => return .Utf8,
+        "ascii" | "us_ascii" | "ansi_x3_4_1968" | "ansi_x3_4_1986" | "646" | "csascii" | "ibm367" | "iso646_us" | "iso_646_irv_1991" | "iso_ir_6" | "us" | "cp367" => return .Ascii,
+        _ => {}
+    }
+    if is_pep263_non_ascii_compat(norm) { return .NonAsciiCompat }
+    if is_known_iso8859(norm) || is_known_win_cp(norm) || is_pep263_known_sbcs(norm) || is_pep263_known_cjk(norm) {
+        return .KnownNonUtf8
+    }
+    .Unknown
 }
 
 /// Extract the first PEP 263 coding declaration (`coding[:=]\s*[-\w.]+`) on lines 1–2 (skipping a leading UTF-8 BOM).
@@ -298,6 +381,183 @@ priv fn read_scoped_content(p: Policy, path: str, scope: str) -> ScopedRead need
     read_working_scoped(p, path)
 }
 
+priv fn mask_blood_span(b: [u8], mut out: Vec<u8>, from: u64, to: u64) {
+    let hi = std.num.min(to, b.len())
+    for k in from..hi {
+        if b[k] != '\n' && b[k] != '\r' { out[k] = ' ' }
+    }
+}
+
+priv fn mask_blood_raw_string(b: [u8], mut out: Vec<u8>, at: u64) -> Option<u64> {
+    let n = b.len()
+    if at > 0 && bcode.util.is_word(b[at - 1]) { return .None }
+    let r_pos = if b[at] == 'b' && at + 1 < n && b[at + 1] == 'r' { at + 1 }
+        else if b[at] == 'r' { at }
+        else { return .None }
+    let k = r_pos + 1
+    while k < n && b[k] == '#' { k += 1 }
+    if k >= n || b[k] != '"' { return .None }
+    let marks = k - r_pos - 1
+    let start = k + 1
+    let j = start
+    while j < n {
+        if b[j] == '"' {
+            let same: u64 = 0
+            while same < marks && j + 1 + same < n && b[j + 1 + same] == '#' { same += 1 }
+            if same == marks {
+                mask_blood_span(b, mut out, start, j)
+                return .Some(j + 1 + marks)
+            }
+        }
+        j += 1
+    }
+    mask_blood_span(b, mut out, start, n)
+    .Some(n)
+}
+
+priv fn mask_blood_char(b: [u8], mut out: Vec<u8>, at: u64) -> u64 {
+    let n = b.len()
+    let i = at + 1
+    if i < n && b[i] == '\\' { i += 2 }
+    let end = std.num.min(i + 12, n)
+    while i < end && b[i] != '\'' && b[i] != '\n' { i += 1 }
+    if i < end && b[i] == '\'' {
+        mask_blood_span(b, mut out, at + 1, i)
+        return i + 1
+    }
+    at + 1
+}
+
+priv fn mask_blood_string(b: [u8], mut out: Vec<u8>, at: u64, depth: u64) -> u64 {
+    let n = b.len()
+    if depth > 32 {
+        mask_blood_span(b, mut out, at + 1, n)
+        return n
+    }
+    let i = at + 1
+    while i < n {
+        let c = b[i]
+        if c == '\\' {
+            let end = std.num.min(i + 2, n)
+            mask_blood_span(b, mut out, i, end)
+            i = end
+            continue
+        }
+        if c == '"' { return i + 1 }
+        if c == '$' && i + 1 < n && b[i + 1] == '{' {
+            let braces: u64 = 1
+            i += 2
+            while i < n && braces > 0 {
+                let d = b[i]
+                if d == '/' && i + 1 < n && b[i + 1] == '/' {
+                    let nl = std.bytes.find_byte(b, i + 2, n, '\n')
+                    mask_blood_span(b, mut out, i, nl)
+                    i = nl
+                    continue
+                }
+                if d == '/' && i + 1 < n && b[i + 1] == '*' {
+                    let cs = i
+                    let cd: u64 = 1
+                    i += 2
+                    while i < n && cd > 0 {
+                        if b[i] == '/' && i + 1 < n && b[i + 1] == '*' { cd += 1; i += 2 }
+                        else if b[i] == '*' && i + 1 < n && b[i + 1] == '/' { cd -= 1; i += 2 }
+                        else { i += 1 }
+                    }
+                    mask_blood_span(b, mut out, cs, i)
+                    continue
+                }
+                if (d == 'r' || d == 'b') {
+                    if mask_blood_raw_string(b, mut out, i) is .Some(next) { i = next; continue }
+                    if d == 'b' && i + 1 < n && b[i + 1] == '"' && (i == 0 || !bcode.util.is_word(b[i - 1])) {
+                        let j = i + 2
+                        while j < n && b[j] != '"' { j += if b[j] == '\\' { 2 } else { 1 } }
+                        mask_blood_span(b, mut out, i + 2, std.num.min(j, n))
+                        i = if j < n { j + 1 } else { n }
+                        continue
+                    }
+                }
+                if d == '"' { i = mask_blood_string(b, mut out, i, depth + 1); continue }
+                if d == '\'' { i = mask_blood_char(b, mut out, i); continue }
+                if d == '{' { braces += 1 }
+                else if d == '}' { braces -= 1 }
+                i += 1
+            }
+            continue
+        }
+        if c != '\n' && c != '\r' { out[i] = ' ' }
+        i += 1
+    }
+    n
+}
+
+/// Mask Blood `//` line comments, nested `/* ... */` block comments, and string/char literal contents with ASCII
+/// spaces while preserving exact newlines, quote delimiters, and `${...}` interpolated code expressions.
+priv fn strip_blood_comments_and_strings(data: str) -> str {
+    let b: [u8] = data
+    let n = b.len()
+    let out = b.to_vec()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            let nl = std.bytes.find_byte(b, i + 2, n, '\n')
+            mask_blood_span(b, mut out, i, nl)
+            i = nl
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let start = i
+            let cd: u64 = 1
+            i += 2
+            while i < n && cd > 0 {
+                if b[i] == '/' && i + 1 < n && b[i + 1] == '*' { cd += 1; i += 2 }
+                else if b[i] == '*' && i + 1 < n && b[i + 1] == '/' { cd -= 1; i += 2 }
+                else { i += 1 }
+            }
+            mask_blood_span(b, mut out, start, i)
+            continue
+        }
+        if c == 'r' || c == 'b' {
+            if mask_blood_raw_string(b, mut out, i) is .Some(next) { i = next; continue }
+            if c == 'b' && i + 1 < n && b[i + 1] == '"' && (i == 0 || !bcode.util.is_word(b[i - 1])) {
+                let j = i + 2
+                while j < n && b[j] != '"' { j += if b[j] == '\\' { 2 } else { 1 } }
+                mask_blood_span(b, mut out, i + 2, std.num.min(j, n))
+                i = if j < n { j + 1 } else { n }
+                continue
+            }
+        }
+        if c == '"' { i = mask_blood_string(b, mut out, i, 0); continue }
+        if c == '\'' { i = mask_blood_char(b, mut out, i); continue }
+        i += 1
+    }
+    bcode.util.text(out)
+}
+
+priv fn line_provides_host(line: str) -> bool {
+    let b: [u8] = line
+    let n = b.len()
+    let pos: u64 = 0
+    while pos + 7 <= n {
+        let hit = std.bytes.find(b, pos, n, "provide")
+        if hit >= n { return false }
+        let before_ok = hit == 0 || !bcode.util.is_word(b[hit - 1])
+        let after = hit + 7
+        let after_ok = after >= n || !bcode.util.is_word(b[after])
+        if before_ok && after_ok {
+            let k = after
+            while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+            if k < n && b[k] == '{' {
+                let close = std.bytes.find_byte(b, k + 1, n, '}')
+                if std.bytes.find(b, k + 1, close, "std.sys.Host") < close { return true }
+            }
+        }
+        pos = after
+    }
+    false
+}
+
 priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFinding>) {
     let syms = blood_outline(data)
     for s in syms {
@@ -309,16 +569,37 @@ priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFin
     }
     let is_entry = path == "src/main.blood" || path.ends_with("/main.blood") || path.contains("_test") || path.contains("_check")
     if !is_entry {
+        let stripped = strip_blood_comments_and_strings(data)
         let n: u64 = 0
+        let depth: u64 = 0
         let in_test = false
-        for line in std.text.lines_views(data) {
+        let test_opened = false
+        for line in std.text.lines_views(stripped) {
             n += 1
             let tr = std.text.trim_view(line)
-            if tr.starts_with("test \"") { in_test = true }
-            else if !tr.is_empty() && line.byte(0) != ' ' && line.byte(0) != '\t' && line.byte(0) != '}' { in_test = false }
-            if !in_test && tr.contains("provide {") && tr.contains("std.sys.Host") {
+            if depth == 0 && !in_test && tr.starts_with("test \"") {
+                in_test = true
+                test_opened = false
+            }
+            if !in_test && line_provides_host(tr) {
                 out.push(CheckFinding { file: path.clone(), line: n, severity: "warning", scope: scope.clone(), rule: "blood/host-boundary",
                     message: "provide { std.sys.Host } should stay in main.blood or test blocks" })
+            }
+            for idx in 0..line.len() {
+                let c = line.byte(idx)
+                if c == '{' {
+                    depth += 1
+                    if in_test { test_opened = true }
+                } else if c == '}' && depth > 0 {
+                    depth -= 1
+                    if in_test && test_opened && depth == 0 {
+                        in_test = false
+                        test_opened = false
+                    }
+                }
+            }
+            if in_test && !test_opened && !tr.is_empty() && !tr.starts_with("test \"") {
+                in_test = false
             }
         }
     }
@@ -580,12 +861,12 @@ test "PEP 263 declared non-UTF-8 Python encodings are distinguished from undecor
     latin1_ascii.push_str("# coding: latin-1\nx = 1\n")
     assert classify_check_bytes("a.py", latin1_ascii, MAX_FILE) is .Text { .. }
 
-    for bad_enc in ["utf-16", "utf-16-le", "utf-16-be", "utf16", "utf-32", "utf-32-le", "utf-32-be", "utf32", "ucs-2", "ucs-4"] {
+    for bad_enc in ["utf-16", "utf-16-le", "utf-16-be", "utf16", "utf-32", "utf-32-le", "utf-32-be", "utf32", "ucs-2", "ucs-4", "utf-7", "utf7", "cp037", "cp273", "cp500", "cp875", "cp1026", "cp1140", "iso-8859-12", "iso8859-12", "iso-8859-01"] {
         let ascii_bad = std.bytes.Bytes.new()
         ascii_bad.push_str("# coding: $bad_enc\nx = 1\n")
         assert classify_check_bytes("a.py", ascii_bad, MAX_FILE) is .EncodingError { .. }
     }
-    for ok_enc in ["utf-8", "ascii", "latin-1", "iso-8859-1", "cp1252"] {
+    for ok_enc in ["utf-8", "utf-8-sig", "ascii", "us-ascii", "latin-1", "iso-8859-1", "iso-8859-11", "iso-8859-13", "iso-8859-15", "iso-8859-16", "cp1252", "windows-1252", "mac_arabic", "mac-arabic", "mac_croatian", "mac_farsi", "mac_romanian", "macintosh", "cp720", "cp737", "cp856", "cp1006", "cp1125", "koi8_t", "kz1048", "ptcp154", "tis_620", "hp_roman8", "palmos", "gb18030", "hz", "big5hkscs", "johab", "iso2022_jp_2004", "iso2022_kr"] {
         let ascii_ok = std.bytes.Bytes.new()
         ascii_ok.push_str("# coding: $ok_enc\nx = 1\n")
         assert classify_check_bytes("a.py", ascii_ok, MAX_FILE) is .Text { .. }
@@ -608,4 +889,16 @@ test "PEP 263 declared non-UTF-8 Python encodings are distinguished from undecor
     with_nul.push_byte(0u8)
     with_nul.push_byte(0xe9u8)
     assert classify_check_bytes("a.py", with_nul, MAX_FILE) is .Binary
+}
+
+test "blood/host-boundary ignores comments and strings while flagging real library Host providers" {
+    let clean_src = "namespace demo\n// provide { std.sys.Host }\n/* provide { std.sys.Host } */\n/* outer /* inner */ provide { std.sys.Host } */\npub fn ok() -> str {\n    let a = \"provide { std.sys.Host }\"\n    let b = r#\"provide { std.sys.Host }\"#\n    let c = b\"provide { std.sys.Host }\"\n    a\n}\ntest \"allowed in tests\" {\n    provide { std.sys.Host } {\n        let _ = 1\n    }\n}\n"
+    let findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", clean_src, "dirty", mut findings)
+    assert findings.is_empty()
+
+    let bad_src = "namespace demo\ntest \"ok\" {\n    provide { std.sys.Host } {}\n}\npub fn leak() {\n    provide { std.sys.Host } {\n        let _ = 1\n    }\n}\n"
+    let bad_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", bad_src, "dirty", mut bad_findings)
+    assert bad_findings.len() == 1 && bad_findings[0].rule == "blood/host-boundary" && bad_findings[0].line == 6
 }
