@@ -329,7 +329,7 @@ priv fn search_one_dep(p: Policy, q: Query, finder: Finder, glob: Filters, dep: 
     }
     let files = [path.clone() for path in raw_paths if !path.ends_with(".min.js") && glob.matches(path)]
     let want_lang = if q.lang != "" { normalize_lang(q.lang) } else { "" }
-    let chunk_cap: u64 = if q.all_pages { 16384 } else { 512 }
+    let chunk_cap: u64 = if q.all_pages { 1000000 } else { 512 }
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
     let rounds = std.tasks.par_map(make_chunks(files.len(), workers)) { span =>
         let part: Vec<DepHit> = []
@@ -431,9 +431,7 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
     let used: u64 = 0
     let more = false
     let next_idx: u64 = 0
-    let effective_cap = if search_q.all_pages {
-        std.num.min(MAX_ALL_PAGES_BYTES - 4096, std.num.max(cap * MAX_ALL_PAGES_COUNT, cap))
-    } else { cap }
+    let effective_cap = if search_q.all_pages { all_pages_cap(p) } else { cap }
     let lim = if search_q.all_pages { 1000000u64 } else if search_q.limit == 0 { 100u64 } else { search_q.limit }
     for idx in pc.offset..hits.len() {
         if rows.len() >= lim { more = true; next_idx = idx; break }

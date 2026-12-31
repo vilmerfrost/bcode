@@ -14,6 +14,7 @@ const CURSOR_BAD: str = "invalid cursor. Pass next_cursor of the last page uncha
 const CURSOR_OTHER: str = "cursor of another request. Repeat the root, pattern, globs, paths, flags and revision of the first page"
 const CURSOR_STALE: str = "stale snapshot: repository state changed between pages. Restart from page 1 without --cursor"
 const CURSOR_VERSION: str = "unsupported cursor version. Restart from page 1 without --cursor"
+const PAGE_EMPTY_PREFIX: str = "the output budget holds no row"
 const PAGE_EMPTY: str = "the output budget holds no row. Raise max-tokens"
 
 /// Structured error code for cursor/pagination failures (emitted in JSON errors without path leaks).
@@ -22,7 +23,7 @@ fn cursor_error_code(message: str) -> str {
     if message == CURSOR_OTHER { return "cursor_scope_mismatch" }
     if message == CURSOR_STALE { return "cursor_stale_tree" }
     if message == CURSOR_VERSION { return "cursor_unsupported_version" }
-    if message == PAGE_EMPTY { return "page_empty" }
+    if message == PAGE_EMPTY || message.starts_with(PAGE_EMPTY_PREFIX) { return "page_empty" }
     ""
 }
 
@@ -241,5 +242,5 @@ fn resume(p: Policy, q: Query, scopes: Vec<str>) -> Cursor fails { bgit.GitError
 
 /// Fixed texts without a path or a value of the caller. JSON errors may carry them.
 fn cursor_notice(message: str) -> bool {
-    message == CURSOR_BAD || message == CURSOR_OTHER || message == CURSOR_STALE || message == CURSOR_VERSION || message == PAGE_EMPTY
+    message == CURSOR_BAD || message == CURSOR_OTHER || message == CURSOR_STALE || message == CURSOR_VERSION || message == PAGE_EMPTY || message.starts_with(PAGE_EMPTY_PREFIX)
 }

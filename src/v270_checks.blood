@@ -182,7 +182,7 @@ fn v270_multi_search_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Task
     if count_of(item(tf2, "pattern_totals", 0), "matches") != tf1_a || count_of(item(tf2, "pattern_totals", 1), "matches") != tf1_b { return false }
     let nt = json_of(p, ["search", "-e", "old_api", "-e", "legacy_name", "--no-total", "-m", "5", "--json"])?
     if nt.get_view("pattern_totals").is_some() { return false }
-    // Fix #5: grouped search `--all-pages` strictly obeys the 4 MiB byte ceiling!
+    // Fix #5: grouped search `--all-pages` returns > 4 MiB in full without a policy cap and strictly obeys a policy-capped byte ceiling!
     let pad: str = ""
     for _ in 0..400 { pad.push("x") }
     let big_entries: Vec<(str, str)> = []
@@ -192,8 +192,11 @@ fn v270_multi_search_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Task
         big_entries.push(("grp/g$i.txt", move body))
     }
     bsafe.fixture.write_fixture_tree(root, big_entries)?
-    let capped = execute(p, options(["search", "big_group_hit", "--all-pages", "--group-by-file", "-C", "2", "--json"])?.q)?
-    capped.len() <= MAX_ALL_PAGES_BYTES && valid_json(capped) && capped.contains("\"all_pages_capped\":true")
+    let full_grp = execute(p, options(["search", "big_group_hit", "--all-pages", "--group-by-file", "-C", "2", "--json"])?.q)?
+    if !valid_json(full_grp) || full_grp.contains("\"all_pages_capped\":true") || !full_grp.contains("\"returned\":4800,") { return false }
+    let p_cap = Policy { root: root.clone(), budget: 16384, budget_capped: true }
+    let capped = execute(p_cap, options(["search", "big_group_hit", "--all-pages", "--group-by-file", "-C", "2", "--json"])?.q)?
+    capped.len() <= all_pages_cap(p_cap) + 4096 && valid_json(capped) && capped.contains("\"all_pages_capped\":true")
 }
 
 /// 4. Unified symbol resolver (Python class methods, extensionless Python shebang, Vitest titles, Blood needs/fails/test) + batched/filtered outlines.

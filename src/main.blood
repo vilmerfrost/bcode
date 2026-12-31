@@ -44,7 +44,7 @@ Usage: bcode tree [--repo DIR] [PATH] [OPTIONS]
   PATH             folder relative to the repository root (default: the root)
   --depth N        levels to list (default 4). Deeper files still count.
   --max-entries N  entries to list (default 200). Shallow levels come first.
-  --max-tokens N   output budget in bytes, up to the policy ceiling (default 8192)
+  --max-tokens N   output budget in bytes (default 8192; raise up to 4 MiB unless bcode.toml pins a cap)
   --glob GLOB, -g  repeat for any match. ! excludes.
   --all            walk ignored and heavy folders too, and list ignored files
   --cursor TOKEN   continue a paginated tree listing from next_cursor
@@ -84,10 +84,10 @@ Usage: bcode search [-e PATTERN]... [--] [PATTERN] [PATH...] [OPTIONS]
   --base REF                  base revision for --changed-only (implies --changed-only)
   -n, --line-number           accepted. Line numbers are always shown.
   -m N, --max-matches N       matches to show (default 100)
-  --max-tokens N              output budget in bytes, up to the policy ceiling (default 8192)
+  --max-tokens N              output budget in bytes (default 8192; raise up to 4 MiB unless bcode.toml pins a cap)
   --total first|always|never  when to compute full totals (`first` avoids N*F rescans on page 2+)
   --no-total                  alias for --total never (skip pre-cursor files immediately)
-  --all-pages                 walk pages automatically up to the 4 MiB safety ceiling
+  --all-pages                 walk pages automatically up to the 32 MiB safety ceiling
   --cursor TOKEN              next page: next_cursor of the page before. Repeat the other flags.
   --ref REV  --repo DIR  --json  --config FILE
 
@@ -145,7 +145,7 @@ Usage: bcode glob [PATTERN] [-g GLOB]... [--path PATH]... [OPTIONS]
   --path PATH           restrict walk to files or directories (repeatable)
   --stats               count files, bytes and top extensions instead of listing paths
   --no-total            omit total count on paginated walks
-  --all-pages           walk pages up to the 4 MiB safety ceiling
+  --all-pages           walk pages up to the 32 MiB safety ceiling
   --cursor TOKEN        continue from next_cursor
   --repo DIR  --max-tokens N  --json  --config FILE
 Exit 0 success, 2 usage or repository error, 3 I/O.
@@ -196,7 +196,7 @@ Usage: bcode deps-search [-e PATTERN]... PATTERN [OPTIONS]
   --regex                     regular expression
   -g GLOB, --glob GLOB        include or !exclude globs inside packages (repeatable)
   --lang LANG                 filter by language (blood, python, ts, js, vue, c, shell, sql, bicep, md)
-  --all-pages                 walk pages automatically up to the 4 MiB safety ceiling
+  --all-pages                 walk pages automatically up to the 32 MiB safety ceiling
   -m N, --limit N             max matches per page (default 100)
   --cursor TOKEN              continue from next_cursor
   --repo DIR  --max-tokens N  --json  --config FILE

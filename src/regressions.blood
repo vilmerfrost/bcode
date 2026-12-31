@@ -201,7 +201,7 @@ fn slices_check() -> bool fails { bgit.GitError } {
         split.contains(r#""slices":[{"start_line":2,"end_line":3}]"#) &&
         partial == split && partial.contains(r#""content":"a\nb\n""#) &&
         read_answer(q, "", data, 9)?.contains(r#""slices":[{"start_line":2,"end_line":3},{"start_line":5,"end_line":5}]"#) &&
-        empty_err == PAGE_EMPTY
+        empty_err.starts_with(PAGE_EMPTY) && empty_err.contains("--max-tokens 2")
 }
 
 // Exercise CLI parsing and the framed MCP reply against the same pinned file.
@@ -244,7 +244,10 @@ fn read_pages_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } fai
     let args: Vec<str> = ["read", "min.json", "--max-tokens", "$cap"]
     let cli_err = page_error(p, args)
     let rpc = rpc_tool(p, "code_read", "{\"path\":\"min.json\",\"max_tokens\":$cap}")
-    cli_err == PAGE_EMPTY && rpc.contains("\"isError\":true") && rpc.contains(PAGE_EMPTY)
+    let recovered = json_of(p, ["read", "min.json", "--max-tokens", "${huge.len()}", "--json"])?
+    cli_err.starts_with(PAGE_EMPTY) && cli_err.contains("--max-tokens ${huge.len()}") &&
+        rpc.contains("\"isError\":true") && rpc.contains(PAGE_EMPTY) &&
+        field(recovered, "content") == huge && !flag(recovered, "truncated")
 }
 
 test "read pages preserve whole lines and oversized UTF-8 prefixes across CLI and MCP" {

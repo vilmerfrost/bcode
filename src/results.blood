@@ -29,7 +29,17 @@ fn ranges(q: Query) -> Vec<(u64, u64)> fails { bgit.GitError } {
 }
 
 /// The lines that fit. `spans` names complete lines only. `next_slice` and `next_line` name where a cut page resumes.
-struct Page { body: str = "", spans: Vec<(u64, u64)> = [], total: u64 = 0, cut: bool = false, next_slice: u64 = 0, next_line: u64 = 0 }
+/// When zero complete lines fit, `needed_line` and `needed_bytes` record the exact line and minimum budget required.
+struct Page {
+    body: str = ""
+    spans: Vec<(u64, u64)> = []
+    total: u64 = 0
+    cut: bool = false
+    next_slice: u64 = 0
+    next_line: u64 = 0
+    needed_bytes: u64 = 0
+    needed_line: u64 = 0
+}
 
 fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
     // Split only on LF so CRLF and an unterminated final line round-trip.
@@ -46,7 +56,13 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
             let newline = i + 1 < lines.len()
             let size = lines[i].len() + (if separator { 1 } else { 0 }) + (if newline { 1 } else { 0 })
             if size > cap - out.body.len() {
-                if !out.body.is_empty() { out.next_slice = si; out.next_line = i + 1 }
+                if !out.body.is_empty() {
+                    out.next_slice = si
+                    out.next_line = i + 1
+                } else {
+                    out.needed_bytes = size
+                    out.needed_line = i + 1
+                }
                 out.cut = true
                 break
             }
@@ -59,6 +75,16 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
         if out.cut { break }
     }
     move out
+}
+
+/// Actionable, path-free `page_empty` message: suggests an exact working `--max-tokens` value ONLY when it fits within `max_cap`,
+/// and otherwise honestly reports the active ceiling without sending the caller into a futile retry loop.
+fn page_empty_message(part: Page, max_cap: u64) -> str {
+    if part.needed_bytes == 0 { return PAGE_EMPTY }
+    if part.needed_bytes <= max_cap {
+        return "$PAGE_EMPTY (line ${part.needed_line} needs ${part.needed_bytes} bytes; retry with --max-tokens ${part.needed_bytes})"
+    }
+    "$PAGE_EMPTY_PREFIX: line ${part.needed_line} needs ${part.needed_bytes} bytes, exceeding the maximum allowed budget of $max_cap bytes"
 }
 
 /// Count lines returned in `page.spans`.
@@ -81,9 +107,9 @@ fn page_json(path: str, extra: str, part: Page) -> str { page_json_with(path, ex
 
 const READ_CUT: str = "[truncated: read budget reached. Narrow with --start N --end N or adjust --max-tokens N.]\n"
 
-fn read_answer_with(q: Query, extra: str, data: str, cap: u64, next_fn: (Page) -> str) -> str fails { bgit.GitError } {
+fn read_answer_with(q: Query, extra: str, data: str, cap: u64, max_cap: u64, next_fn: (Page) -> str) -> str fails { bgit.GitError } {
     let part = page(ranges(q)?, data, cap)
-    if part.cut && part.spans.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
+    if part.cut && part.spans.is_empty() { fail bgit.bad_args(page_empty_message(part, max_cap)) }
     let next = next_fn(part)
     if q.json {
         let digest = "\"sha256\":${quoted(sha256_hex(data))},\"bytes\":${data.len()},$extra"
@@ -99,7 +125,7 @@ fn read_answer_with(q: Query, extra: str, data: str, cap: u64, next_fn: (Page) -
 }
 
 fn read_answer(q: Query, extra: str, data: str, cap: u64) -> str fails { bgit.GitError } {
-    read_answer_with(q, extra, data, cap) { _ => "" }?
+    read_answer_with(q, extra, data, cap, std.num.max(cap, MAX_EXPLICIT_BUDGET)) { _ => "" }?
 }
 
 /// `cut` says that something is missing, also a part of a long line. `more` says that rows are left for another page.
@@ -716,6 +742,6 @@ test "read budgets count only complete lines including their original endings" {
     q.start = 2
     for tiny in [1u64, 3u64, 4u64] {
         let err = try { let _ = read_answer(q, "", data, tiny)?; "" } catch { bgit.GitError { message, .. } => message.clone() }
-        assert err == PAGE_EMPTY
+        assert err.starts_with(PAGE_EMPTY) && err.contains("--max-tokens 6")
     }
 }

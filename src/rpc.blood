@@ -297,6 +297,9 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
         validate_fields(v, names, needs_first(i))?
         let around_opt = opt_context_field(v, "context")?
         let around = around_opt ?? 0
+        let req_mt = integer(v, "max_tokens", 0)?
+        let req_bg = integer(v, "budget", 0)?
+        let req_budget = if req_mt > 0 && req_bg > 0 { std.num.min(req_mt, req_bg) } else if req_mt > 0 { req_mt } else { req_bg }
         let q = Query {
             op: ops[i].clone(), arg: field(v, names[0]), rev: field(v, "ref"), globs: glob_args(v)?, regex: flag(v, "regex"), files_only: flag(v, "files_only"),
             ignore_case: flag(v, "ignore_case"), before: context_field(v, "before_context", around)?, after: context_field(v, "after_context", around)?,
@@ -305,7 +308,7 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             sections: strings(v, "sections")?, around_line: integer(v, "around_line", 0)?, around: around_opt,
             stats: flag(v, "stats"), cursor: cursor_field(v)?,
             limit: integer(v, "max_matches", integer(v, "limit", 100)?)?,
-            budget: std.num.min(integer(v, "max_tokens", p.budget)?, integer(v, "budget", p.budget)?),
+            budget: req_budget,
             staged: flag(v, "staged"), args: strings(v, "args")?, paths: strings(v, "paths")?,
             kinds: str_or_array(v, "kind")?, min_lines: integer(v, "min_lines", 0)?,
             branch_filter: field(v, "branch"), path_filter: field(v, "path_filter"),

@@ -338,7 +338,8 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         if part.cut && part.spans.is_empty() {
             cut = true
             failed += 1
-            rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":\"bad_args\",\"code\":\"page_empty\",\"message\":${quoted(PAGE_EMPTY)}}" } else { "==> ${one.path} <==\n[error: $PAGE_EMPTY]\n" })
+            let msg = page_empty_message(part, max_budget(p))
+            rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":\"bad_args\",\"code\":\"page_empty\",\"message\":${quoted(msg)}}" } else { "==> ${one.path} <==\n[error: $msg]\n" })
             continue
         }
         used += part.body.len()
@@ -380,7 +381,7 @@ fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fail
         request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",")
     }
     request.arg = move asked
-    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, file_sha, base_slice, part) }?
+    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap, max_budget(p)) { part => read_next_cursor(req, file_sha, base_slice, part) }?
 }
 
 test "Markdown headings, anchors, section sizes and code fences" {

@@ -1,10 +1,16 @@
 namespace bcode
 
+const DEFAULT_BUDGET: u64 = 8192
+/// Safe upper ceiling when the caller explicitly passes `--max-tokens` / `--budget` without a stricter `bcode.toml` cap.
+const MAX_EXPLICIT_BUDGET: u64 = 4194304
+
 struct Policy {
     root: str
     roots: Vec<str> = []
     deny: Vec<str> = [".git", "bcode.toml", ".blood"]
-    budget: u64 = 8192
+    budget: u64 = DEFAULT_BUDGET
+    /// True when `bcode.toml` explicitly pins a hard ceiling on output bytes.
+    budget_capped: bool = false
     cache: str = ""
     /// Reusable on-disk `bsafe.index` snapshot/overlay cache directory (live-hash revalidated on every read).
     index_cache: str = ""
@@ -264,7 +270,11 @@ fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fa
         let value = s[eq + 1..].trim()
         if key == "budget" && seen.contains("max_tokens") || key == "max_tokens" && seen.contains("budget") { fail bgit.bad_args("duplicate budget") }
         if !seen.insert(key.clone()) { fail bgit.bad_args("duplicate policy key") }
-        if key == "max_tokens" || key == "budget" { p.budget = std.num.min(number(value)?, 1000000u64); continue }
+        if key == "max_tokens" || key == "budget" {
+            p.budget = std.num.min(number(value)?, MAX_EXPLICIT_BUDGET)
+            p.budget_capped = true
+            continue
+        }
         if key == "cache" {
             if value == "true" {
                 let base = std.os.env("XDG_CACHE_HOME") ?? (std.os.env("TMPDIR") ?? "/tmp")

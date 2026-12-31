@@ -72,8 +72,13 @@ struct Query {
     json: bool = true
 }
 
+/// Maximum output budget a caller may explicitly request under policy `p`.
+fn max_budget(p: Policy) -> u64 {
+    if p.budget_capped { p.budget } else { std.num.max(p.budget, MAX_EXPLICIT_BUDGET) }
+}
+
 fn ceiling(p: Policy, q: Query) -> u64 {
-    if q.budget == 0 { p.budget } else { std.num.min(p.budget, q.budget) }
+    if q.budget == 0 { p.budget } else { std.num.min(max_budget(p), q.budget) }
 }
 
 // A checkout with its own .git folder, or a linked worktree. bgit follows a .git file only when the repository

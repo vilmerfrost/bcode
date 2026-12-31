@@ -421,7 +421,7 @@ fn v280_qa_regressions_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Ta
     // Blocker 6: `--max-tokens 1` returns `PAGE_EMPTY` across `callers`, `deps-search`, and `read` (CLI & MCP).
     if page_error(p4, ["callers", "target_cal", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
     if page_error(p4, ["deps-search", "DepNeedle", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
-    if page_error(p4, ["read", "src/main.blood", "--max-tokens", "1", "--json"]) != PAGE_EMPTY { return false }
+    if !page_error(p4, ["read", "src/main.blood", "--max-tokens", "1", "--json"]).starts_with(PAGE_EMPTY) { return false }
     if !bad_request(p4, "code_callers", r#"{"symbol":"target_cal","max_tokens":1}"#) { return false }
     if !bad_request(p4, "code_deps_search", r#"{"pattern":"DepNeedle","max_tokens":1}"#) { return false }
     if !bad_request(p4, "code_read", r#"{"path":"src/main.blood","max_tokens":1}"#) { return false }
@@ -432,14 +432,107 @@ fn v280_qa_regressions_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Ta
         bad_request(p4, "code_read", r#"{"path":"src/main.blood","lines":"   "}"#)
 }
 
-/// All v2.8.0 torture checks (#62-#66), each in its own isolated folder.
+/// #67: Long-line Unicode `read` with explicit `--max-tokens`, honest `page_empty` advice, and >25k-match `--all-pages` search.
+fn v280_long_line_all_pages_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/v0701_polish"
+    std.sys.Fs.make_dir_all(root)?
+
+    // 1. Single ~100 KB multi-byte Unicode line on line 1.
+    let unit = "éå水🙂—alpha0123456789"
+    let long_line = std.bytes.Bytes.with_capacity(110000)
+    while long_line.len() < 100500 { long_line.push_str(unit) }
+    long_line.push_byte('\n')
+    let raw_long = bcode.util.text(long_line)
+    let want_sha = sha256_hex(raw_long)
+    std.sys.write_text("$root/long.txt", raw_long)?
+    let p = Policy { root: root.clone() }
+
+    // Explicit `--max-tokens 200000` succeeds on CLI and MCP with exact bytes and SHA-256.
+    let ok = json_of(p, ["read", "long.txt", "--lines", "1..1", "--max-tokens", "200000", "--json"])?
+    if field(ok, "content") != raw_long || field(ok, "sha256") != want_sha ||
+        count_of(ok, "bytes") != raw_long.len() || count_of(ok, "tokens") != raw_long.len() ||
+        flag(ok, "truncated") || count_of(ok, "returned") != 1 || count_of(ok, "total") != 1 ||
+        field(ok, "next_cursor") != "" {
+        return false
+    }
+    let mcp_ok = tool_json(rpc_tool(p, "code_read", r#"{"path":"long.txt","lines":"1..1","max_tokens":200000}"#))
+    if field(mcp_ok, "content") != raw_long || field(mcp_ok, "sha256") != want_sha || flag(mcp_ok, "truncated") {
+        return false
+    }
+
+    // Default budget returns `page_empty` with exact working advice (`--max-tokens <len>`) that succeeds when followed.
+    let def_err = page_error(p, ["read", "long.txt", "--lines", "1..1", "--json"])
+    let want_flag = "--max-tokens ${raw_long.len()}"
+    if !def_err.starts_with(PAGE_EMPTY) || cursor_error_code(def_err) != "page_empty" || !def_err.contains(want_flag) {
+        return false
+    }
+    let exact_ok = json_of(p, ["read", "long.txt", "--lines", "1..1", "--max-tokens", "${raw_long.len()}", "--json"])?
+    if field(exact_ok, "content") != raw_long || field(exact_ok, "sha256") != want_sha { return false }
+
+    // Policy-capped `bcode.toml` (`max_tokens = 20`) and lines > `MAX_EXPLICIT_BUDGET` NEVER suggest an unattainable `--max-tokens`.
+    let capped_p = Policy { root: root.clone(), budget: 20, budget_capped: true }
+    let cap_err = page_error(capped_p, ["read", "long.txt", "--lines", "1..1", "--max-tokens", "200000", "--json"])
+    if cursor_error_code(cap_err) != "page_empty" || cap_err.contains("--max-tokens") || !cap_err.contains("20 bytes") {
+        return false
+    }
+    let giant = std.bytes.Bytes.with_capacity(MAX_EXPLICIT_BUDGET + 128)
+    for _ in 0..MAX_EXPLICIT_BUDGET + 64 { giant.push_byte('a') }
+    giant.push_byte('\n')
+    std.sys.Fs.write("$root/giant.txt", std.bytes.Bytes.into_vec(move giant))?
+    let giant_err = page_error(p, ["read", "giant.txt", "--lines", "1..1", "--max-tokens", "5000000", "--json"])
+    std.sys.Fs.remove("$root/giant.txt")?
+    if cursor_error_code(giant_err) != "page_empty" || giant_err.contains("--max-tokens") || !giant_err.contains("$MAX_EXPLICIT_BUDGET bytes") {
+        return false
+    }
+
+    // 2. `--all-pages` returns > 25,000 matches (30,000 across 100 files, > 3.5 MiB JSON) in ONE call with zero duplicates.
+    let entries: Vec<(str, str)> = []
+    for f in 0u64..100 {
+        let f_pad = if f < 10 { "0$f" } else { "$f" }
+        let body = std.bytes.Bytes.with_capacity(14000)
+        for line in 1u64..301 {
+            body.push_str("let v_${f_pad}_$line = payload_marker_value_0123456789\n")
+        }
+        entries.push(("pkg/m_$f_pad.blood", bcode.util.text(body)))
+    }
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let t0 = std.perf.now_ns()
+    let all_v = json_of(p, ["search", "-F", "let ", "-g", "*.blood", "--all-pages", "--json"])?
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
+    if count_of(all_v, "count") != 30000 || count_of(all_v, "returned") != 30000 || count_of(all_v, "total") != 30000 ||
+        flag(all_v, "truncated") || field(all_v, "next_cursor") != "" || all_v.get_view("all_pages_capped").is_some() ||
+        elapsed_ms >= 3000 {
+        return false
+    }
+    // Verify zero duplicates and strict deterministic `(path, line)` ordering across all 30,000 rows.
+    let matches = all_v.get("matches") ?? return false
+    if matches.len() != 30000 { return false }
+    let prev_path: str = ""
+    let prev_line: u64 = 0
+    for idx in 0u64..30000 {
+        let row = matches.at(idx) ?? return false
+        let rp = field(row, "path")
+        let rl = count_of(row, "line")
+        let cmp = rp.cmp(prev_path)
+        if cmp == .Less || (cmp == .Equal && rl <= prev_line) { return false }
+        prev_path = move rp
+        prev_line = rl
+    }
+    // MCP `code_search` with `all_pages: true` also returns all 30,000 matches cleanly.
+    let mcp_all = tool_json(rpc_tool(p, "code_search", r#"{"pattern":"let ","glob":"*.blood","all_pages":true}"#))
+    count_of(mcp_all, "returned") == 30000 && count_of(mcp_all, "total") == 30000 &&
+        !flag(mcp_all, "truncated") && field(mcp_all, "next_cursor") == ""
+}
+
+/// All v2.8.0 torture checks (#62-#67), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let at = "$base/v280"
     [("F33 seeded pack (--route/--symbol/--must-include/reserves) and deps-search", v280_pack_deps_check("$at/pack_deps")?),
      ("L08 repo-relative --glob and --lines START..END alias", v280_l08_glob_lines_check("$at/l08")?),
      ("V06/F33 live-fresh callers and V14 opaque cursor zero-path-leak/stale-tree", v280_callers_v14_check("$at/callers")?),
      ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?),
-     ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?)]
+     ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?),
+     ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -519,5 +612,28 @@ test "v280 latency budgets and MCP schema parity" {
         let dir = std.r#test.TempDir.with_prefix("bcode-v280-perf-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v280_latency_schema_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 100 KB Unicode long-line read and 30k-match --all-pages CLI and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = canonical(dir.path())?
+        assert v280_long_line_all_pages_check(base)?
+        let r = "$base/v0701_polish"
+        let bytes = std.sync.Atomic.new(0u64)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["read", "long.txt", "--lines", "1..1", "--repo", r.clone(), "--json"], bytes) == 2
+            let err_out = std.sys.Stdio.Capture.stdout_text()?
+            assert err_out.contains("\"code\":\"page_empty\"") && err_out.contains("--max-tokens ")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["read", "long.txt", "--lines", "1..1", "--max-tokens", "200000", "--repo", r.clone(), "--json"], bytes) == 0
+            let ok_out = std.sys.Stdio.Capture.stdout_text()?
+            assert ok_out.contains("\"truncated\":false") && ok_out.contains("\"returned\":1")
+        }
     }
 }

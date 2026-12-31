@@ -9,9 +9,18 @@ const REGEX_FUEL: u64 = 4294967296
 const ROUND: u64 = 256
 const ROUND_BYTES: u64 = 33554432
 
-/// Hard safety ceilings for `--all-pages` so scripts can never OOM.
-const MAX_ALL_PAGES_BYTES: u64 = 4194304
+/// Hard safety ceiling for `--all-pages` so scripts can collect full repos in one call without OOM.
+const MAX_ALL_PAGES_BYTES: u64 = 33554432
 const MAX_ALL_PAGES_COUNT: u64 = 256
+
+/// Effective byte budget for `--all-pages` (32 MiB ceiling unless `bcode.toml` explicitly pins a stricter cap).
+fn all_pages_cap(p: Policy) -> u64 {
+    let safe_max = MAX_ALL_PAGES_BYTES - 4096
+    if p.budget_capped {
+        return std.num.min(safe_max, std.num.max(p.budget * MAX_ALL_PAGES_COUNT, p.budget))
+    }
+    safe_max
+}
 
 /// `from` is the place behind which this page starts.
 struct Scan { rows: Rows, find: Finder, index: Corpus, spent: std.sync.Atomic<u64>, from: Cursor = Cursor {}, skip_before: bool = false, file_hashes: Vec<str> = [] }
@@ -209,8 +218,7 @@ fn enumerate(p: Policy, mut q: Query, cap: u64, mut notice: str) -> str needs { 
     if q.stats && q.cursor != "" { fail bgit.bad_args("use stats or cursor, never both") }
     if q.all_pages && q.cursor != "" { fail bgit.bad_args("use --all-pages or --cursor, never both") }
     if q.all_pages && (q.op == "search" || q.op == "glob") {
-        let safe_max = MAX_ALL_PAGES_BYTES - 4096
-        let walk_cap = std.num.min(safe_max, std.num.max(cap * MAX_ALL_PAGES_COUNT, cap))
+        let walk_cap = all_pages_cap(p)
         let one = q.clone()
         one.all_pages = false
         one.limit = if q.op == "search" { std.num.max(q.limit, 1000000u64) } else { q.limit }
