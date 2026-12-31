@@ -121,18 +121,21 @@ fn tokens(p: [u8], mut ranges: Vec<(u8, u8)>, fold: bool) -> Vec<Tok> fails { Ba
             let next_end = i + 2 >= p.len()
             let next_sep = !next_end && p[i + 2] == '/'
             if out.len() == 0 {
-                if next_end || next_sep { out.push(.Deep); i += 3 } else { out.push(.Star); i += 2 }
+                if next_end { out.push(.All); i += 2 }
+                else if next_sep { out.push(.Deep); i += 3 }
+                else { out.push(.Star); i += 2 }
             } else if !prev_sep || !(next_end || next_sep) { out.push(.Star); i += 2 }
-            else if out[out.len() - 1] == Tok.Deep { i += 3 }
-            else if next_end { out.push(.All); i += 3 }
+            else if next_end {
+                if out[out.len() - 1] == Tok.Deep { out[out.len() - 1] = .All } else { out.push(.All) }
+                i += 2
+            } else if out[out.len() - 1] == Tok.Deep { i += 3 }
             else { out.push(.Deep); i += 3 }
         } else { out.push(.Lit(if fold { bcode.util.low(c) } else { c })); i += 1 }
     }
     out
 }
 
-/// A `**` that ends the pattern after `**/` alone matches everything (globset's RecursivePrefix at the end
-/// matches only text that ends with a slash; ripgrep adds `/*` for that case before it gets here).
+/// A standalone `**`, `**/**`, or trailing `/**` matches everything beneath that prefix via `Tok.All`.
 fn shape(move toks: Vec<Tok>) -> Seq {
     let lits: str = ""
     let n = toks.len()
@@ -319,12 +322,17 @@ test "glob forms" {
     assert hit("**/node_modules", "a/node_modules") && !hit("**/node_modules", "a/node_modules/x")
     assert hit("**/id_rsa*", "k/id_rsa.pub") && hit("a*b*c", "axxbyyc") && !hit("a*b*c", "axxbyy")
     assert hit("**/a/**/b", "x/a/b") && hit("**/a/**/b", "a/y/z/b") && !hit("**/a/**/b", "xa/b")
+    assert hit("**", "a.ts") && hit("**", "sub/b.ts") && hit("**", "a/b/c.ts")
+    assert hit("**/**", "a.ts") && hit("**/**", "sub/b.ts")
+    assert hit("src/**", "src/a.ts") && hit("src/**", "src/sub/b.ts") && !hit("src/**", "a.ts") && !hit("src/**", "srcx/a.ts") && !hit("src/**", "src")
+    assert hit("a/b/**", "a/b/c.ts") && hit("a/b/**", "a/b/c/d.ts") && !hit("a/b/**", "a/c.ts") && !hit("a/b/**", "a/bx/c.ts")
+    assert hit("a/**/**", "a/b.ts") && hit("a/**/**", "a/b/c.ts") && !hit("a/**/**", "ax/b.ts")
 }
 
 test "the stack matcher and the long matcher agree" {
     let paths = ["", "a", "a/b", "a/b/c.py", "src/x/y/a.ts", "srcx/a.ts", "axxbyyc", "a/y/z/b", "x/d.md", "node_modules/x", "é/ü.md", "a//b", "/a", "a/", "ABC/d.PY"]
     for fold in [false, true] {
-        for pat in ["**", "**/*", "*", "a*b*c", "src/**/a.ts", "**/a/**/b", "a/**", "**/[!a-c]*.md", "[a-c]*/?*", "**/?.md", "*/", "**/*.p[yY]", "a?b", "**/**/b", "{a,x}/**/*", "?"] {
+        for pat in ["**", "**/**", "**/*", "*", "a*b*c", "src/**", "a/b/**", "a/**/**", "src/**/a.ts", "**/a/**/b", "a/**", "**/[!a-c]*.md", "[a-c]*/?*", "**/?.md", "*/", "**/*.p[yY]", "a?b", "**/**/b", "{a,x}/**/*", "?"] {
             let g = compile(pat, fold)?
             for path in paths { for s in g.seqs { assert walk(g, s, path) == walk_long(g, s, path) } }
         }

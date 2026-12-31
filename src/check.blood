@@ -110,7 +110,7 @@ priv fn normalize_pep263_name(raw: [u8]) -> str {
 }
 
 @derive(Copy, Eq)
-priv enum Pep263Kind { Utf8, Ascii, KnownNonUtf8, Unknown }
+priv enum Pep263Kind { Utf8, Ascii, KnownNonUtf8, NonAsciiCompat, Unknown }
 
 priv fn is_known_iso8859(norm: str) -> bool {
     let tail = if norm.starts_with("iso_8859_") { norm[9..] }
@@ -128,11 +128,15 @@ priv fn is_known_win_cp(norm: str) -> bool {
     tail.len() == 1 && tail.byte(0) >= '0' && tail.byte(0) <= '8'
 }
 
-/// Classify a normalized PEP 263 Python encoding name into UTF-8, ASCII, known standard non-UTF-8, or unknown.
+/// Classify a normalized PEP 263 Python encoding name into UTF-8, ASCII, ASCII-compatible non-UTF-8, non-ASCII-compatible, or unknown.
 priv fn classify_pep263_name(norm: str) -> Pep263Kind {
     match norm {
         "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" | "utf8_sig" | "cp65001" | "csutf8" | "utf8_ucs2" | "utf8_ucs4" => return .Utf8,
         "ascii" | "us_ascii" | "ansi_x3_4_1968" | "646" | "csascii" | "ibm367" | "iso646_us" | "iso_ir_6" | "us" | "cp367" => return .Ascii,
+        "utf_16" | "utf16" | "u16" | "utf_16_be" | "utf_16_le" | "utf_16be" | "utf_16le" | "utf16be" | "utf16le" | "utf16_be" | "utf16_le" |
+        "utf_32" | "utf32" | "u32" | "utf_32_be" | "utf_32_le" | "utf_32be" | "utf_32le" | "utf32be" | "utf32le" | "utf32_be" | "utf32_le" |
+        "ucs_2" | "ucs2" | "ucs_4" | "ucs4" |
+        "cp037" | "cp273" | "cp424" | "cp500" | "cp875" | "cp1026" | "cp1140" | "ibm037" | "ibm500" | "ibm1026" | "ibm1140" => return .NonAsciiCompat,
         _ => {}
     }
     if is_known_iso8859(norm) || is_known_win_cp(norm) { return .KnownNonUtf8 }
@@ -141,12 +145,12 @@ priv fn classify_pep263_name(norm: str) -> Pep263Kind {
         "latin_4" | "latin4" | "l4" | "latin_5" | "latin5" | "l5" | "latin_6" | "latin6" | "l6" |
         "latin_7" | "latin7" | "l7" | "latin_8" | "latin8" | "l8" | "latin_9" | "latin9" | "l9" |
         "latin_10" | "latin10" | "l10" | "8859" | "iso_ir_100" | "csisolatin1" | "ibm819" | "cp819" |
-        "cp037" | "cp273" | "cp424" | "cp437" | "cp500" | "cp720" | "cp737" | "cp775" | "cp850" | "cp852" |
+        "cp437" | "cp720" | "cp737" | "cp775" | "cp850" | "cp852" |
         "cp855" | "cp856" | "cp857" | "cp858" | "cp860" | "cp861" | "cp862" | "cp863" | "cp864" | "cp865" |
-        "cp866" | "cp869" | "cp874" | "cp875" | "cp932" | "cp949" | "cp950" | "cp1006" | "cp1026" | "cp1125" |
-        "cp1140" | "ibm037" | "ibm437" | "ibm500" | "ibm775" | "ibm850" | "ibm852" | "ibm855" | "ibm857" |
+        "cp866" | "cp869" | "cp874" | "cp932" | "cp949" | "cp950" | "cp1006" | "cp1125" |
+        "ibm437" | "ibm775" | "ibm850" | "ibm852" | "ibm855" | "ibm857" |
         "ibm858" | "ibm860" | "ibm861" | "ibm862" | "ibm863" | "ibm864" | "ibm865" | "ibm866" | "ibm869" |
-        "ibm1026" | "ibm1140" | "mbcs" | "oem" | "ansi" |
+        "mbcs" | "oem" | "ansi" |
         "mac_roman" | "macroman" | "macintosh" | "mac_cyrillic" | "maccyrillic" | "mac_greek" | "macgreek" |
         "mac_iceland" | "maciceland" | "mac_latin2" | "maclatin2" | "mac_turkish" | "macturkish" |
         "mac_centeuro" | "mac_croatian" | "mac_farsi" | "mac_romanian" |
@@ -158,8 +162,7 @@ priv fn classify_pep263_name(norm: str) -> Pep263Kind {
         "iso2022_jp" | "iso_2022_jp" | "iso2022_jp_1" | "iso2022_jp_2" | "iso2022_jp_2004" | "iso2022_jp_3" | "iso2022_jp_ext" |
         "iso2022_kr" | "iso_2022_kr" |
         "koi8_r" | "koi8r" | "koi8_u" | "koi8u" | "koi8_t" | "kz1048" | "ptcp154" | "tis_620" | "tis620" | "hp_roman8" | "roman8" |
-        "utf_7" | "utf7" | "utf_16" | "utf16" | "utf_16_be" | "utf_16_le" | "utf16be" | "utf16le" |
-        "utf_32" | "utf32" | "utf_32_be" | "utf_32_le" | "utf32be" | "utf32le" => .KnownNonUtf8,
+        "utf_7" | "utf7" => .KnownNonUtf8,
         _ => .Unknown,
     }
 }
@@ -222,6 +225,9 @@ priv fn classify_check_bytes(path: str, data: [u8], max: u64) -> ScopedRead {
                 }
                 .KnownNonUtf8 => {
                     if has_non_ascii(data, 0) { return .NonUtf8Encoding }
+                }
+                .NonAsciiCompat => {
+                    return .EncodingError { line: decl_line, message: "non-ASCII-compatible PEP 263 encoding '$raw_name'" }
                 }
                 .Unknown => {
                     return .EncodingError { line: decl_line, message: "unknown encoding '$raw_name'" }
@@ -573,6 +579,17 @@ test "PEP 263 declared non-UTF-8 Python encodings are distinguished from undecor
     let latin1_ascii = std.bytes.Bytes.new()
     latin1_ascii.push_str("# coding: latin-1\nx = 1\n")
     assert classify_check_bytes("a.py", latin1_ascii, MAX_FILE) is .Text { .. }
+
+    for bad_enc in ["utf-16", "utf-16-le", "utf-16-be", "utf16", "utf-32", "utf-32-le", "utf-32-be", "utf32", "ucs-2", "ucs-4"] {
+        let ascii_bad = std.bytes.Bytes.new()
+        ascii_bad.push_str("# coding: $bad_enc\nx = 1\n")
+        assert classify_check_bytes("a.py", ascii_bad, MAX_FILE) is .EncodingError { .. }
+    }
+    for ok_enc in ["utf-8", "ascii", "latin-1", "iso-8859-1", "cp1252"] {
+        let ascii_ok = std.bytes.Bytes.new()
+        ascii_ok.push_str("# coding: $ok_enc\nx = 1\n")
+        assert classify_check_bytes("a.py", ascii_ok, MAX_FILE) is .Text { .. }
+    }
 
     let undec = std.bytes.Bytes.new()
     undec.push_str("name = \"caf")

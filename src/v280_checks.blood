@@ -2150,8 +2150,186 @@ SELECT * FROM pay$ledger;
     if !mcp_ok { return false }
     let mcp_chk = tool_json(rpc_tool(Policy { root: d_ascii_bad.clone() }, "code_check", "{}"))
     let mcp_chk_s = std.json.encode(mcp_chk)
-    count_of(mcp_chk, "total") == 1 && mcp_chk_s.contains("python/encoding") &&
-        mcp_chk_s.contains("\"scanned\":0") && mcp_chk_s.contains("\"omitted\":1")
+    if !(count_of(mcp_chk, "total") == 1 && mcp_chk_s.contains("python/encoding") &&
+        mcp_chk_s.contains("\"scanned\":0") && mcp_chk_s.contains("\"omitted\":1"))
+    {
+        return false
+    }
+    v0701_stress8_regressions_check("$base/s8")?
+}
+
+/// Stress #8 surgical polish regressions (part of Torture #73):
+/// 1. Standalone `**` and trailing `src/**` globs match root and nested files across `glob`, `search`,
+///    `callers`, and `pack` (CLI + live MCP), while negative `!sub/**` exclusions keep excluding.
+/// 2. Non-ASCII-compatible PEP 263 `# coding:` encodings (`utf-16`, `utf-16-le`, `utf-32`, `utf-32-be`,
+///    `ucs-2`, `ucs-4`) on pure-ASCII Python files always fail with exit `1` and `invalid_encoding`
+///    (CLI + MCP), alongside clean `utf-8` / `latin-1` controls.
+/// 3. Strict MCP `tools/list` unknown/non-empty `cursor` rejection (`-32602`) and `initialize`
+///    empty `protocolVersion` / malformed `clientInfo` rejection (`-32602`), with valid controls passing.
+fn v0701_stress8_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. Standalone `**` and trailing `src/**` across glob, search, callers, pack (CLI & MCP).
+    let gdir = "$base/glob_starstar"
+    std.sys.Fs.make_dir_all(gdir)?
+    bsafe.fixture.write_fixture_tree(gdir, [
+        ("a.ts", "export function ping(){ return 1 }\nexport function run(){ return ping() }\n"),
+        ("src/b.ts", "import { ping } from '../a'\nexport function runSrc(){ return ping() }\n"),
+        ("src/deep/c.ts", "import { ping } from '../../a'\nexport function runDeep(){ return ping() }\n"),
+        ("sub/d.ts", "import { ping } from '../a'\nexport function runSub(){ return ping() }\n"),
+    ])?
+    let pg = Policy { root: gdir.clone(), index_cache: "$base/idx_s8_glob" }
+
+    // CLI: standalone `**` matches all 4 files (root + nested).
+    let g_all = json_of(pg, ["glob", "**", "--json"])?
+    let g_all_s = std.json.encode(g_all)
+    if count_of(g_all, "total") != 4 || !g_all_s.contains("a.ts") || !g_all_s.contains("src/b.ts") ||
+        !g_all_s.contains("src/deep/c.ts") || !g_all_s.contains("sub/d.ts")
+    {
+        return false
+    }
+    let s_all = json_of(pg, ["search", "ping", "--glob", "**", "--json"])?
+    if count_of(s_all, "files_searched") != 4 || count_of(s_all, "total") < 5 { return false }
+    let c_all = json_of(pg, ["callers", "ping", "--glob", "**", "-C", "0", "--json"])?
+    if count_of(c_all, "total") != 4 { return false }
+    let pk_all = std.json.encode(json_of(pg, ["pack", "--symbol", "ping", "--glob", "**", "--json"])?)
+    if !pk_all.contains("a.ts") || !pk_all.contains("src/b.ts") || !pk_all.contains("src/deep/c.ts") { return false }
+
+    // CLI: trailing `src/**` matches only src/* and src/deep/*, never root a.ts or sub/d.ts.
+    let g_src = json_of(pg, ["glob", "src/**", "--json"])?
+    let g_src_s = std.json.encode(g_src)
+    if count_of(g_src, "total") != 2 || !g_src_s.contains("src/b.ts") || !g_src_s.contains("src/deep/c.ts") ||
+        g_src_s.contains("\"a.ts\"") || g_src_s.contains("sub/d.ts")
+    {
+        return false
+    }
+    let s_src = json_of(pg, ["search", "ping", "--glob", "src/**", "--json"])?
+    if count_of(s_src, "files_searched") != 2 || count_of(s_src, "total") != 4 { return false }
+    let c_src = json_of(pg, ["callers", "ping", "--glob", "src/**", "-C", "0", "--json"])?
+    if count_of(c_src, "total") != 2 { return false }
+    let pk_src = std.json.encode(json_of(pg, ["pack", "--symbol", "ping", "--glob", "src/**", "--json"])?)
+    if !pk_src.contains("src/b.ts") || !pk_src.contains("src/deep/c.ts") || pk_src.contains("sub/d.ts") { return false }
+
+    // CLI: `**` combined with `!sub/**` exclusion keeps excluding `sub/`.
+    let g_ex = json_of(pg, ["glob", "**", "--glob", "!sub/**", "--json"])?
+    let g_ex_s = std.json.encode(g_ex)
+    if count_of(g_ex, "total") != 3 || !g_ex_s.contains("a.ts") || g_ex_s.contains("sub/d.ts") { return false }
+
+    // MCP: `**` and `src/**` across code_glob, code_search, code_callers, code_pack.
+    let m_g_all = tool_json(rpc_tool(pg, "code_glob", r#"{"pattern":"**"}"#))
+    let m_s_all = tool_json(rpc_tool(pg, "code_search", r#"{"pattern":"ping","glob":"**"}"#))
+    let m_c_all = tool_json(rpc_tool(pg, "code_callers", r#"{"symbol":"ping","glob":"**","context_lines":0}"#))
+    let m_pk_all = std.json.encode(tool_json(rpc_tool(pg, "code_pack", r#"{"symbol":"ping","glob":"**"}"#)))
+    if count_of(m_g_all, "total") != 4 || count_of(m_s_all, "files_searched") != 4 ||
+        count_of(m_c_all, "total") != 4 || !m_pk_all.contains("a.ts") || !m_pk_all.contains("src/deep/c.ts")
+    {
+        return false
+    }
+    let m_g_src = tool_json(rpc_tool(pg, "code_glob", r#"{"pattern":"src/**"}"#))
+    let m_s_src = tool_json(rpc_tool(pg, "code_search", r#"{"pattern":"ping","glob":"src/**"}"#))
+    let m_c_src = tool_json(rpc_tool(pg, "code_callers", r#"{"symbol":"ping","glob":"src/**","context_lines":0}"#))
+    let m_pk_src = std.json.encode(tool_json(rpc_tool(pg, "code_pack", r#"{"symbol":"ping","glob":"src/**"}"#)))
+    if count_of(m_g_src, "total") != 2 || count_of(m_s_src, "files_searched") != 2 ||
+        count_of(m_c_src, "total") != 2 || !m_pk_src.contains("src/b.ts") || m_pk_src.contains("sub/d.ts")
+    {
+        return false
+    }
+
+    // 2. Non-ASCII-compatible PEP 263 encodings on pure-ASCII Python files (CLI + MCP) + valid controls.
+    let pdir = "$base/pep_non_ascii_compat"
+    std.sys.Fs.make_dir_all(pdir)?
+    bsafe.fixture.write_fixture_tree(pdir, [
+        ("utf16.py", "# coding: utf-16\nx=1\n"),
+        ("utf16le.py", "# coding: utf-16-le\nx=1\n"),
+        ("utf32.py", "# coding: utf-32\nx=1\n"),
+        ("utf32be.py", "# coding: utf-32-be\nx=1\n"),
+        ("ucs2.py", "# coding: ucs-2\nx=1\n"),
+        ("ucs4.py", "# coding: ucs-4\nx=1\n"),
+        ("ok_utf8.py", "# coding: utf-8\nx=1\n"),
+        ("ok_latin1.py", "# coding: latin-1\nx=1\n"),
+    ])?
+    let pp = Policy { root: pdir.clone() }
+    let pep_cli_ok = provide { std.sys.Stdio.Capture } {
+        for bad_f in ["utf16.py", "utf16le.py", "utf32.py", "utf32be.py", "ucs2.py", "ucs4.py"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(["check", "--repo", pdir.clone(), "--path", bad_f.clone(), "--json"], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 1 || !out.contains("\"rule\":\"python/encoding\"") ||
+                !out.contains("\"scanned\":0") || !out.contains("\"omitted\":1") ||
+                !out.contains("\"partial_reason\":\"invalid_encoding\"")
+            {
+                return false
+            }
+        }
+        for good_f in ["ok_utf8.py", "ok_latin1.py"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(["check", "--repo", pdir.clone(), "--path", good_f.clone(), "--json"], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 0 || !out.contains("\"total\":0") ||
+                !out.contains("\"scanned\":1") || !out.contains("\"omitted\":0") ||
+                !out.contains("\"partial_reason\":null")
+            {
+                return false
+            }
+        }
+        true
+    }
+    if !pep_cli_ok { return false }
+    for bad_f in ["utf16.py", "utf16le.py", "utf32.py", "utf32be.py"] {
+        let m_bad = tool_json(rpc_tool(pp, "code_check", "{\"paths\":[\"$bad_f\"]}"))
+        let m_bad_s = std.json.encode(m_bad)
+        if count_of(m_bad, "total") != 1 || !m_bad_s.contains("python/encoding") ||
+            !m_bad_s.contains("\"scanned\":0") || !m_bad_s.contains("\"omitted\":1") ||
+            !m_bad_s.contains("\"partial_reason\":\"invalid_encoding\"")
+        {
+            return false
+        }
+    }
+    for good_f in ["ok_utf8.py", "ok_latin1.py"] {
+        let m_ok = tool_json(rpc_tool(pp, "code_check", "{\"paths\":[\"$good_f\"]}"))
+        let m_ok_s = std.json.encode(m_ok)
+        if count_of(m_ok, "total") != 0 || !m_ok_s.contains("\"scanned\":1") || !m_ok_s.contains("\"omitted\":0") {
+            return false
+        }
+    }
+
+    // 3. Strict MCP `tools/list` cursor & `initialize` validation via live stdio MCP.
+    let mcp_lines = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":"invalid"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":""}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":""}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"   "}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":null}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":""}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"ok","version":123}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{"cursor":null}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"client","version":"1.0.0"}}}"#,
+    ], "\n")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_lines\n")
+        let code = run_counted(["mcp", "--repo", gdir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 13 { return false }
+        for idx in 0..10u64 {
+            if !replies[idx].contains("\"code\":-32602") { return false }
+        }
+        if !replies[10].contains("\"tools\":[") || replies[10].contains("\"error\":") { return false }
+        if !replies[11].contains("\"tools\":[") || replies[11].contains("\"error\":") { return false }
+        replies[12].contains("\"protocolVersion\":\"2025-06-18\"") && !replies[12].contains("\"error\":")
+    }
 }
 
 /// All v2.8.0 torture checks (#62-#73), each in its own isolated folder.
@@ -2463,6 +2641,14 @@ test "v0701 Stress #7: SQL $ identifiers, PEP 263 check encodings and tight MCP 
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s7-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress7_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #8: standalone ** globs, non-ASCII PEP 263 encodings and strict MCP validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s8-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress8_regressions_check(canonical(dir.path())?)?
     }
 }
 

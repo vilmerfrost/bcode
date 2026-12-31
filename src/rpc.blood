@@ -404,8 +404,24 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     if method == "initialize" {
         let requested: str = ""
         if params.get_view("protocolVersion") is .Some(pv) {
-            let .Some(ver) = pv.as_str() else { return rpc_error(id, -32602, "invalid params: protocolVersion must be a string") }
+            let .Some(ver) = pv.as_str() else { return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string") }
+            if ver.trim().is_empty() { return rpc_error(id, -32602, "invalid params: protocolVersion must be a non-empty string") }
             requested = ver.clone()
+        }
+        if params.get_view("capabilities") is .Some(cap) {
+            if !cap.is_null() && !(cap is .Object { .. }) {
+                return rpc_error(id, -32602, "invalid params: capabilities must be an object")
+            }
+        }
+        if params.get_view("clientInfo") is .Some(ci) {
+            if !(ci is .Object { .. }) { return rpc_error(id, -32602, "invalid params: clientInfo must be an object") }
+            let .Some(cn) = ci.get_view("name") else { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
+            let .Some(cns) = cn.as_str() else { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
+            if cns.trim().is_empty() { return rpc_error(id, -32602, "invalid params: clientInfo.name must be a non-empty string") }
+            if ci.get_view("version") is .Some(cv) {
+                let .Some(cvs) = cv.as_str() else { return rpc_error(id, -32602, "invalid params: clientInfo.version must be a non-empty string") }
+                if cvs.trim().is_empty() { return rpc_error(id, -32602, "invalid params: clientInfo.version must be a non-empty string") }
+            }
         }
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
@@ -413,8 +429,9 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     } else if method == "ping" { result = "{}" }
     else if method == "tools/list" {
         if params.get_view("cursor") is .Some(cur) {
-            if !cur.is_null() && cur.as_str().is_none() {
-                return rpc_error(id, -32602, "invalid params: cursor must be a string")
+            if !cur.is_null() {
+                if cur.as_str().is_none() { return rpc_error(id, -32602, "invalid params: cursor must be a string") }
+                return rpc_error(id, -32602, "invalid params: unknown cursor")
             }
         }
         result = if off { "{\"tools\":[]}" } else { tool_list() }
