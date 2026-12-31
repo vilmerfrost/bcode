@@ -207,30 +207,25 @@ priv fn scan_seed_file_pass1(rel: str, raw: [u8], syms: [PackSymQuery], routes: 
     .Some(move hit)
 }
 
-/// Fast line-level check: true only if `stem` appears on a line containing an import keyword
-/// (`import`, `from`, `require`, `Dep`), or in a `package.blood` file (where `Dep { name: ... }` can span lines).
+/// Fast file-level prefilter: true when `raw` contains `stem` and an import/export/dependency
+/// keyword anywhere in the file. Never requires the keyword and `stem` on the same line, so
+/// multiline JS/TS (`import { x } from\n  "./lib"`, `import(\n  "./lib"\n)`), Python
+/// (`from pkg import (\n  lib\n)`), Go (`import (\n  "pkg/lib"\n)`), Rust (`use pkg::{\n  lib\n}`),
+/// C/C++ (`#include`), Shell (`source`/`.`), and `package.blood` (`Dep`) imports are never dropped.
 priv fn raw_may_import_stem(rel: str, raw: [u8], stem: [u8]) -> bool {
     if stem.is_empty() { return true }
-    if rel == "package.blood" || rel.ends_with("/package.blood") {
-        return std.bytes.find(raw, 0, raw.len(), stem) < raw.len()
+    if std.bytes.find(raw, 0, raw.len(), stem) >= raw.len() { return false }
+    if rel == "package.blood" || rel.ends_with("/package.blood") ||
+        bsafe.index.language_of(rel) == .Shell
+    {
+        return true
     }
-    let pos: u64 = 0
-    while pos < raw.len() {
-        let hit = std.bytes.find(raw, pos, raw.len(), stem)
-        if hit >= raw.len() { return false }
-        let ls = hit
-        while ls > 0 && raw[ls - 1] != '\n' { ls -= 1 }
-        let le = std.bytes.find_byte(raw, hit + stem.len(), raw.len(), '\n')
-        let line = raw[ls..le]
-        if std.bytes.find(line, 0, line.len(), "import") < line.len() ||
-            std.bytes.find(line, 0, line.len(), "from") < line.len() ||
-            std.bytes.find(line, 0, line.len(), "require") < line.len()
-        {
-            return true
-        }
-        pos = le + 1
-    }
-    false
+    std.bytes.find(raw, 0, raw.len(), "import") < raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "from") < raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "require") < raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "use") < raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "include") < raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "Dep") < raw.len()
 }
 
 priv fn scan_seed_file_pass2(

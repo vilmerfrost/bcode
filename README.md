@@ -175,7 +175,7 @@ For working files, read and outline in the CLI and MCP distinguish a missing fil
 
 For a file outside the root, use its real directory as `--repo` and read its relative name. In MCP, select the authorized directory with `root`. Adding a directory to `allowed_roots` never enables reading through a link that leaves the root.
 
-With `cache = true`, parsed symbol tables are shared under `bcode-v2` in the XDG cache directory or temporary directory. Entries use a language and content digest, mode 0600 and atomic publication in a 0700 directory. They are not flushed to the disk, because a parse gives them again. Each entry starts with a digest of its content, so one that a power loss damaged counts as a miss. A cache miss or unavailable storage falls back to in-memory parsing. The source is always checked first. Delete the cache directory to reclaim space.
+With `cache = true`, parsed symbol tables are shared under `bcode-v2` in the XDG cache directory or temporary directory. Entries use a `v6` key with the language and content digest, mode 0600 and atomic publication in a 0700 directory. They are not flushed to the disk, because a parse gives them again. Each entry starts with a digest of its content, so one that a power loss damaged counts as a miss. A cache miss or unavailable storage falls back to in-memory parsing. The source is always checked first. Delete the cache directory to reclaim space.
 
 ## MCP
 

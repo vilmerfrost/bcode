@@ -1543,7 +1543,73 @@ fn v0701_stress4_ts_tsx_mcp_check(base: str) -> bool
     if count_of(g_explicit_glob, "total") != 2 { return false }
     if !rpc_tool(p, "code_glob", r#"{"pattern":"[bad"}"#).contains("\"isError\":true") { return false }
     if !rpc_tool(p, "code_glob", r#"{"pattern":42}"#).contains("\"isError\":true") { return false }
-    true
+    v0701_multiline_pack_imports_check(base)?
+}
+
+/// Torture #71 part 6: Multiline import prefilter (`raw_may_import_stem`) and E2E `pack --symbol`
+/// across CLI and MCP `code_pack` for multiline JS/TS, dynamic `import()`, re-exports, Python,
+/// Go, and Rust imports.
+fn v0701_multiline_pack_imports_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    // Direct prefilter coverage across JS/TS, Python, Go, Rust, C/C++, and negative controls.
+    let prefilter_yes: Vec<(str, str, str)> = [
+        ("consumer.ts", "import { chosen } from\n  \"./lib\"\n", "lib"),
+        ("dyn.ts", "export const load = () => import(\n  \"./lib\"\n)\n", "lib"),
+        ("reexp.ts", "export {\n  chosen\n} from\n  \"./lib\"\n", "lib"),
+        ("consumer.py", "from pkg import (\n    pylib,\n)\n", "pylib"),
+        ("consumer.go", "package app\n\nimport (\n\t\"pkg/lib\"\n)\n", "lib"),
+        ("consumer.rs", "use pkg::{\n    lib,\n};\n", "lib"),
+        ("consumer.c", "#include \"lib.h\"\n", "lib"),
+    ]
+    for row in prefilter_yes {
+        let raw: [u8] = row.1
+        let stem: [u8] = row.2
+        if !raw_may_import_stem(row.0, raw, stem) { return false }
+    }
+    let no_kw: [u8] = "export const note = \"lib\"\n"
+    let no_stem: [u8] = "import { other } from\n  \"./other\"\n"
+    if raw_may_import_stem("noise.ts", no_kw, "lib") { return false }
+    if raw_may_import_stem("other.ts", no_stem, "lib") { return false }
+
+    // E2E CLI + MCP `code_pack` on multiline JS/TS + Python imports (no calls to target symbol).
+    let root = "$base/pack_multiline"
+    std.sys.Fs.make_dir_all(root)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("lib.ts", "export function chosen() { return 1 }\n"),
+        ("imp_multiline.ts", "import { chosen } from\n  \"./lib\"\n"),
+        ("imp_dynamic.ts", "export const loader = () => import(\n  \"./lib\"\n)\n"),
+        ("imp_reexport.ts", "export {\n  chosen\n} from\n  \"./lib\"\n"),
+        ("pkg/pylib.py", "def py_chosen():\n    return 1\n"),
+        ("imp_py.py", "from pkg import (\n    pylib,\n)\n"),
+        ("noise.ts", "export const note = \"lib without any keyword\"\n"),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_ml" }
+
+    let cli_ts = json_of(p, ["pack", "--symbol", "chosen", "--json"])?
+    let cli_ts_txt = field(cli_ts, "content")
+    for want in ["lib.ts:", "imp_multiline.ts:", "imp_dynamic.ts:", "imp_reexport.ts:"] {
+        if !cli_ts_txt.contains(want) { return false }
+    }
+    if cli_ts_txt.contains("noise.ts:") { return false }
+
+    let mcp_ts = tool_json(rpc_tool(p, "code_pack", r#"{"symbol":"chosen"}"#))
+    let mcp_ts_txt = field(mcp_ts, "content")
+    for want in ["lib.ts:", "imp_multiline.ts:", "imp_dynamic.ts:", "imp_reexport.ts:"] {
+        if !mcp_ts_txt.contains(want) { return false }
+    }
+    if mcp_ts_txt.contains("noise.ts:") { return false }
+
+    let cli_py = json_of(p, ["pack", "--symbol", "py_chosen", "--json"])?
+    let cli_py_txt = field(cli_py, "content")
+    if !cli_py_txt.contains("pkg/pylib.py:") || !cli_py_txt.contains("imp_py.py:") || cli_py_txt.contains("noise.ts:") {
+        return false
+    }
+
+    let mcp_py = tool_json(rpc_tool(p, "code_pack", r#"{"symbol":"py_chosen"}"#))
+    let mcp_py_txt = field(mcp_py, "content")
+    mcp_py_txt.contains("pkg/pylib.py:") && mcp_py_txt.contains("imp_py.py:") && !mcp_py_txt.contains("noise.ts:")
 }
 
 /// All v2.8.0 torture checks (#62-#71), each in its own isolated folder.
@@ -1821,5 +1887,13 @@ test "v0701 Stress #4: TS non-null calls, TSX text vs exprs, ambient TS decls an
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s4-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress4_ts_tsx_mcp_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 pack multiline import prefilter (JS/TS, Python, Go, Rust) across CLI and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-ml-imp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_multiline_pack_imports_check(canonical(dir.path())?)?
     }
 }
