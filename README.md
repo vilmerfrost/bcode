@@ -1,18 +1,22 @@
-# bcode v2.7.0
+# bcode v2.8.0
 
 ## Quick start for agents
 
-Start with `bcode tree` for a map and `bcode search main --repo . --json` for code. Use `bcode --version` to check the installed build, `bcode <COMMAND> --help` for per-command syntax (`tree`, `search`, `read`, `outline`, `glob`, `pack`, `dependency`, `git`, `check`, `mcp`, `torture-check`), and `bcode mcp --probe --json` (or `bcode probe-mcp --json`) to verify MCP health in one call. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+Start with `bcode tree` for a map and `bcode search main --repo . --glob 'src/*.blood' --json` for code. Use `bcode --version` to check the installed build, `bcode <COMMAND> --help` for per-command syntax (`tree`, `search`, `deps-search`, `callers`, `read`, `outline`, `glob`, `pack`, `dependency`, `git`, `check`, `mcp`, `torture-check`), and `bcode mcp --probe --json` (or `bcode probe-mcp --json`) to verify MCP health in one call. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
 
 Exit 0 means success, 1 means a failed torture check, 2 means invalid input or a repository error, and 3 means I/O failure. With `BCODE_OFF=1`, ordinary reads return a disabled result and torture checks exit 78.
 
 Search and pack look at up to 256 files in parallel, in the checkout and in a commit, and collect the results in path order. The walk lists the folders of one level in parallel and starts in the requested paths. Glob checks regular files for hard links itself. Search and pack leave that to the pinned reader. Historical scans resolve one tree and use its own ignore rules. Search counts past the display limit. If regex work exceeds the budget, all matches are discarded and an error is reported (CLI exit 2, MCP `isError: true`).
 
-Read several things in one call. A line flag, `--symbol`, `--section` (repeatable) or `--around-line` belongs to the path before it:
+Read several things in one call. A line flag (`--start`/`--end`, `--lines START..END`, `--slices`), `--symbol`, `--section` (repeatable) or `--around-line` belongs to the path before it:
 
 ```sh
+bcode read src/main.blood --lines 1..40 --json
 bcode read src/app.ts --symbol App.render README.md --section Build --section Usage docs/api.md --around-line 40 --context 10 --json
-bcode search -e old_api -e legacy_name --changed-only --base main --group-by-file --symbols --json
+bcode search -e old_api -e legacy_name --glob 'src/*.blood' --changed-only --base main --group-by-file --symbols --json
+bcode callers load_live_index --context 2 --json
+bcode pack --route 'POST /api/orders' --symbol create_order --must-include src/schema.ts --reserve-tests-pct 20 --reserve-docs-pct 10 --json
+bcode deps-search CursorToken --json
 bcode outline src/main.blood src/scan.blood --kind function,method --min-lines 50 --json
 bcode dependency bsafe --symbol ScopeCoverage --json
 bcode glob --stats
@@ -30,9 +34,9 @@ Use `search -e '-> u64'` or `search -- --json` for patterns that start with a da
 
 If `bcode search 'foo|bar'` finds no literal matches, it suggests `bcode search --regex 'foo|bar'` on stderr. The command still exits 0. CLI JSON and MCP `code_search` include the same advice in `hint`. Use `"mode": "regex"` in MCP. The hint appears only on a literal miss with unescaped regex syntax such as `|`, `.*`, `.+`, `\b`, `\d`, `\s`, `\w`, `^`, `$` or `[a-z]`. The short flag `-r` exits 2 and points to `--regex`.
 
-A cut result has more pages across `search`, `glob`, `read`, `outline`, `pack`, `tree`, `dependency`, `git` and `check`. JSON reports `returned`, `total`, `truncated` and `next_cursor`. Repeat the request with `--cursor TOKEN` (MCP `cursor`) until `next_cursor` is null. Use `--total first` on search to carry the snapshot total in the cursor and skip pre-cursor files on page 2+, `--no-total` to omit totals, or `--all-pages` (bounded at 4 MiB). See [Pages](#pages).
+A cut result has more pages across `search`, `deps-search`, `callers`, `glob`, `read`, `outline`, `pack`, `tree`, `dependency`, `git` and `check`. JSON reports `returned`, `total`, `truncated` and an opaque `bsafe.handle` `bcur_v1_...` `next_cursor` (zero plaintext filesystem paths inside encoded cursors). Repeat the request with `--cursor TOKEN` (MCP `cursor`) until `next_cursor` is null. Use `--total first` on search to carry the snapshot total in the cursor and skip pre-cursor files on page 2+, `--no-total` to omit totals, or `--all-pages` (bounded at 4 MiB). See [Pages](#pages).
 
-Repeat `-g` or `--glob` on search, tree, glob or pack. `/src/**`, `./src/**` and `src/` select the root folder. `!vendor` excludes that name at any depth and all files under it. A file must match any one include and no `!` exclusion. With only exclusions, start with all eligible files. The positional glob counts too. MCP `code_search`, `code_tree` and `code_glob` accept `glob` as a string or a nonempty array of strings.
+Repeat `-g` or `--glob` on search, deps-search, callers, tree, glob or pack. Globs containing `/` (`src/*.blood`, `tests/unit/*.py`, `/src/**`, `./src/**`, `src/`) match against repo-relative paths; bare globs without `/` (`*.blood`, `test_*.py`) match basenames at any depth. `!vendor/**` and `!vendor` exclude matching directories and all files under them. A file must match any one include and no `!` exclusion. With only exclusions, start with all eligible files. The positional glob counts too. MCP `code_search`, `code_callers`, `code_deps_search`, `code_tree` and `code_glob` accept `glob` as a string or a nonempty array of strings.
 
 Read and outline accept `./` and absolute paths inside the root. Both check links and report missing files. A text read past EOF reports the line count. Outline skips symbols ending before `--start N` (MCP `start_line`). Continue a cut page at `next_start_line`. Starting on a declaration skips its enclosing class. Unsupported extensions get a note. Shell outlines handle path globs and parameter expansion.
 
@@ -44,7 +48,7 @@ Map a checkout, read files, search a checkout or commit, outline symbols and ass
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -61,7 +65,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`9f24ceffc1f7a986ace630adebab76e4f45da8b9`, v2.7.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`c8af70e396b0876317fa2bc334c0d1095e1dc877`, v0.3.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c`, v0.3.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
+Install Blood 0.0.28 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`5bd05a81d94407029a793f73423efec0121b298a`, v2.8.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`5909e486fe6172e4fce9e4db148a1c7afb95220c`, v0.4.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`550f76d80d85b262344aac10eccbf5ebeb0be5d8`, v0.4.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
 
 ```sh
 blood build --release -o ./bcode
@@ -73,10 +77,13 @@ blood build --release -o ./bcode
 ```sh
 ./bcode tree --repo .
 ./bcode tree --repo . src --depth 2 --glob '*.blood' --json
+./bcode read --repo . src/main.blood --lines 1..12 --json
 ./bcode read --repo . src/main.blood --start 1 --end 12 --json
 ./bcode read --repo . src/main.blood --slices 1..3,15..18 --ref HEAD
 ./bcode read --repo . src/util.blood --symbol dir README.md --section 'Policy and cache' --json
-./bcode search --repo . 'fn main' --glob '*.blood' --max-matches 10
+./bcode search --repo . 'fn main' --glob 'src/*.blood' --max-matches 10
+./bcode deps-search --repo . CursorToken --json
+./bcode callers --repo . load_live_index --context 2 --json
 ./bcode search --repo . 'fn ' src/read.blood src/walk.blood -l
 ./bcode search --repo . -i -C 2 'todo' -g '*.vue' -g '*.ts' -g '!*.spec.ts'
 ./bcode search --repo . 'fn [a-z_]+' --regex --ref HEAD --json
@@ -108,13 +115,11 @@ Several paths make a batch, up to 64 targets and 64 MiB. JSON has `files` in the
 
 ### Pages
 
-`search`, `glob`, `read`, `outline`, `pack`, `tree`, `dependency`, `git` and `check` all return opaque cursor pages. `--max-tokens` limits output bytes, and `--max-matches`/`--limit` limits row counts. When rows are left, JSON has `returned`, `total`, `truncated` and `next_cursor`, and text output ends with `Next page: --cursor TOKEN`. Send the same request again with `--cursor TOKEN`, or `cursor` in MCP. The last page has `next_cursor: null`. `truncated` can be true there too when a long line was shortened (`clipped_lines > 0`), so follow `next_cursor` and not `truncated`.
+`search`, `deps-search`, `callers`, `glob`, `read`, `outline`, `pack`, `tree`, `dependency`, `git` and `check` all return opaque `bsafe.handle` (`bcur_v1_...`) read-revalidated session cursors. `--max-tokens` limits output bytes, and `--max-matches`/`--limit` limits row counts. When rows are left, JSON has `returned`, `total`, `truncated` and `next_cursor`, and text output ends with `Next page: --cursor TOKEN`. Send the same request again with `--cursor TOKEN`, or `cursor` in MCP. The last page has `next_cursor: null`. `truncated` can be true there too when a long line was shortened (`clipped_lines > 0`), so follow `next_cursor` and not `truncated`.
 
 The pages together hold each row once, in deterministic order, with zero silent drops on oversized lines (including `-l`/`files_only`). Search JSON reports `mode` (`literal`|`regex`), `files_searched`, `omitted_rows`, `clipped_lines` and `coverage` (`bsafe.coverage.ScopeCoverage`). Use `--total first` to compute the full total once on page 1 and skip pre-cursor files on page 2+, `--no-total` to omit totals, or `--all-pages` to collect pages up to the 4 MiB safety ceiling.
 
-A cursor is opaque (`c1.` for search/glob, `c2.` for general commands and snapshot totals). It belongs to one root, pattern(s), globs, paths, filters, flags and revision. For `git worktrees`, the cursor also carries a snapshot fingerprint and fails with `CURSOR_STALE` if worktrees change between pages, never truncating mid-row.
-
-A damaged cursor, or one from another request, exits 2 (MCP `isError: true`) with a fixed message that repeats nothing from the cursor. The cursor holds checksums and no signature. The fence does not depend on it: the path in a cursor is only compared with names that passed the fence, and is never opened. A budget too small for one row is an error as well. `--stats` has no pages.
+Every cursor uses the `bsafe.handle` `bcur_v1_...` wire format with zero plaintext filesystem paths (even after base64 decoding). It binds the root, operation, query, globs, paths, filters, flags and revision via `scope_hash`, and revalidates live content/state via `tree_fingerprint` on `read`, `outline`, `pack`, `callers` and `git worktrees`. Cross-scope reuse (`ScopeMismatch`), underlying edits (`StaleTree`), unsupported versions (`UnsupportedVersion`) or damaged tokens (`Malformed`) exit 2 (MCP `isError: true`) with structured JSON error codes (`cursor_scope_mismatch`, `cursor_stale_tree`, `cursor_unsupported_version`, `cursor_malformed`) and zero path leaks. A budget too small for one row exits 2 (`page_empty`). `--stats` has no pages.
 
 `tree [PATH]` lists 4 levels and 200 entries by default. Change them with `--depth N` and `--max-entries N`. The heading gives files, folders and estimated tokens for everything below `PATH`, also past the listed levels. Binary files, and files over 2 MiB, show a size in place of lines. Folders that stand folded are not walked and not counted. `--all` walks them and lists ignored files. JSON has `entries` with `path`, `kind`, and `files` or `lines` and `bytes`, then `count`, `total`, `files`, `dirs`, `collapsed`, `estimated_tokens` and `truncated`. `lines` is null for a file whose lines were not counted.
 
@@ -126,7 +131,11 @@ When every match of a pattern must hold some literal text, as `shard` in `fn [a-
 
 Outlines cover Blood (including full `needs { ... }` / `fails { ... }` signatures and named `test "..."` blocks), Python (including extensionless `#!/usr/bin/env python3` scripts and nested class methods), TypeScript, JavaScript (including Vitest/Jest `describe`/`it`/`test` titles), Vue, Shell, C headers and source, SQL, Bicep and Markdown (real heading/section trees with normalized GitHub anchors, line ranges, parents and byte sizes, ignoring fenced code blocks). Pass multiple paths to `outline` (MCP `paths`) with `--kind` and `--min-lines` for batched function-length inventories.
 
-Pack ranks substring frequencies with BM25 length normalization and boosts paths changed in the last four commits or the working tree. An exact phrase, a matching declaration or a whole filename word raises the file score. Rare task words and compound identifiers count more. Test files are scaled down. Matching symbol names take priority when selecting a slice. Other matches use nearby lines. Without Git history, text ranking still works.
+Pack ranks substring frequencies with BM25 length normalization, boosts recent Git activity, and supports explicit `F33` seeding via `--route ROUTE` (seeding route handlers, callers and schema/DTO files), `--symbol NAME` (seeding definitions, callers and importers via `bsafe.index`), `--must-include FILE` / `--include FILE` (mandatory files emitted FIRST before budget truncation), and `--reserve-tests-pct N` / `--reserve-docs-pct N` (reserving test and documentation budget so high-volume source files never crowd them out). JSON emits `seeded_by`, `mandatory_included`, `test_budget_used`, `doc_budget_used` and `next_cursor`.
+
+`callers SYMBOL` (MCP `code_callers`) uses the shared `bsafe.index` (`V06`) snapshot + live content-hash-verified dirty overlay (always checking live file SHA-256 hashes so dirty edits are never missed) and returns callers with surrounding `context` snippet lines, enclosing `caller`, `path`, `line`, `edge_kind`, matching `definitions` and opaque `bcur_v1_...` cursor pagination.
+
+`deps-search PATTERN` (and `search PATTERN --deps`, MCP `code_deps_search`) searches inside declared dependencies from `package.blood` (local `.Path` and cached `package.lock` Blood packages), `package.json`, `pyproject.toml` and `requirements*.txt` with per-match `dep_name` + `source` attribution under isolated per-package `bsafe.fence` policies.
 
 `--max-tokens` lowers the policy ceiling. Pack also accepts `--budget`. A token is charged for each UTF-8 byte of content, a conservative upper bound for byte-based tokenizers. For result lists, the charge includes serialized rows and separators. JSON metadata and the MCP envelope are outside the budget. A clipped Git response contains a text prefix. Use `--json` for explicit truncation flags.
 
@@ -176,10 +185,13 @@ With `cache = true`, parsed symbol tables are shared under `bcode-v2` in the XDG
 ./bcode call code_glob '{"pattern":"*.blood"}' --repo .
 ```
 
-Send one JSON-RPC 2.0 object per line on stdin, up to 1 MiB. Responses go to stdout. `initialize` advertises `serverInfo.schemaVersion` (`2.7.0`). Discovery exposes 9 tools: `code_read`, `code_search`, `code_glob`, `code_outline`, `code_pack`, `git_inspect`, `code_tree`, `code_dependency` and `code_check`.
+Send one JSON-RPC 2.0 object per line on stdin, up to 1 MiB. Responses go to stdout. `initialize` advertises `serverInfo.schemaVersion` (`2.8.0`). Discovery exposes 11 tools: `code_read`, `code_search`, `code_glob`, `code_outline`, `code_pack`, `git_inspect`, `code_tree`, `code_dependency`, `code_check`, `code_callers` and `code_deps_search`.
 
-- `code_read`: `path`, `ref`, `start_line`, `end_line`, `symbol`, `section`, `sections`, `around_line`, `context`, `slices`, `cursor`, `root`, `max_tokens` (returns full-file `sha256`, `bytes`, `returned`, `total`, `next_cursor` per file/slice).
-- `code_search`: `pattern`, `patterns`, `path`, `paths`, `glob`, `exclude_glob`, `regex`, `mode` (`literal`|`regex`; `ast` is explicitly rejected), `ref`, `max_matches`, `files_only`, `ignore_case`, `case_sensitive`, `lang`, `context`, `context_lines`, `before_context`, `after_context`, `group_by_file`, `include_symbols`, `changed_only`, `base`, `no_total`, `all_pages`, `cursor`, `root`, `max_tokens`.
+- `code_read`: `path`, `ref`, `start_line`, `end_line`, `lines` (`START..END` alias), `symbol`, `section`, `sections`, `around_line`, `context`, `slices`, `cursor`, `root`, `max_tokens` (returns full-file `sha256`, `bytes`, `returned`, `total`, `next_cursor` per file/slice).
+- `code_search`: `pattern`, `patterns`, `path`, `paths`, `glob`, `exclude_glob`, `regex`, `mode` (`literal`|`regex`; `ast` is explicitly rejected), `ref`, `max_matches`, `files_only`, `ignore_case`, `case_sensitive`, `lang`, `context`, `context_lines`, `before_context`, `after_context`, `group_by_file`, `include_symbols`, `changed_only`, `base`, `deps`, `dep`, `no_total`, `all_pages`, `cursor`, `root`, `max_tokens`.
+- `code_pack`: `task`, `route`, `symbol`, `symbols`, `must_include`, `reserve_tests_pct`, `reserve_docs_pct`, `glob`, `paths`, `ref`, `budget`, `cursor`, `root`, `max_tokens`.
+- `code_callers`: `symbol`, `path`, `paths`, `glob`, `exclude_glob`, `context`, `context_lines`, `limit`, `ref`, `cursor`, `root`, `max_tokens`.
+- `code_deps_search`: `pattern`, `patterns`, `dep`, `glob`, `exclude_glob`, `regex`, `ignore_case`, `max_matches`, `limit`, `cursor`, `root`, `max_tokens`.
 - `code_outline`: `path`, `paths`, `ref`, `start_line`, `kind`, `min_lines`, `cursor`, `root`, `max_tokens`.
 - `code_check`: `scope` (`all`|`changed`|`staged`|`dirty`), `base`, `paths`, `cursor`, `root`, `max_tokens`.
 - `git_inspect`: 13 actions including `summary`, `show-stat`, `diff-check` and filtered/snapshot-paginated `worktrees` (`branch`, `path_filter`, `locked`, `prunable`, `cursor`).
@@ -206,7 +218,7 @@ blood build --release -o ./bcode
 bsynth scan --repo . --json
 ```
 
-`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all unit tests, 61/61 torture checks, `0` `blint --pack blood` findings and zero `bsynth` hazards. The torture suite covers security, fencing, symlink races, regex ceilings, 1,500-file cursor walks, `files_only` zero-drop on oversized lines, universal cursor pagination, `--total first`/`--no-total`/`--all-pages`, multi-literal single-pass search with grouped context and `--changed-only`, unified Blood/Python-shebang/Vitest symbol resolution and batched outlines, Markdown section indexes and multi-section/`--around-line` reads, exact extensionless/dotted paths, full-file SHA-256 receipts, `mcp --probe`, snapshot-checked `git worktrees` with stale-page errors, `summary`/`show-stat`/`diff-check`, native `code_check`, strict MCP unknown-option and `mode: "ast"` rejection, and `F25` concurrent short-read fairness, duplicate-read coalescing and `retry_after_ms` overload diagnostics. The discovery response must fit within `DISCOVERY_LIMIT` (`4600` bytes including newline). Fixtures construct Git objects and the index in process.
+`make verify` also checks that the disabled executable exits 78. Require zero lint findings, all unit tests, 65/65 torture checks, `0` `blint --pack blood` findings, `0` `blint --pack docs` findings and zero `bsynth` hazards. The torture suite covers security, fencing, symlink races, regex ceilings, 1,500-file cursor walks, `files_only` zero-drop on oversized lines, universal `V14` `bcur_v1_...` cursor pagination with zero path leaks and `ScopeMismatch`/`StaleTree` rejection, `--total first`/`--no-total`/`--all-pages`, multi-literal single-pass search with grouped context and `--changed-only`, unified Blood/Python-shebang/Vitest symbol resolution and batched outlines, Markdown section indexes and multi-section/`--around-line`/`--lines` reads, repo-relative `--glob` (`L08`), `F33` seeded `pack` (`--route`, `--symbol`, `--must-include`, `--reserve-tests-pct`, `--reserve-docs-pct`), declared-dependency `deps-search`, `V06` live-hash-fresh `callers`, exact extensionless/dotted paths, full-file SHA-256 receipts, `mcp --probe`, snapshot-checked `git worktrees` with stale-page errors, `summary`/`show-stat`/`diff-check`, native `code_check`, strict MCP unknown-option and `mode: "ast"` rejection, `F25` concurrent short-read fairness, duplicate-read coalescing and `retry_after_ms` overload diagnostics, and cold/warm latency + MCP schema parity. The discovery response must fit within `DISCOVERY_LIMIT` (`6500` bytes including newline). Fixtures construct Git objects and the index in process.
 
 [MIT license](LICENSE)
 

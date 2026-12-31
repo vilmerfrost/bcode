@@ -1,32 +1,34 @@
 namespace bcode
 
-const VERSION: str = "2.7.0"
+const VERSION: str = "2.8.0"
 
-const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.7.0).
+const HELP: str = r#"Use this instead of grep, tree and git show for fenced source and history (bcode 2.8.0).
   bcode tree --depth 2
-  bcode search main --repo . --glob '*.blood' --json
-  bcode search -e foo -e bar --changed-only --base main --json
-  bcode read README.md --section Build --json
-  bcode outline src/main.blood src/scan.blood --min-lines 50 --json
+  bcode search main --repo . --glob 'src/*.blood' --json
+  bcode read src/main.blood --lines 1..40 --json
+  bcode callers load_live_index --context 2 --json
+  bcode pack --route '/api/orders' --must-include src/schema.ts --reserve-tests-pct 20 --json
+  bcode deps-search CursorToken --json
   bcode git worktrees --locked --json
 
 Usage: bcode COMMAND [OPTIONS]
   tree [PATH] [--depth N] [--max-entries N] [--glob GLOB] [--all] [--cursor TOKEN]
-  read PATH [--start N --end N | --slices 1..3,8..10 | --symbol NAME | --section HEADING | --around-line N] [--context N] [--cursor TOKEN] [PATH ...] [--ref REV]
-  search [-e PAT]... PATTERN [PATH...] [--regex|-F] [-i] [-l] [-C N] [-g GLOB] [--changed-only] [--cursor TOK] [--ref REV]
+  read PATH [--start N --end N | --lines A..B | --slices 1..3,8..10 | --symbol NAME | --section HEADING | --around-line N] [--context N] [--cursor TOKEN] [PATH ...] [--ref REV]
+  search [-e PAT]... PATTERN [PATH...] [--deps] [--dep NAME]... [--regex|-F] [-i] [-l] [-C N] [-g GLOB] [--changed-only] [--cursor TOK] [--ref REV]
+  deps-search [-e PAT]... PATTERN [--dep NAME]... [--regex|-F] [-i] [-g GLOB] [-m N] [--cursor TOKEN]
+  callers SYMBOL [PATH...] [-g GLOB]... [-C N] [-m N] [--cursor TOKEN] [--ref REV]
   glob PATTERN [-g GLOB]... [--path PATH]... [--stats | --cursor TOKEN] [--no-total] [--all-pages]  or  glob -g GLOB [-g GLOB]...
   outline PATH [PATH...] [--start N] [--kind KIND] [--min-lines N] [--cursor TOKEN] [--ref REV]
-  pack --task QUERY [--path PATH]... [-g GLOB]... [--budget N] [--cursor TOKEN] [--ref REV]
+  pack [--task QUERY] [--route ROUTE]... [--symbol NAME]... [--must-include FILE]... [--reserve-tests-pct N] [--reserve-docs-pct N] [--path PATH]... [-g GLOB]... [--budget N] [--cursor TOKEN] [--ref REV]
   dependency PACKAGE --symbol NAME [--cursor TOKEN]
   git status|summary|log|refs|show|show-stat|diff|diff-stat|diff-check|changed-files|merge-base|merge-tree|worktrees [REV...] [--branch PAT] [--path-filter PAT] [--locked] [--prunable] [--cursor TOKEN] [-- PATH...]
   check [--scope all|changed|staged|dirty] [--base REF] [--path PATH]... [--cursor TOKEN]
   mcp [--probe] (alias: rpc)  |  probe-mcp  |  call TOOL JSON_ARGS
   torture-check --all
 
-Universal pagination: JSON answers include returned, total, truncated and next_cursor. Pass --cursor TOKEN to continue.
+Universal V14 pagination: JSON answers include returned, total, truncated and opaque bcur_v1_ next_cursor handles (zero path leaks).
 read JSON includes full-file sha256 and bytes independent of line slices, ready for bedit expected_sha256.
-Repeat -e on search for single-pass multi-literal search with per-needle totals.
-Markdown files outline real headings with GitHub anchors, line ranges and byte sizes; repeat --section on read.
+Globs with `/` match repo-relative paths (`src/*.blood`); bare globs match basenames (`*.blood`).
 Options: --repo DIR --json --config FILE --max-tokens N
 Run `bcode <COMMAND> --help` for detailed flags on any command.
 Exit 0 success, 1 failed check/probe, 2 usage or repository error, 3 I/O.
@@ -72,7 +74,9 @@ Usage: bcode search [-e PATTERN]... [--] [PATTERN] [PATH...] [OPTIONS]
   -C N, --context N           N lines before and after each match (0 to 20)
   -B N, --before-context N    lines before. Wins over -C.
   -A N, --after-context N     lines after. Wins over -C.
-  -g GLOB, --glob GLOB        repeat for any match. ! excludes.
+  -g GLOB, --glob GLOB        repeat for any match (`src/*.blood` repo-relative; `*.blood` basename; `!vendor/**` excludes)
+  --deps                      search inside declared package dependencies (alias for `bcode deps-search`)
+  --dep NAME                  filter dependency search to named package (repeatable; with --deps)
   --lang LANG                 filter by language (blood, python, ts, js, vue, c, shell, sql, bicep, md)
   --group-by-file             group matches and merged context windows by file and enclosing symbol
   --symbols                   annotate each match with its enclosing function/class symbol
@@ -94,12 +98,14 @@ Exit 0 success (also without a match), 2 regex work limit, usage or repository e
 "#
 
 const READ_HELP: str = r#"Read one or more fenced files by line range, symbol, Markdown section or around-line window.
+  bcode read src/main.blood --lines 1..40 --json
   bcode read src/main.blood --start 1 --end 40 --json
   bcode read src/app.ts --symbol App.render README.md --section Build --section Usage --json
   bcode read config/bin/why --around-line 35 --context 15 --json
 
 Usage: bcode read PATH [SELECTORS] [PATH [SELECTORS]...] [OPTIONS]
   --start N, --end N          1-based inclusive line range
+  --lines A..B                alias for --start A --end B (also A:B or A-B; conflicts with --start/--end)
   --slices A..B,C..D          comma-separated line ranges
   --symbol NAME               declaration from outline (supports Parent.method, Vitest titles, Blood test names)
   --section HEADING           Markdown heading or GitHub anchor; repeat for multiple sections
@@ -145,20 +151,57 @@ Usage: bcode glob [PATTERN] [-g GLOB]... [--path PATH]... [OPTIONS]
 Exit 0 success, 2 usage or repository error, 3 I/O.
 "#
 
-const PACK_HELP: str = r#"Rank and excerpt the most relevant repository code for a task within a byte budget.
+const PACK_HELP: str = r#"Rank and excerpt the most relevant repository code for a task, route, symbol or mandatory files within a byte budget.
   bcode pack --task "fix cursor pagination" --path src --budget 8192 --json
+  bcode pack --route "POST /api/orders" --symbol create_order --must-include src/schema.ts --reserve-tests-pct 20 --reserve-docs-pct 10 --json
 
-Usage: bcode pack --task QUERY [OPTIONS]
-  --task QUERY          task description for BM25 + declaration/filename ranking
-  --path PATH           restrict candidate files (repeatable)
-  -g GLOB, --glob GLOB  include or !exclude globs (repeatable)
-  --budget N            output byte budget (alias: --max-tokens N)
-  --cursor TOKEN        continue ranked pack results from next_cursor
+Usage: bcode pack [--task QUERY] [OPTIONS]
+  --task QUERY                task description for BM25 + declaration/filename ranking
+  --route ROUTE               seed route handler, callers & schema/DTO files (repeatable)
+  --symbol NAME               seed symbol definitions, callers & importers via bsafe.index (repeatable)
+  --must-include FILE         mandatory file guaranteed FIRST before truncation (alias: --include; repeatable)
+  --reserve-tests-pct N       reserve N% (0..100) of pack budget for matching tests
+  --reserve-docs-pct N        reserve N% (0..100) of pack budget for matching docs
+  --path PATH                 restrict candidate files (repeatable)
+  -g GLOB, --glob GLOB        include or !exclude globs (repeatable)
+  --budget N                  output byte budget (alias: --max-tokens N)
+  --cursor TOKEN              continue ranked pack results from next_cursor
   --ref REV  --repo DIR  --json  --config FILE
 Exit 0 success, 2 usage or repository error, 3 I/O.
 "#
 
-const GIT_HELP: str = r#"Fenced in-process Git inspection powered by bgit 2.7.0.
+const CALLERS_HELP: str = r#"Find callers of a symbol with surrounding code context lines via shared bsafe.index + live hash freshness.
+  bcode callers load_live_index --context 2 --json
+  bcode callers create_order src/ --glob 'src/*.blood' --json
+
+Usage: bcode callers SYMBOL [PATH...] [OPTIONS]
+  PATH, --path PATH           restrict callers to files or folders (repeatable)
+  -g GLOB, --glob GLOB        include or !exclude globs (repeatable)
+  -C N, --context N           surrounding context lines per caller (0 to 20, default 2)
+  -m N, --limit N             max callers per page (default 100)
+  --cursor TOKEN              continue from opaque bcur_v1_ next_cursor (rejects stale edits)
+  --ref REV  --repo DIR  --max-tokens N  --json  --config FILE
+Exit 0 success, 2 usage, stale snapshot or repository error, 3 I/O.
+"#
+
+const DEPS_SEARCH_HELP: str = r#"Search inside declared package dependencies (package.blood, package.json, pyproject.toml, requirements*.txt).
+  bcode deps-search CursorToken --json
+  bcode deps-search "export function" --dep mypkg -g '*.ts' --json
+
+Usage: bcode deps-search [-e PATTERN]... PATTERN [OPTIONS]
+  -e PATTERN, --pattern PAT   literal/regex pattern (repeatable)
+  --dep NAME                  restrict search to named dependency (repeatable)
+  -i, --ignore-case           ignore case
+  -F, --fixed-strings         literal pattern (default)
+  --regex                     regular expression
+  -g GLOB, --glob GLOB        include or !exclude globs inside packages (repeatable)
+  -m N, --limit N             max matches per page (default 100)
+  --cursor TOKEN              continue from next_cursor
+  --repo DIR  --max-tokens N  --json  --config FILE
+Exit 0 success, 2 usage or repository error, 3 I/O.
+"#
+
+const GIT_HELP: str = r#"Fenced in-process Git inspection powered by bgit 2.8.0.
   bcode git summary --json
   bcode git worktrees --branch feat --locked --json
   bcode git show-stat HEAD --json
@@ -202,7 +245,7 @@ Usage: bcode mcp [--probe] [--repo DIR] [--config FILE] [--json]
   --repo DIR     default repository root
   --config FILE  explicit bcode.toml policy
   --json         JSON health receipt (with --probe)
-Tools: code_read, code_search, code_glob, code_outline, code_pack, git_inspect, code_tree, code_dependency, code_check.
+Tools: code_read, code_search, code_glob, code_outline, code_pack, git_inspect, code_tree, code_dependency, code_check, code_callers, code_deps_search.
 Exit 0 healthy/done, 1 failed probe, 2 usage/policy error, 3 I/O.
 "#
 
@@ -224,7 +267,7 @@ struct Options { repo: str = ".", config: str = "", q: Query }
 
 // One key per meaning, so a repeated flag is found under any of its spellings.
 fn flag_key(op: str, a: str) -> str {
-    if op == "search" {
+    if op == "search" || op == "deps-search" {
         let key = match a {
             "-m" => "--limit",
             "-i" => "--ignore-case",
@@ -239,7 +282,9 @@ fn flag_key(op: str, a: str) -> str {
         }
         if key != "" { return key }
     }
-    if op == "read" && a == "-C" { return "--context" }
+    if (op == "read" || op == "callers") && a == "-C" { return "--context" }
+    if op == "callers" && a == "-m" { return "--limit" }
+    if op == "pack" && a == "--include" { return "--must-include" }
     match a {
         "--cached" => "--staged",
         "-g" => "--glob",
@@ -252,16 +297,17 @@ fn flag_key(op: str, a: str) -> str {
 fn takes_value(op: str, key: str) -> bool {
     match key {
         "--repo" | "--config" | "--max-tokens" => true,
-        "--task" => op == "pack",
-        "--glob" => op == "search" || op == "pack" || op == "tree" || op == "glob",
-        "--ref" => op != "mcp" && op != "probe-mcp" && op != "call" && op != "torture-check" && op != "tree" && op != "check",
+        "--task" | "--route" | "--must-include" | "--reserve-tests-pct" | "--reserve-docs-pct" => op == "pack",
+        "--glob" => op == "search" || op == "deps-search" || op == "pack" || op == "tree" || op == "glob" || op == "callers",
+        "--ref" => op != "mcp" && op != "probe-mcp" && op != "call" && op != "torture-check" && op != "tree" && op != "check" && op != "deps-search",
         "--start" => op == "read" || op == "outline",
-        "--end" | "--slices" | "--section" | "--around-line" => op == "read",
-        "--symbol" => op == "read" || op == "dependency",
-        "--path" => op == "search" || op == "pack" || op == "glob" || op == "check",
-        "--limit" => op == "search" || op == "git" || op == "dependency",
-        "--cursor" => op == "search" || op == "glob" || op == "read" || op == "outline" || op == "pack" || op == "tree" || op == "dependency" || op == "git" || op == "check",
-        "--context" => op == "search" || op == "read",
+        "--end" | "--lines" | "--slices" | "--section" | "--around-line" => op == "read",
+        "--symbol" => op == "read" || op == "dependency" || op == "pack",
+        "--path" => op == "search" || op == "pack" || op == "glob" || op == "check" || op == "callers",
+        "--dep" => op == "search" || op == "deps-search",
+        "--limit" => op == "search" || op == "deps-search" || op == "git" || op == "dependency" || op == "callers",
+        "--cursor" => op == "search" || op == "deps-search" || op == "glob" || op == "read" || op == "outline" || op == "pack" || op == "tree" || op == "dependency" || op == "git" || op == "check" || op == "callers",
+        "--context" => op == "search" || op == "read" || op == "callers",
         "--before-context" | "--after-context" | "--total" | "--lang" => op == "search",
         "--base" => op == "search" || op == "check",
         "--scope" => op == "check",
@@ -319,17 +365,44 @@ fn expanded_args(raw: Vec<str>) -> Vec<str> {
     move out
 }
 
+/// Parse `--lines START..END` (also `START:END` or `START-END`), rejecting zero, negative or reversed bounds.
+fn parse_lines_range(raw: str) -> (u64, u64) fails { bgit.GitError } {
+    let s = raw.trim()
+    let sep = if s.contains("..") { ".." } else if s.contains(":") { ":" } else if s.contains("-") { "-" } else { "" }
+    if sep == "" { fail bgit.bad_args("invalid --lines range ${quoted(clip(raw, 32))}; expected START..END (e.g. 10..20)") }
+    let parts = s.split(sep)
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail bgit.bad_args("invalid --lines range ${quoted(clip(raw, 32))}; expected START..END with positive integers")
+    }
+    let a = std.text.parse_u64(parts[0]) ?? 0
+    let b = std.text.parse_u64(parts[1]) ?? 0
+    if a == 0 || b == 0 { fail bgit.bad_args("invalid --lines range ${quoted(clip(raw, 32))}; line numbers start at 1") }
+    if b < a { fail bgit.bad_args("reversed --lines range ${quoted(clip(raw, 32))}; end must be >= start") }
+    (a, b)
+}
+
+priv fn pct_number(s: str) -> u64 fails { bgit.GitError } {
+    let n = std.text.parse_u64(s) ?? 101
+    if n > 100 { fail bgit.bad_args("percentage must be an integer from 0 to 100") }
+    n
+}
+
 /// The flags of `read` that belong to one path.
 priv fn target_flag(key: str) -> bool {
-    key == "--start" || key == "--end" || key == "--slices" || key == "--symbol" || key == "--section" || key == "--around-line" || key == "--context"
+    key == "--start" || key == "--end" || key == "--lines" || key == "--slices" || key == "--symbol" || key == "--section" || key == "--around-line" || key == "--context"
 }
 
 /// Each target takes one way to choose its lines. One target alone becomes a plain read.
 priv fn settle_targets(mut q: Query, seen: Set<str>) fails { bgit.GitError } {
     for i in 1..=q.targets.len() {
-        let ways: u64 = if seen.contains("--start@$i") || seen.contains("--end@$i") { 1 } else { 0 }
+        let has_start_end = seen.contains("--start@$i") || seen.contains("--end@$i")
+        let has_lines = seen.contains("--lines@$i")
+        if has_start_end && has_lines {
+            fail bgit.bad_args("use --lines START..END or --start/--end, never both for one path")
+        }
+        let ways: u64 = if has_start_end || has_lines { 1 } else { 0 }
         for key in ["--slices", "--symbol", "--section", "--around-line"] { if seen.contains("$key@$i") { ways += 1 } }
-        if ways > 1 { fail bgit.bad_args("use --slices or --start/--end, --symbol, --section or --around-line, never two for one path") }
+        if ways > 1 { fail bgit.bad_args("use --lines, --slices, --start/--end, --symbol, --section or --around-line, never two for one path") }
     }
     q.arg = q.targets[0].path.clone()
     if q.targets.len() > 1 { return }
@@ -350,6 +423,11 @@ priv fn apply_target_value(mut q: Query, key: str, value: str) fails { bgit.GitE
     match key {
         "--start" => q.targets[last].start = number(value)?,
         "--end" => q.targets[last].end = number(value)?,
+        "--lines" => {
+            let (a, b) = parse_lines_range(value)?
+            q.targets[last].start = a
+            q.targets[last].end = b
+        }
         "--slices" => q.targets[last].slices = value.clone(),
         "--symbol" => q.targets[last].symbol = value.clone(),
         "--around-line" => q.targets[last].around_line = number(value)?,
@@ -369,7 +447,12 @@ priv fn apply_value(mut o: Options, key: str, value: str, mut around: u64) fails
     match key {
         "--repo" => o.repo = value.clone(),
         "--path" => o.q.paths.push(value.clone()),
-        "--symbol" => o.q.symbol = value.clone(),
+        "--symbol" => if o.q.op == "pack" { o.q.pack_symbols.push(value.clone()) } else { o.q.symbol = value.clone() },
+        "--route" => o.q.routes.push(value.clone()),
+        "--must-include" => o.q.must_include.push(value.clone()),
+        "--reserve-tests-pct" => o.q.reserve_tests_pct = pct_number(value)?,
+        "--reserve-docs-pct" => o.q.reserve_docs_pct = pct_number(value)?,
+        "--dep" => o.q.dep_filter.push(value.clone()),
         "--config" => o.config = value.clone(),
         "--task" => o.q.arg = value.clone(),
         "--glob" => o.q.globs.push(value.clone()),
@@ -377,7 +460,10 @@ priv fn apply_value(mut o: Options, key: str, value: str, mut around: u64) fails
         "--cursor" => o.q.cursor = value.clone(),
         "--start" => o.q.start = number(value)?,
         "--limit" => o.q.limit = number(value)?,
-        "--context" => around = context_number(value)?,
+        "--context" => {
+            let n = context_number(value)?
+            if o.q.op == "callers" { o.q.around = .Some(n) } else { around = n }
+        }
         "--before-context" => o.q.before = context_number(value)?,
         "--after-context" => o.q.after = context_number(value)?,
         "--depth" => o.q.depth = number(value)?,
@@ -408,8 +494,17 @@ priv fn apply_bool_flag(mut q: Query, key: str) -> bool {
             "--group-by-file" => { q.group_by_file = true; return true }
             "--symbols" => { q.include_symbols = true; return true }
             "--changed-only" => { q.changed_only = true; return true }
+            "--deps" => { q.deps = true; return true }
             "--no-total" => { q.total_mode = "never"; return true }
             "--all-pages" => { q.all_pages = true; return true }
+            _ => {}
+        }
+    }
+    if q.op == "deps-search" {
+        match key {
+            "--regex" => { q.regex = true; return true }
+            "--ignore-case" => { q.ignore_case = true; return true }
+            "--fixed-strings" => return true
             _ => {}
         }
     }
@@ -445,7 +540,7 @@ fn options(raw: Vec<str>) -> Options fails { bgit.GitError } {
         let a = args[i]
         i += 1
         if paths { o.q.paths.push(a.clone()); continue }
-        if o.q.op == "search" && (a == "-e" || a == "--pattern" || a == "--") {
+        if (o.q.op == "search" || o.q.op == "deps-search") && (a == "-e" || a == "--pattern" || a == "--") {
             if a == "--" && o.q.arg != "" { fail bgit.bad_args("unexpected argument $a") }
             if i >= args.len() || args[i].is_empty() { fail bgit.bad_args("missing value for $a") }
             let pat = args[i].clone()
@@ -481,13 +576,13 @@ fn options(raw: Vec<str>) -> Options fails { bgit.GitError } {
                 o.q.limit = number(o.q.arg)?
                 o.q.arg = a.clone()
                 after_n = false
-            } else if o.q.op == "search" { o.q.paths.push(a.clone()) }
+            } else if o.q.op == "search" || o.q.op == "callers" { o.q.paths.push(a.clone()) }
             else { fail bgit.bad_args("unexpected argument ${clip(a, 64)}") }
             continue
         }
         let key = flag_key(o.q.op, a)
         if key == "--line-number" && a == "-n" && o.q.arg != "" && i < args.len() && (std.text.parse_u64(args[i]) ?? 0) > 0 { key = "--limit" }
-        let repeatable = key == "--glob" || key == "--path" || key == "--kind" || (o.q.op == "read" && key == "--section")
+        let repeatable = key == "--glob" || key == "--path" || key == "--kind" || key == "--route" || key == "--must-include" || key == "--dep" || (o.q.op == "pack" && key == "--symbol") || (o.q.op == "read" && key == "--section")
         let once = if o.q.op == "read" && target_flag(key) { "$key@${o.q.targets.len()}" } else { key.clone() }
         if !repeatable && !seen.insert(once.clone()) { fail bgit.bad_args("repeated flag $a") }
         if repeatable && o.q.op == "read" && key == "--section" { let _ = seen.insert(move once) }
@@ -504,17 +599,24 @@ fn options(raw: Vec<str>) -> Options fails { bgit.GitError } {
         apply_value(mut o, key, value, mut around)?
     }
     if o.q.op == "read" { settle_targets(mut o.q, seen)? }
-    if o.q.op == "search" && o.q.arg != "" && o.q.patterns.is_empty() { o.q.patterns.push(o.q.arg.clone()) }
+    if (o.q.op == "search" || o.q.op == "deps-search") && o.q.arg != "" && o.q.patterns.is_empty() { o.q.patterns.push(o.q.arg.clone()) }
     if o.q.op == "glob" && o.q.arg == "" && !o.q.globs.is_empty() {
         o.q.arg = o.q.globs.pop() ?? fail bgit.bad_args("missing glob")
     }
     if o.q.stats && o.q.arg == "" { o.q.arg = "*" }
     if o.q.regex && seen.contains("--fixed-strings") { fail bgit.bad_args("use --regex or -F, never both") }
     if seen.contains("--no-total") && seen.contains("--total") { fail bgit.bad_args("use --no-total or --total, never both") }
+    if o.q.op == "pack" && o.q.reserve_tests_pct + o.q.reserve_docs_pct > 100 {
+        fail bgit.bad_args("reserve percentages must sum to at most 100")
+    }
     if !seen.contains("--before-context") { o.q.before = around }
     if !seen.contains("--after-context") { o.q.after = around }
     if o.q.op == "mcp" || o.q.op == "torture-check" || o.q.op == "check" {
         if o.q.arg != "" { fail bgit.bad_args("unexpected argument ${clip(o.q.arg, 64)}") }
+    } else if o.q.op == "pack" {
+        if o.q.arg == "" && o.q.routes.is_empty() && o.q.pack_symbols.is_empty() && o.q.must_include.is_empty() {
+            fail bgit.bad_args("missing --task, --route, --symbol or --must-include for bcode pack")
+        }
     } else if o.q.op == "outline" {
         if o.q.arg == "" && o.q.paths.is_empty() { fail bgit.bad_args("missing target for bcode outline") }
     } else if o.q.op == "call" {
@@ -529,7 +631,7 @@ fn wants_help(args: Vec<str>) -> bool {
     if args.len() != 2 && !(args.len() == 3 && args[0] == "git" && !args[1].starts_with("-")) { return false }
     let flag = args[args.len() - 1]
     if flag != "--help" && flag != "-h" { return false }
-    for op in ["tree","read","search","glob","outline","pack","dependency","git","check","mcp","rpc","probe-mcp","call","torture-check"] {
+    for op in ["tree","read","search","deps-search","callers","glob","outline","pack","dependency","git","check","mcp","rpc","probe-mcp","call","torture-check"] {
         if args[0] == op { return true }
     }
     false
@@ -539,6 +641,8 @@ fn help_text(op: str) -> str {
     match op {
         "tree" => TREE_HELP,
         "search" => SEARCH_HELP,
+        "deps-search" => DEPS_SEARCH_HELP,
+        "callers" => CALLERS_HELP,
         "read" => READ_HELP,
         "outline" => OUTLINE_HELP,
         "glob" => GLOB_HELP,
@@ -626,6 +730,8 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "tree" => "tree",
         "read" => "read",
         "search" => "search",
+        "deps-search" => "deps-search",
+        "callers" => "callers",
         "glob" => "glob",
         "outline" => "outline",
         "pack" => "pack",
@@ -654,7 +760,9 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
                 }
                 let hint = code is .Refused && read_notice(message)
                 if json_requested(args) {
-                    let detail = if hint || (code is .BadArgs && (message.starts_with(REGEX_LIMIT_MESSAGE) || cursor_notice(message))) { ",\"message\":${quoted(message)}" } else { "" }
+                    let ccode = if code is .BadArgs { cursor_error_code(message) } else { "" }
+                    let code_kv = if ccode != "" { ",\"code\":${quoted(ccode)}" } else { "" }
+                    let detail = if hint || (code is .BadArgs && (message.starts_with(REGEX_LIMIT_MESSAGE) || cursor_notice(message))) { "$code_kv,\"message\":${quoted(message)}" } else { "" }
                     try { std.sys.Stdio.write_out("{\"error\":${quoted(code.slug())}$detail}\n")? } catch { std.sys.IoError { .. } => return 3 }
                 } else if hint { std.sys.Stdio.eprintln(message) }
                 else if !(code is .BadArgs) { std.sys.Stdio.eprintln("${code.slug()}: $message") }
@@ -700,7 +808,7 @@ test "telemetry counts stdout bytes and only labels known commands" {
 
 test "help exits 0 for every command and an unknown flag exits 2 by name" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        for op in ["tree", "search", "read", "outline", "glob", "pack", "git", "check", "dependency", "mcp", "torture-check"] {
+        for op in ["tree", "search", "deps-search", "callers", "read", "outline", "glob", "pack", "git", "check", "dependency", "mcp", "torture-check"] {
             provide { std.sys.Stdio.Capture } {
                 let total = std.sync.Atomic.new(0u64)
                 assert run_counted([op.clone(), "--help"], total) == 0

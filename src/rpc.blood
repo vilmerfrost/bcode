@@ -1,41 +1,43 @@
 namespace bcode
 
-const SCHEMA_VERSION: str = "2.7.0"
-const TOOLS: [str; 9] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect", "code_tree", "code_dependency", "code_check"]
+const SCHEMA_VERSION: str = "2.8.0"
+const TOOLS: [str; 11] = ["code_read", "code_search", "code_glob", "code_outline", "code_pack", "git_inspect", "code_tree", "code_dependency", "code_check", "code_callers", "code_deps_search"]
 
 // Discovery and validation use the same fields. ZERO silent option drops: every field here is wired into execution,
 // and every unknown field is rejected by name with the allowed list.
 fn tool_fields(i: u64) -> Vec<str> {
     let fields = [
-        "path ref start_line end_line symbol section sections around_line context slices cursor",
-        "pattern patterns path paths glob exclude_glob regex mode ref max_matches files_only ignore_case case_sensitive lang context context_lines before_context after_context group_by_file include_symbols changed_only base no_total all_pages cursor",
+        "path ref start_line end_line lines symbol section sections around_line context slices cursor",
+        "pattern patterns path paths glob exclude_glob regex mode ref max_matches files_only ignore_case case_sensitive lang context context_lines before_context after_context group_by_file include_symbols changed_only base deps dep no_total all_pages cursor",
         "pattern glob exclude_glob path paths stats no_total all_pages cursor",
         "path paths ref start_line kind min_lines cursor",
-        "task glob paths ref budget cursor",
+        "task route symbol symbols must_include reserve_tests_pct reserve_docs_pct glob paths ref budget cursor",
         "action args paths staged limit ref branch path_filter locked prunable cursor",
         "path depth max_entries glob all cursor",
         "package symbol cursor",
         "scope base paths cursor",
+        "symbol path paths glob exclude_glob context context_lines limit ref cursor",
+        "pattern patterns dep glob exclude_glob regex ignore_case max_matches limit cursor",
     ]
     "${fields[i]} root max_tokens".split(" ")
 }
 
 fn field_kind(key: str) -> str {
-    for k in ["start_line", "end_line", "around_line", "min_lines", "max_matches", "budget", "limit", "max_tokens", "context", "context_lines", "before_context", "after_context", "depth", "max_entries"] {
+    for k in ["start_line", "end_line", "around_line", "min_lines", "max_matches", "budget", "limit", "max_tokens", "context", "context_lines", "before_context", "after_context", "depth", "max_entries", "reserve_tests_pct", "reserve_docs_pct"] {
         if key == k { return "integer" }
     }
-    for k in ["files_only", "regex", "staged", "ignore_case", "case_sensitive", "all", "stats", "group_by_file", "include_symbols", "changed_only", "no_total", "all_pages", "locked", "prunable"] {
+    for k in ["files_only", "regex", "staged", "ignore_case", "case_sensitive", "all", "stats", "group_by_file", "include_symbols", "changed_only", "deps", "no_total", "all_pages", "locked", "prunable"] {
         if key == k { return "boolean" }
     }
     if key == "args" || key == "paths" || key == "patterns" || key == "sections" { return "array" }
-    if key == "glob" || key == "exclude_glob" || key == "kind" { return "string or array" }
+    if key == "glob" || key == "exclude_glob" || key == "kind" || key == "route" || key == "symbols" || key == "must_include" || key == "dep" { return "string or array" }
     if key == "slices" { return "slices" }
     "string"
 }
 
 fn needs_first(i: u64) -> bool {
     let t = TOOLS[i]
-    t != "code_tree" && t != "code_read" && t != "code_search" && t != "code_outline" && t != "code_check"
+    t != "code_tree" && t != "code_read" && t != "code_search" && t != "code_outline" && t != "code_check" && t != "code_pack" && t != "code_deps_search"
 }
 
 const SLICE_FIELDS: str = "path symbol section sections around_line context start_line end_line"
@@ -121,6 +123,17 @@ fn integer(v: std.json.Value, key: str, fallback: u64) -> u64 fails { bgit.GitEr
         return n
     }
     fallback
+}
+
+fn opt_pct_field(v: std.json.Value, key: str) -> u64 fails { bgit.GitError } {
+    if v.get_view(key) is .Some(x) {
+        if !x.is_null() {
+            let n = x.as_u64() ?? 101
+            if n > 100 { fail bgit.bad_args("$key must be an integer from 0 to 100") }
+            return n
+        }
+    }
+    0
 }
 
 fn opt_context_field(v: std.json.Value, key: str) -> Option<u64> fails { bgit.GitError } {
@@ -222,13 +235,56 @@ priv fn configure_search_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitEr
     q.include_symbols = flag(v, "include_symbols")
     q.changed_only = flag(v, "changed_only")
     q.base = field(v, "base")
+    q.deps = flag(v, "deps")
+    q.dep_filter = str_or_array(v, "dep")?
     if flag(v, "no_total") { q.total_mode = "never" }
     q.all_pages = flag(v, "all_pages")
 }
 
+priv fn configure_pack_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
+    q.routes = str_or_array(v, "route")?
+    let one_sym = field(v, "symbol")
+    if one_sym != "" { q.pack_symbols.push(one_sym) }
+    for s in str_or_array(v, "symbols")? { if s != "" && !q.pack_symbols.contains(s) { q.pack_symbols.push(s.clone()) } }
+    q.must_include = str_or_array(v, "must_include")?
+    q.reserve_tests_pct = opt_pct_field(v, "reserve_tests_pct")?
+    q.reserve_docs_pct = opt_pct_field(v, "reserve_docs_pct")?
+    if q.reserve_tests_pct + q.reserve_docs_pct > 100 { fail bgit.bad_args("reserve percentages must sum to at most 100") }
+    if q.arg == "" && q.routes.is_empty() && q.pack_symbols.is_empty() && q.must_include.is_empty() {
+        fail bgit.bad_args("missing required argument task (or route, symbols, must_include)")
+    }
+}
+
+priv fn configure_callers_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
+    let single_path = field(v, "path")
+    if single_path != "" { q.paths.push(single_path) }
+    let ctx_lines = opt_context_field(v, "context_lines")?
+    if ctx_lines is .Some(n) {
+        if q.around is .Some(old) && old != n { fail bgit.bad_args("conflicting context and context_lines") }
+        q.around = .Some(n)
+    }
+}
+
+priv fn configure_deps_search_rpc(v: std.json.Value, mut q: Query) fails { bgit.GitError } {
+    let pats = strings(v, "patterns")?
+    if !pats.is_empty() {
+        for p_item in pats {
+            if p_item == "" { fail bgit.bad_args("empty pattern in patterns") }
+            q.patterns.push(p_item.clone())
+        }
+        if q.arg != "" && !q.patterns.contains(q.arg) {
+            let all: Vec<str> = [q.arg.clone()]
+            for x in q.patterns { all.push(x.clone()) }
+            q.patterns = move all
+        } else if q.arg == "" { q.arg = q.patterns[0].clone() }
+    } else if q.arg != "" { q.patterns.push(q.arg.clone()) }
+    if q.arg == "" { fail bgit.bad_args("missing required argument pattern") }
+    q.dep_filter = str_or_array(v, "dep")?
+}
+
 fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let name = field(params, "name")
-    let ops = ["read", "search", "glob", "outline", "pack", "git", "tree", "dependency", "check"]
+    let ops = ["read", "search", "glob", "outline", "pack", "git", "tree", "dependency", "check", "callers", "deps-search"]
     let v = params.get("arguments") ?? std.json.Value.Null
     if (name == "code_tree" || name == "code_check") && v.is_null() { v = std.json.Value.parse_bytes("{}") ?? fail bgit.bad_args("missing arguments") }
     for i in 0..TOOLS.len() {
@@ -253,6 +309,9 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             scope: field(v, "scope"), base: field(v, "base"),
         }
         if q.op == "search" { configure_search_rpc(v, mut q)? }
+        if q.op == "pack" { configure_pack_rpc(v, mut q)? }
+        if q.op == "callers" { configure_callers_rpc(v, mut q)? }
+        if q.op == "deps-search" { configure_deps_search_rpc(v, mut q)? }
         if q.op == "glob" {
             let sp = field(v, "path")
             if sp != "" { q.paths.push(sp) }
@@ -271,11 +330,21 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
         if q.op == "read" {
             read_slices(v, mut q)?
             if q.arg == "" && q.targets.is_empty() { fail bgit.bad_args("missing required argument path") }
-            let picked = q.start != 1 || q.end != std.u64.MAX
+            let has_start = if v.get_view("start_line") is .Some(x) { !x.is_null() } else { false }
+            let has_end = if v.get_view("end_line") is .Some(x) { !x.is_null() } else { false }
+            let picked = has_start || has_end || q.start != 1 || q.end != std.u64.MAX
+            let lines_arg = field(v, "lines")
+            if lines_arg != "" {
+                if picked { fail bgit.bad_args("use lines or start_line/end_line, never both") }
+                let (a, b) = parse_lines_range(lines_arg)?
+                q.start = a
+                q.end = b
+                picked = true
+            }
             let has_sec = q.section != "" || !q.sections.is_empty()
             let ways = (if picked { 1u64 } else { 0 }) + (if q.symbol != "" { 1u64 } else { 0 }) + (if has_sec { 1u64 } else { 0 }) + (if q.around_line > 0 { 1u64 } else { 0 })
             if ways > 1 || (ways > 0 && !q.targets.is_empty()) {
-                fail bgit.bad_args("use lines, symbol, section, around_line or slices, never two")
+                fail bgit.bad_args("use lines, start_line/end_line, symbol, section, around_line or slices, never two")
             }
         }
         let scope = p.clone()
@@ -328,6 +397,8 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
             "code_tree" => "rpc-tree",
             "code_dependency" => "rpc-dependency",
             "code_check" => "rpc-check",
+            "code_callers" => "rpc-callers",
+            "code_deps_search" => "rpc-deps-search",
             "git_inspect" => "rpc-git",
             "repo_docs" => "rpc-docs",
             _ => "rpc-unknown",

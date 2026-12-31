@@ -253,7 +253,7 @@ fn signature(lines: [view str], sym: bcode.code.Sym) -> str {
 }
 
 /// Request binding digest for `outline` cursors.
-fn outline_cursor_req(p: Policy, q: Query) -> Vec<u8> {
+fn outline_cursor_req(p: Policy, q: Query) -> str {
     let min_s = "${q.min_lines}"
     let start_s = "${q.start}"
     page_req_sum("outline", p.root, [q.arg.clone(), q.rev.clone(), start_s, min_s], [q.paths.clone(), q.kinds.clone()], [])
@@ -277,7 +277,8 @@ priv fn filter_symbols(entries: Vec<bcode.code.Sym>, q: Query) -> Vec<bcode.code
 /// Markdown heading/section index formatted as an outline response (F32).
 priv fn markdown_outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str fails { bgit.GitError } {
     let req = outline_cursor_req(p, q)
-    let pc = decode_page_cursor(q.cursor, req)?
+    let file_sha = sha256_hex(data)
+    let pc = decode_page_cursor_tree(q.cursor, req, file_sha)?
     let sections = markdown_sections(data)
     let total_lines = bcode.code.line_count(data)
     let filtered: Vec<SectionInfo> = []
@@ -307,7 +308,7 @@ priv fn markdown_outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str
         } else { "${sec.start}..${sec.end} h${sec.level} #${sec.anchor}  ${sec.title} (${span_lines}L, ${sec.bytes}B)" }
         if !rows.add(move row, cap) { next_idx = idx; next_line = sec.start; rows.more = true; break }
     }
-    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor_tree(req, file_sha, PageCursor { offset: next_idx }) } else { "" }
     if !q.json {
         let text = std.text.join(rows.items, "\n")
         if rows.cut {
@@ -325,7 +326,8 @@ priv fn markdown_outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str
 fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if is_markdown(q.arg) { return markdown_outline_answer(p, q, data, cap)? }
     let req = outline_cursor_req(p, q)
-    let pc = decode_page_cursor(q.cursor, req)?
+    let file_sha = sha256_hex(data)
+    let pc = decode_page_cursor_tree(q.cursor, req, file_sha)?
     let lang = language_of(q.arg, data)
     let rows = Rows {}
     let lines = std.text.lines_views(data)
@@ -349,7 +351,7 @@ fn outline_answer(p: Policy, q: Query, data: str, cap: u64) -> str needs { std.s
         } else { "${sym.start}..${sym.end} ${sym.kind} ${sym.name}  $sig" }
         if !rows.add(move row, cap) { next = sym.start; next_idx = idx; rows.more = true; break }
     }
-    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let next_tok = if rows.more && !rows.items.is_empty() { encode_page_cursor_tree(req, file_sha, PageCursor { offset: next_idx }) } else { "" }
     let note: str = ""
     if lang == "text" {
         let ext = bcode.util.ext(q.arg)

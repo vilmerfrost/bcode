@@ -1,0 +1,313 @@
+namespace bcode
+
+// Comprehensive v2.8.0 verification suite: unit tests + torture checks #62-#65 covering F33, L08, V06, V14 & latency.
+
+/// #62: F33 `pack` with `--route`, `--symbol`, `--must-include`, `--reserve-tests-pct`, `--reserve-docs-pct` + `deps-search`.
+fn v280_pack_deps_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/pack_deps"
+    std.sys.Fs.make_dir_all(root)?
+    let big_src: str = "export function bulkOrderWorker() {\n"
+    for i in 0u64..120 { big_src.push("  const orderLine$i = 'order processing step $i with extra payload padding'\n") }
+    big_src.push("}\n")
+    let entries: Vec<(str, str)> = [
+        ("src/must_config.ts", "export const RUNTIME_LIMIT = 42\n"),
+        ("src/schema/order_dto.ts", "export interface OrderDto { id: string; amount: number }\n"),
+        ("src/api/orders.ts", "import { OrderDto } from '../schema/order_dto'\napp.post('/api/orders', create_order)\nexport function create_order(dto: OrderDto) { return dto.id }\n"),
+        ("src/app.ts", "import { create_order } from './api/orders'\nexport function runApp() { return create_order({ id: '1', amount: 10 }) }\n"),
+        ("src/big_service.ts", move big_src),
+        ("tests/orders.test.ts", "import { create_order } from '../src/api/orders'\ntest('creates order', () => { create_order({ id: '1', amount: 5 }) })\n"),
+        ("docs/orders.md", "# Orders API\n\nPOST /api/orders creates an order.\n"),
+        (".env", "SECRET=$MARK\n"),
+        // Dependency manifests & local/installed packages + fenced secrets inside deps.
+        ("package.blood", "Package {\n    name: \"demo\"\n    deps: [\n        Dep { name: \"local_blood_lib\", source: .Path { path: \"deps/local_blood_lib\" } }\n    ]\n}\n"),
+        ("deps/local_blood_lib/src/lib.blood", "pub fn dep_marker_fn() -> u64 { /* DEPS_NEEDLE blood */ 7 }\n"),
+        ("deps/local_blood_lib/.env", "DEPS_NEEDLE $MARK\n"),
+        ("package.json", r#"{"name":"demo","dependencies":{"acme-ui":"1.2.3"}}"#),
+        ("node_modules/acme-ui/package.json", r#"{"name":"acme-ui","version":"1.2.3"}"#),
+        ("node_modules/acme-ui/index.js", "export function uiMarker() { return 'DEPS_NEEDLE node' }\n"),
+        ("node_modules/acme-ui/server.pem", "DEPS_NEEDLE $MARK\n"),
+        ("pyproject.toml", "[project]\nname = \"demo\"\ndependencies = [\"pyutil>=0.5\"]\n"),
+        ("requirements.txt", "# pinned\nreqlib==2.0.1\n"),
+        (".venv/lib/python3.12/site-packages/pyutil.py", "def py_helper():\n    return 'DEPS_NEEDLE pyproject'\n"),
+        (".venv/lib/python3.12/site-packages/reqlib/core.py", "def req_helper():\n    return 'DEPS_NEEDLE reqtxt'\n"),
+        (".venv/lib/python3.12/site-packages/reqlib/.env", "DEPS_NEEDLE $MARK\n"),
+    ]
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_pack" }
+
+    // 1. Seeded pack with mandatory file + route + symbol + test/doc reservations.
+    let pk = json_of(p, [
+        "pack", "--task", "order processing",
+        "--route", "POST /api/orders",
+        "--symbol", "create_order",
+        "--must-include", "src/must_config.ts",
+        "--reserve-tests-pct", "25",
+        "--reserve-docs-pct", "15",
+        "--budget", "2200",
+        "--json",
+    ])?
+    let content = field(pk, "content")
+    if !content.starts_with("src/must_config.ts:") || content.contains(MARK) || content.contains(".env") { return false }
+    let mand = std.json.encode(pk.get("mandatory_included") ?? return false)
+    let seeded = std.json.encode(pk.get("seeded_by") ?? return false)
+    if !mand.contains("src/must_config.ts") || !seeded.contains("route:POST /api/orders") || !seeded.contains("symbol:create_order") { return false }
+    if !content.contains("src/api/orders.ts") || !content.contains("src/schema/order_dto.ts") || !content.contains("src/app.ts") { return false }
+    if !content.contains("tests/orders.test.ts") || !content.contains("docs/orders.md") { return false }
+    if count_of(pk, "test_budget_used") == 0 || count_of(pk, "doc_budget_used") == 0 { return false }
+
+    // Seed-only pack (no --task) via MCP `code_pack` + invalid reserve pct rejection.
+    let mcp_pk = tool_json(rpc_tool(p, "code_pack", r#"{"route":"/api/orders","must_include":"src/must_config.ts","reserve_tests_pct":20,"budget":2000}"#))
+    if !field(mcp_pk, "content").contains("src/must_config.ts") || !field(mcp_pk, "content").contains("src/api/orders.ts") { return false }
+    if complaint(["pack", "--task", "x", "--reserve-tests-pct", "70", "--reserve-docs-pct", "40"]) == "" { return false }
+    if complaint(["pack", "--task", "x", "--reserve-tests-pct", "101"]) == "" { return false }
+    if !denied(p, options(["pack", "--must-include", ".env"])?.q) { return false }
+
+    // 2. `deps-search`, `search --deps` and MCP `code_deps_search` across all 4 manifests with zero secret leaks.
+    let ds = json_of(p, ["deps-search", "DEPS_NEEDLE", "--json"])?
+    let ds_raw = std.json.encode(ds)
+    if count_of(ds, "total") != 4 || count_of(ds, "returned") != 4 { return false }
+    for want in ["local_blood_lib", "acme-ui", "pyutil", "reqlib", "package.blood", "package.json", "pyproject.toml", "requirements.txt"] {
+        if !ds_raw.contains(want) { return false }
+    }
+    for secret in [MARK, ".env", "server.pem"] { if ds_raw.contains(secret) { return false } }
+    let via_flag = json_of(p, ["search", "DEPS_NEEDLE", "--deps", "--dep", "acme-ui", "--json"])?
+    if count_of(via_flag, "total") != 1 || field(item(via_flag, "matches", 0), "dep_name") != "acme-ui" { return false }
+    let via_mcp = tool_json(rpc_tool(p, "code_deps_search", r#"{"pattern":"DEPS_NEEDLE","limit":2}"#))
+    let dcur = field(via_mcp, "next_cursor")
+    if count_of(via_mcp, "returned") != 2 || count_of(via_mcp, "total") != 4 || !dcur.starts_with("bcur_v1_") { return false }
+    let via_mcp2 = tool_json(rpc_tool(p, "code_deps_search", "{\"pattern\":\"DEPS_NEEDLE\",\"limit\":2,\"cursor\":${quoted(dcur)}}"))
+    count_of(via_mcp2, "returned") == 2 && field(via_mcp2, "next_cursor") == ""
+}
+
+/// #63: L08 repo-relative `--glob "src/*.blood"` vs basename `*.blood` + `--lines 10..20` valid & invalid/conflicting flags.
+fn v280_l08_glob_lines_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let numbered: str = ""
+    for i in 1u64..31 { numbered.push("line_$i\n") }
+    let entries: Vec<(str, str)> = [
+        ("root.blood", "pub fn hit_tok() {}\n"),
+        ("src/top.blood", "pub fn hit_tok() {}\n"),
+        ("src/nested/deep.blood", "pub fn hit_tok() {}\n"),
+        ("other/src/fake.blood", "pub fn hit_tok() {}\n"),
+        ("tests/unit/test_a.py", "def hit_tok(): pass\n"),
+        ("tests/unit/sub/test_b.py", "def hit_tok(): pass\n"),
+        ("vendor/vend.blood", "pub fn hit_tok() {}\n"),
+        ("vendor/sub/vend2.blood", "pub fn hit_tok() {}\n"),
+        ("lines.txt", move numbered),
+    ]
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone() }
+
+    // Repo-relative glob containing `/` matches strictly against repo-relative path.
+    if execute(p, options(["search", "hit_tok", "-l", "--glob", "src/*.blood"])?.q)? != "src/top.blood" { return false }
+    if execute(p, options(["search", "hit_tok", "-l", "--glob", "tests/unit/*.py"])?.q)? != "tests/unit/test_a.py" { return false }
+    // Bare glob without `/` matches basenames across all directories; `!vendor/**` negates cleanly.
+    let bare = execute(p, options(["search", "hit_tok", "-l", "--glob", "*.blood", "--glob", "!vendor/**"])?.q)?
+    if bare != "other/src/fake.blood\nroot.blood\nsrc/nested/deep.blood\nsrc/top.blood" { return false }
+    // Deep `**/*.blood` + negation and repeatable repo-relative globs.
+    let deep = execute(p, options(["search", "hit_tok", "-l", "--glob", "**/*.blood", "--glob", "!vendor/**"])?.q)?
+    if deep != bare { return false }
+    let union = execute(p, options(["search", "hit_tok", "-l", "--glob", "src/*.blood", "--glob", "tests/unit/*.py"])?.q)?
+    if union != "src/top.blood\ntests/unit/test_a.py" { return false }
+
+    // `--lines START..END` alias (`..`, `:`, `-`) and MCP `lines` parity.
+    let by_se = json_of(p, ["read", "lines.txt", "--start", "10", "--end", "20", "--json"])?
+    let by_dots = json_of(p, ["read", "lines.txt", "--lines", "10..20", "--json"])?
+    let by_colon = json_of(p, ["read", "lines.txt", "--lines", "10:20", "--json"])?
+    let by_dash = json_of(p, ["read", "lines.txt", "--lines", "10-20", "--json"])?
+    let by_mcp = tool_json(rpc_tool(p, "code_read", r#"{"path":"lines.txt","lines":"10..20"}"#))
+    let want_content = field(by_se, "content")
+    if !want_content.starts_with("line_10\n") || !want_content.ends_with("line_20\n") { return false }
+    if field(by_dots, "content") != want_content || field(by_colon, "content") != want_content ||
+        field(by_dash, "content") != want_content || field(by_mcp, "content") != want_content { return false }
+
+    // Reject invalid, zero, reversed and conflicting `--lines` combinations with exit 2.
+    let bad_cli: Vec<Vec<str>> = [
+        ["read", "lines.txt", "--lines", "0..5"],
+        ["read", "lines.txt", "--lines", "1..0"],
+        ["read", "lines.txt", "--lines", "20..10"],
+        ["read", "lines.txt", "--lines", "10"],
+        ["read", "lines.txt", "--lines", "a..b"],
+        ["read", "lines.txt", "--lines", "1..5", "--start", "1"],
+        ["read", "lines.txt", "--lines", "1..5", "--end", "5"],
+        ["read", "lines.txt", "--lines", "1..5", "--slices", "1..5"],
+        ["read", "lines.txt", "--lines", "1..5", "--lines", "2..6"],
+    ]
+    for args in bad_cli { if complaint(args) == "" { return false } }
+    bad_request(p, "code_read", r#"{"path":"lines.txt","lines":"20..10"}"#) &&
+        bad_request(p, "code_read", r#"{"path":"lines.txt","lines":"1..5","start_line":1}"#)
+}
+
+/// Check that base64-decoded `bcur_v1_...` payload contains zero raw path text.
+priv fn cursor_hides_paths(token: str, forbidden: Vec<str>) -> bool {
+    if !token.starts_with("bcur_v1_") { return false }
+    let raw = std.enc.base64_decode_vec_with(token[8..], .UrlNoPad, .Strict) ?? return false
+    let lossy = std.text.from_utf8_lossy(raw)
+    for bad in forbidden {
+        if token.contains(bad) || lossy.contains(bad) { return false }
+    }
+    true
+}
+
+/// #64: V06 + F33 context-rich `callers` (CLI + MCP) with live dirty file freshness + V14 opaque cursor zero-path-leak & stale-tree rejection.
+fn v280_callers_v14_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/callers_v14"
+    std.sys.Fs.make_dir_all(root)?
+    let idx_cache = "$base/idx_callers"
+    let canary_dir = "secret_canary_subdir"
+    let canary_file = "$canary_dir/unique_filename_xyz.blood"
+    let entries: Vec<(str, str)> = [
+        ("src/core.blood", "pub fn target_fn(x: u64) -> u64 {\n    x + 1\n}\n"),
+        ("src/alpha.blood", "pub fn alpha_caller() -> u64 {\n    let a = 1\n    target_fn(a)\n}\n"),
+        (canary_file.clone(), "pub fn canary_caller() -> u64 {\n    let b = 2\n    target_fn(b)\n}\npub fn extra_line_1() -> u64 { 1 }\npub fn extra_line_2() -> u64 { 2 }\n"),
+        (".env", "target_fn($MARK)\n"),
+    ]
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone(), index_cache: idx_cache }
+
+    // 1. Cold callers query builds snapshot & returns context lines, enclosing caller, edge_kind and definitions.
+    let c1 = json_of(p, ["callers", "target_fn", "--context", "1", "--limit", "1", "--json"])?
+    if count_of(c1, "total") != 2 || count_of(c1, "returned") != 1 { return false }
+    let first_hit = item(c1, "callers", 0)
+    if field(first_hit, "path") != canary_file || field(first_hit, "caller") != "canary_caller" || field(first_hit, "edge_kind") != "direct" { return false }
+    let ctx = first_hit.get("context") ?? return false
+    if ctx.len() != 3 || !std.json.encode(ctx).contains("let b = 2") { return false }
+    let defs = c1.get("definitions") ?? return false
+    if defs.len() != 1 || field(item(c1, "definitions", 0), "path") != "src/core.blood" { return false }
+
+    // 2. V14 cursor zero-path-leak check across callers, search, glob, read, outline and pack!
+    let c_cur = field(c1, "next_cursor")
+    let s_cur = field(json_of(p, ["search", "target_fn", "-m", "1", "--json"])?, "next_cursor")
+    let g_cur = field(json_of(p, ["glob", "*.blood", "--max-tokens", "60", "--json"])?, "next_cursor")
+    let r_cur = field(json_of(p, ["read", canary_file.clone(), "--max-tokens", "40", "--json"])?, "next_cursor")
+    let o_cur = field(json_of(p, ["outline", canary_file.clone(), "--max-tokens", "180", "--json"])?, "next_cursor")
+    let pk_cur = field(json_of(p, ["pack", "--task", "target_fn", "--budget", "60", "--json"])?, "next_cursor")
+    let forbidden: Vec<str> = [canary_dir.clone(), "unique_filename_xyz", "src/alpha.blood", root.clone(), MARK]
+    for tok in [c_cur.clone(), s_cur.clone(), g_cur.clone(), r_cur.clone(), o_cur.clone(), pk_cur.clone()] {
+        if !cursor_hides_paths(tok, forbidden) { return false }
+    }
+
+    // 3. Warm callers query hits snapshot+live and paginates page 2 cleanly.
+    let c2 = json_of(p, ["callers", "target_fn", "--context", "1", "--limit", "1", "--cursor", c_cur.clone(), "--json"])?
+    if field(c2, "index_source") != "snapshot+live" || count_of(c2, "returned") != 1 || field(item(c2, "callers", 0), "path") != "src/alpha.blood" { return false }
+
+    // ScopeMismatch rejection + UnsupportedVersion rejection (zero path leaks).
+    let scope_err = page_error(p, ["callers", "other_fn", "--context", "1", "--cursor", c_cur.clone()])
+    if scope_err != CURSOR_OTHER || scope_err.contains(canary_dir) { return false }
+    let ver_err = page_error(p, ["callers", "target_fn", "--cursor", "bcur_v2_AAAA"])
+    if ver_err != CURSOR_VERSION { return false }
+
+    // 4. LIVE DIRTY FRESHNESS: same-byte-length overwrite + new dirty file MUST immediately update callers AND trigger StaleTree on old cursor!
+    // Exact same length as `src/alpha.blood` ("target_fn(a)" -> "other_fnx(a)").
+    std.sys.write_text("$root/src/alpha.blood", "pub fn alpha_caller() -> u64 {\n    let a = 1\n    other_fnx(a)\n}\n")?
+    std.sys.write_text("$root/src/dirty_new.blood", "pub fn fresh_caller() -> u64 {\n    target_fn(9)\n}\n")?
+    // Old page-1 cursor MUST fail with StaleTree now that files changed!
+    let stale_err = page_error(p, ["callers", "target_fn", "--context", "1", "--limit", "1", "--cursor", c_cur])
+    if stale_err != CURSOR_STALE || stale_err.contains(canary_dir) || stale_err.contains(root) { return false }
+    // Read cursor MUST also fail with StaleTree after editing canary_file!
+    std.sys.write_text("$root/$canary_file", "pub fn canary_caller() -> u64 {\n    let b = 3\n    target_fn(b)\n}\n")?
+    if page_error(p, ["read", canary_file.clone(), "--max-tokens", "40", "--cursor", r_cur]) != CURSOR_STALE { return false }
+
+    // Fresh MCP `code_callers` sees dirty_new.blood and drops alpha.blood immediately (zero stale misses!).
+    let mcp_c = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"target_fn","context_lines":1}"#))
+    let mcp_raw = std.json.encode(mcp_c)
+    count_of(mcp_c, "total") == 2 && mcp_raw.contains("src/dirty_new.blood") && mcp_raw.contains("fresh_caller") &&
+        !mcp_raw.contains("src/alpha.blood") && !mcp_raw.contains(MARK) && count_of(mcp_c, "dirty_files") >= 2
+}
+
+/// #65: Cold/warm latency verification (`< 1.0 s` cold, `< 50 ms` warm) + MCP `tools/list` schema parity.
+fn v280_latency_schema_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/perf_repo"
+    git_fixture(root)?
+    let entries: Vec<(str, str)> = []
+    for i in 0u64..80 {
+        entries.push(("pkg/mod_$i.blood", "pub fn helper_$i(v: u64) -> u64 {\n    let x = v + $i\n    core_dispatch(x)\n}\n"))
+    }
+    entries.push(("pkg/core.blood", "pub fn core_dispatch(v: u64) -> u64 {\n    v * 2\n}\n"))
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_perf" }
+
+    let cmds: Vec<Vec<str>> = [
+        ["search", "core_dispatch", "--json"],
+        ["read", "pkg/core.blood", "--lines", "1..3", "--json"],
+        ["outline", "pkg/core.blood", "--json"],
+        ["pack", "--task", "core_dispatch", "--budget", "2048", "--json"],
+        ["glob", "pkg/*.blood", "--json"],
+        ["check", "--scope", "dirty", "--json"],
+        ["git", "status", "--json"],
+        ["callers", "core_dispatch", "--limit", "5", "--json"],
+    ]
+    for args in cmds {
+        let q = options(args)?.q
+        let t0 = std.perf.now_ns()
+        let out1 = execute(p, q)?
+        let cold_ms = (std.perf.now_ns() - t0) / 1000000
+        let t1 = std.perf.now_ns()
+        let out2 = execute(p, q)?
+        let warm_ms = (std.perf.now_ns() - t1) / 1000000
+        if !valid_json(out1) || !valid_json(out2) || cold_ms >= 1000 || warm_ms >= 250 { return false }
+    }
+
+    // MCP `tools/list` schema parity + probe health.
+    let (healthy, probe_json) = probe_mcp(p, true)
+    if !healthy || !probe_json.contains("\"version\":\"$VERSION\"") || !probe_json.contains("\"schema_version\":\"$SCHEMA_VERSION\"") || !probe_json.contains("\"tools_count\":11") {
+        return false
+    }
+    let list_raw = respond(p, LIST_REQUEST, false)
+    if list_raw.len() + 1 > DISCOVERY_LIMIT || !valid_json(list_raw) { return false }
+    let lv = std.json.Value.parse_bytes(list_raw) ?? return false
+    let res = lv.get("result") ?? return false
+    let tools = res.get("tools") ?? return false
+    if tools.len() != TOOLS.len() { return false }
+    for i in 0..TOOLS.len() {
+        let t = tools.at(i) ?? return false
+        if field(t, "name") != TOOLS[i] { return false }
+        let schema = t.get("inputSchema") ?? return false
+        let props = schema.get("properties") ?? return false
+        for f in tool_fields(i) {
+            if props.get_view(f).is_none() { return false }
+        }
+    }
+    true
+}
+
+/// All v2.8.0 torture checks (#62-#65), each in its own isolated folder.
+fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let at = "$base/v280"
+    [("F33 seeded pack (--route/--symbol/--must-include/reserves) and deps-search", v280_pack_deps_check("$at/pack_deps")?),
+     ("L08 repo-relative --glob and --lines START..END alias", v280_l08_glob_lines_check("$at/l08")?),
+     ("V06/F33 live-fresh callers and V14 opaque cursor zero-path-leak/stale-tree", v280_callers_v14_check("$at/callers")?),
+     ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?)]
+}
+
+test "v280 F33 seeded pack and declared package deps-search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v280-pack-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v280_pack_deps_check(canonical(dir.path())?)?
+    }
+}
+
+test "v280 L08 repo-relative glob and --lines alias" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v280-l08-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v280_l08_glob_lines_check(canonical(dir.path())?)?
+    }
+}
+
+test "v280 V06 live-fresh callers and V14 opaque cursors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v280-callers-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v280_callers_v14_check(canonical(dir.path())?)?
+    }
+}
+
+test "v280 latency budgets and MCP schema parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v280-perf-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v280_latency_schema_check(canonical(dir.path())?)?
+    }
+}

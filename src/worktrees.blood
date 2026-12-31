@@ -134,8 +134,7 @@ fn worktrees_answer(p: Policy, q: Query, r: bgit.Repo, cap: u64) -> str needs { 
     let all = worktrees(r)?
     let snap = worktrees_snapshot(all)
     let req = page_req_sum("git-worktrees", p.root, [q.branch_filter.clone(), q.path_filter.clone()], [], [q.locked_only, q.prunable_only])
-    let pc = decode_page_cursor(q.cursor, req)?
-    if q.cursor != "" && pc.tag != snap { fail bgit.bad_args(CURSOR_STALE) }
+    let pc = decode_page_cursor_tree(q.cursor, req, snap)?
     let filtered = filter_worktrees(all, q)
     let total = filtered.len()
     let rows: Vec<str> = []
@@ -153,7 +152,7 @@ fn worktrees_answer(p: Policy, q: Query, r: bgit.Repo, cap: u64) -> str needs { 
         used += row.len() + extra
         rows.push(move row)
     }
-    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx, tag: snap.clone() }) } else { "" }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor_tree(req, snap, PageCursor { offset: next_idx }) } else { "" }
     if !q.json {
         let body = std.text.join(rows, "")
         if more && next_tok != "" { return "${body}[truncated: ${rows.len()} of $total worktrees shown. Next page: --cursor $next_tok]\n" }

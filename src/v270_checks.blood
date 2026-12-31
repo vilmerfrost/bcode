@@ -120,10 +120,10 @@ fn v270_universal_cursor_check(root: str) -> bool needs { std.sys.Fs, std.tasks.
     let d2 = json_of(p, ["dependency", "pkg", "--symbol", "dup", "--limit", "1", "--cursor", dcur, "--json"])?
     if count_of(d2, "returned") != 1 || field(d2, "next_cursor") != "" { return false }
 
-    // P06: `--total first` carries snapshot total in c2 cursor and skips pre-cursor files on page 2+
+    // P06: `--total first` carries snapshot total in bcur_v1_ cursor and skips pre-cursor files on page 2+
     let s1 = json_of(p, ["search", "shared_tok", "--total", "first", "-m", "10", "--json"])?
     let scur = field(s1, "next_cursor")
-    if !scur.starts_with("c2.") || count_of(s1, "total") != 30 { return false }
+    if !scur.starts_with("bcur_v1_") || count_of(s1, "total") != 30 { return false }
     let s2 = json_of(p, ["search", "shared_tok", "--total", "first", "-m", "10", "--cursor", scur, "--json"])?
     if count_of(s2, "total") != 30 || count_of(s2, "returned") != 10 || count_of(s2, "files_searched") >= 30 { return false }
 
@@ -272,7 +272,7 @@ fn v270_paths_receipt_probe_check(root: str) -> bool needs { std.sys.Fs, std.tas
     // One-call MCP probe + `call`
     let (healthy, probe_json) = probe_mcp(p, true)
     let (call_ok, call_out) = call_mcp_once(p, "code_glob", r#"{"pattern":"*.py"}"#, false)?
-    healthy && probe_json.contains("\"schema_version\":\"2.7.0\"") && call_ok && call_out.contains("foo.bar.py")
+    healthy && probe_json.contains("\"schema_version\":\"$SCHEMA_VERSION\"") && call_ok && call_out.contains("foo.bar.py")
 }
 
 /// 7. Structured `git worktrees` filters, snapshot pagination, stale-page error + `summary`/`show-stat`/`diff-check`.

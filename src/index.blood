@@ -1,0 +1,213 @@
+namespace bcode
+
+// V06: Shared `bsafe.index` snapshot + live content-hash-verified dirty overlay.
+// Reads a shared commit snapshot when present (`.git/bindex` or bcode index cache), verifies EVERY live file's
+// SHA-256 content hash in parallel through `bsafe.pinned`, overlays added/modified/deleted files via `WorktreeOverlay`,
+// and falls back seamlessly to parallel on-the-fly extraction when no snapshot exists.
+
+struct LiveIndex {
+    view: bsafe.index.MergedIndexView
+    tree_fp: str
+    source: str
+    dirty_files: u64
+    files_checked: u64
+}
+
+priv struct CheckedFile {
+    rel_path: str
+    live_hash: str
+    added: bool = false
+    modified: bool = false
+    facts: Option<bsafe.index.FileFacts> = .None
+}
+
+/// Current HEAD commit SHA (or `"worktree"` when not a Git repository or unborn HEAD).
+priv fn head_commit_sha(p: Policy) -> (str, str) needs { std.sys.Fs } {
+    if (try repository(p)) is .Ok(r) {
+        let common = r.place.common.clone()
+        let head_sha = if (try r.resolve("HEAD")) is .Ok(oid) { oid.hex() } else { "worktree" }
+        bgit.close(move r)
+        return (head_sha, "$common/bindex")
+    }
+    ("worktree", "")
+}
+
+/// Directory where `bcode` persists its reusable `bsafe.index` snapshot/overlay for `p.root`.
+priv fn cache_index_dir(p: Policy) -> str {
+    let base = if p.index_cache != "" { p.index_cache.clone() } else if p.cache != "" { p.cache.clone() } else { "" }
+    if base == "" { return "" }
+    "$base/repo-${bsafe.index.worktree_hash(p.root)}"
+}
+
+/// 32-char lowercase hex content hash matching `bsafe.index.FileEntry.content_hash`.
+priv fn live_content_hash(bytes: [u8]) -> str {
+    let sum = std.crypto.sha256(bytes)
+    std.enc.hex_str(sum[0..16])
+}
+
+/// Stable tree fingerprint over all indexed `(rel_path, content_hash)` entries for `V14` cursor revalidation.
+priv fn index_tree_fingerprint(view: bsafe.index.MergedIndexView) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in view.files() {
+        out.push_str(f.rel_path)
+        out.push_byte(0)
+        out.push_str(f.content_hash)
+        out.push_byte('\n')
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(out))
+    bsafe.handle.tree_fingerprint(["bindex", hex])
+}
+
+/// Best-effort atomic snapshot write (read-only cache directories must never break a read query).
+priv fn persist_snapshot(dir: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
+    (try bsafe.index.write_snapshot(dir, snap)).is_ok()
+}
+
+/// Best-effort atomic overlay write.
+priv fn persist_overlay(dir: str, overlay: bsafe.index.WorktreeOverlay) -> bool needs { std.sys.Fs } {
+    (try bsafe.index.write_overlay(dir, overlay)).is_ok()
+}
+
+/// Read one live file through `bsafe.pinned`, skipping unreadable, fenced or oversized files.
+priv fn read_index_bytes(fp: bsafe.fence.FencePolicy, root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if (try bsafe.pinned.read_file_safe(fp, root, rel, MAX_FILE)) is .Ok(f) {
+        if f.rel == rel { return .Some(f.bytes) }
+    }
+    .None
+}
+
+/// Load or build a fresh, live content-hash-verified `bsafe.index.MergedIndexView` for `p.root`.
+/// Dirty edits (including same-mtime / same-size edits) are NEVER missed because every live file hash is verified.
+fn load_live_index(p: Policy) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let (head_sha, shared_dir) = head_commit_sha(p)
+    let own_dir = cache_index_dir(p)
+    let wt_hash = bsafe.index.worktree_hash(p.root)
+
+    // Try shared `.git/bindex` snapshot first, then bcode's own cached snapshot.
+    let loaded: Option<bsafe.index.CodeSnapshot> = .None
+    let from_shared = false
+    if shared_dir != "" {
+        if (try bsafe.index.read_snapshot(shared_dir)) is .Ok(s) {
+            if s.commit_sha == head_sha { loaded = .Some(move s); from_shared = true }
+        }
+    }
+    if loaded.is_none() && own_dir != "" {
+        if (try bsafe.index.read_snapshot(own_dir)) is .Ok(s) {
+            if s.commit_sha == head_sha { loaded = .Some(move s) }
+        }
+    }
+
+    // List all fenced checkout files in deterministic path order.
+    let listed = checkout_files(p, Filters {}, Walk { stat: false })?
+    let paths: Vec<str> = [f.path.clone() for f in listed if bsafe.index.is_indexable(f.path)]
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let fp = fence(p)
+
+    if loaded is .Some(snap) {
+        let snap_hashes: Map<str, str> = Map.with_capacity(snap.files.len())
+        for f in snap.files { snap_hashes.insert(f.rel_path.clone(), f.content_hash.clone()) }
+        let live_set: Set<str> = Set.new()
+        for path in paths { let _ = live_set.insert(path.clone()) }
+        let deleted: Vec<str> = []
+        for f in snap.files { if !live_set.contains(f.rel_path) { deleted.push(f.rel_path.clone()) } }
+
+        // Verify every live file's SHA-256 content hash in parallel; extract ONLY added or modified files.
+        let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
+            let part: Vec<CheckedFile> = []
+            for idx in span.0..span.1 {
+                let rel = paths[idx]
+                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                let h = live_content_hash(raw_bytes)
+                if snap_hashes.get_view_str(rel) is .Some(old_h) {
+                    if old_h == h {
+                        part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h })
+                    } else {
+                        let facts = bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0)
+                        part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, modified: true, facts })
+                    }
+                } else {
+                    let facts = bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0)
+                    part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, added: true, facts })
+                }
+            }
+            move part
+        }
+        let added_facts: Vec<bsafe.index.FileFacts> = []
+        let mod_facts: Vec<bsafe.index.FileFacts> = []
+        let checked: u64 = 0
+        for part in move rounds {
+            for item in move part {
+                checked += 1
+                if item.added {
+                    if item.facts is .Some(ff) { added_facts.push(move ff) }
+                } else if item.modified {
+                    if item.facts is .Some(ff) { mod_facts.push(move ff) }
+                }
+            }
+        }
+        let dirty = added_facts.len() + mod_facts.len() + deleted.len()
+        let overlay = bsafe.index.WorktreeOverlay.from_facts(wt_hash, head_sha, 0, move added_facts, move mod_facts, move deleted)
+        if own_dir != "" && dirty > 0 { let _ = persist_overlay(own_dir, overlay) }
+        if (try bsafe.index.merge_snapshot_and_overlay(move snap, move overlay)) is .Ok(view) {
+            let tree_fp = index_tree_fingerprint(view)
+            let src = if from_shared { "shared-snapshot+live" } else { "snapshot+live" }
+            return LiveIndex { view, tree_fp, source: src, dirty_files: dirty, files_checked: checked }
+        }
+    }
+
+    // Cold path (no valid snapshot): extract all fenced files in parallel and persist snapshot atomically.
+    let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
+        let part: Vec<bsafe.index.FileFacts> = []
+        for idx in span.0..span.1 {
+            let rel = paths[idx]
+            let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+            if bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0) is .Some(ff) {
+                part.push(move ff)
+            }
+        }
+        move part
+    }
+    let all_facts: Vec<bsafe.index.FileFacts> = []
+    for part in move rounds { all_facts.append_move(move part) }
+    let checked = all_facts.len()
+    let snap = bsafe.index.CodeSnapshot.from_facts(head_sha, "", 0, move all_facts)
+    if own_dir != "" { let _ = persist_snapshot(own_dir, snap) }
+    let empty_ov = bsafe.index.WorktreeOverlay.empty(wt_hash, head_sha)
+    let view = try { bsafe.index.merge_snapshot_and_overlay(move snap, move empty_ov)? } catch { _ => fail bgit.bad_args("failed to build index view") }
+    let tree_fp = index_tree_fingerprint(view)
+    LiveIndex { view, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
+}
+
+/// Build an in-memory `bsafe.index.MergedIndexView` for a historical revision (`--ref REV`).
+fn load_revision_index(p: Policy, rev: str) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let r = repository(p)?
+    defer bgit.close(move r)
+    let oid = r.resolve(rev)?
+    let (root, raw_files) = revision_files(p, mut r, oid, Filters {})?
+    let files = [f.clone() for f in raw_files if bsafe.index.is_indexable(f)]
+    let texts: Vec<(str, str)> = []
+    for path in files {
+        let data = tree_text(mut r, root, path) ?? continue
+        texts.push((path.clone(), move data))
+    }
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
+        let part: Vec<bsafe.index.FileFacts> = []
+        for idx in span.0..span.1 {
+            let b: [u8] = texts[idx].1
+            if bsafe.index.extract_file_facts(texts[idx].0, b, b.len(), 0) is .Some(ff) {
+                part.push(move ff)
+            }
+        }
+        move part
+    }
+    let all_facts: Vec<bsafe.index.FileFacts> = []
+    for part in move rounds { all_facts.append_move(move part) }
+    let checked = all_facts.len()
+    let sha = oid.hex()
+    let snap = bsafe.index.CodeSnapshot.from_facts(sha, "", 0, move all_facts)
+    let empty_ov = bsafe.index.WorktreeOverlay.empty(bsafe.index.worktree_hash(p.root), sha)
+    let view = try { bsafe.index.merge_snapshot_and_overlay(move snap, move empty_ov)? } catch { _ => fail bgit.bad_args("failed to build revision index") }
+    let tree_fp = index_tree_fingerprint(view)
+    LiveIndex { view, tree_fp, source: "revision", dirty_files: 0, files_checked: checked }
+}

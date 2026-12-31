@@ -299,7 +299,7 @@ test "a broken cursor exits 2 with a clean stdout" {
                     assert run_counted([op.clone(), "good", "--repo", root.clone(), "--cursor", value.clone()], bytes) == 2
                     assert std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.starts_with("$CURSOR_BAD\nUsage: bcode $op ")
                     assert run_counted([op.clone(), "good", "--repo", root.clone(), "--json", "--cursor", value.clone()], bytes) == 2
-                    assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"bad_args\",\"message\":\"$CURSOR_BAD\"}\n"
+                    assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"bad_args\",\"code\":\"cursor_malformed\",\"message\":\"$CURSOR_BAD\"}\n"
                 }
             }
         }

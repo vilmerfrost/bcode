@@ -252,22 +252,22 @@ fn selection(p: Policy, q: Query, data: str) -> (Vec<(u64, u64)>, str) needs { s
 }
 
 /// Request binding digest for `read` cursors: binds path, rev, line range (`start`/`end`), slices, symbol, section(s) and around window.
-fn read_cursor_req(p: Policy, path: str, q: Query) -> Vec<u8> {
+fn read_cursor_req(p: Policy, path: str, q: Query) -> str {
     let range_s = "${q.start}:${q.end}"
     let around_s = "${q.around_line}:${if q.around is .Some(v) { "$v" } else { "none" }}"
     page_req_sum("read", p.root, [path.clone(), q.rev.clone(), range_s, q.symbol.clone(), q.section.clone(), around_s, q.slices.clone()], [q.sections.clone()], [])
 }
 
-/// Build `next_cursor` for a truncated `read` page, encoding `(slice_index, next_line)` so multi-slice and reverse-order reads never drop slices.
-priv fn read_next_cursor(req: Vec<u8>, base_slice: u64, part: Page) -> str {
+/// Build `next_cursor` for a truncated `read` page, encoding `(slice_index, next_line)` and file digest so stale edits are caught.
+priv fn read_next_cursor(req: str, file_sha: str, base_slice: u64, part: Page) -> str {
     if !part.cut || part.next_line == 0 { return "" }
-    encode_page_cursor(req, PageCursor { offset: base_slice + part.next_slice, aux: part.next_line })
+    encode_page_cursor_tree(req, file_sha, PageCursor { offset: base_slice + part.next_slice, aux: part.next_line })
 }
 
 /// Which text of a failure may be shown: usage errors, and the fixed notices that name no path.
 fn failure_text(code: bgit.Code, message: str) -> str { if code is .BadArgs || code is .Refused && read_notice(message) { message.clone() } else { "" } }
 
-struct Piece { path: str, real: str = "", extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "", req: Vec<u8> = [] }
+struct Piece { path: str, real: str = "", extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "", req: str = "" }
 
 /// Shares of `cap`: small wants are met in full, and the large ones split the rest evenly.
 fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
@@ -337,7 +337,7 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         let part = page(one.want, texts[one.file], budget[i])
         used += part.body.len()
         if part.cut { cut = true }
-        let next = read_next_cursor(one.req, 0, part)
+        let next = read_next_cursor(one.req, digests[one.file], 0, part)
         if q.json { rows.push(page_json_with(one.path, one.extra, part, next)); continue }
         let spans = std.text.join(["${s.0}..${s.1}" for s in part.spans], ",")
         let row = "==> ${one.path}${if spans == "" { "" } else { ":$spans" }} <==\n${part.body}"
@@ -349,12 +349,13 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
     "{\"files\":[${std.text.join(rows, ",")}],\"count\":${pieces.len()},\"returned\":${pieces.len()},\"total\":${pieces.len()},\"errors\":$failed,\"tokens\":$used,\"truncated\":$cut,\"next_cursor\":null}"
 }
 
-/// `read` of one target, with full-file SHA-256 digest and multi-slice-safe opaque cursor continuation.
+/// `read` of one target, with full-file SHA-256 digest and multi-slice-safe opaque `bcur_v1_` cursor continuation.
 fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let path = working_path(p, q.arg, q.rev)?
     let req = read_cursor_req(p, path, q)
-    let pc = decode_page_cursor(q.cursor, req)?
     let data = source(p, path, q.rev, MAX_READ)?
+    let file_sha = sha256_hex(data)
+    let pc = decode_page_cursor_tree(q.cursor, req, file_sha)?
     let request = q.clone()
     let asked = rel_arg(p, q.arg)
     request.arg = path.clone()
@@ -373,7 +374,7 @@ fn single_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs } fail
         request.slices = std.text.join(["${w.0}..${w.1}" for w in want], ",")
     }
     request.arg = move asked
-    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, base_slice, part) }?
+    read_answer_with(request, "${resolved_key(p, q.arg, path)}$extra", data, cap) { part => read_next_cursor(req, file_sha, base_slice, part) }?
 }
 
 test "Markdown headings, anchors, section sizes and code fences" {

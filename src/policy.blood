@@ -6,7 +6,9 @@ struct Policy {
     deny: Vec<str> = [".git", "bcode.toml", ".blood"]
     budget: u64 = 8192
     cache: str = ""
-    /// Where Blood keeps fetched packages. Only `dependency` reads there, one locked package at a time.
+    /// Reusable on-disk `bsafe.index` snapshot/overlay cache directory (live-hash revalidated on every read).
+    index_cache: str = ""
+    /// Where Blood keeps fetched packages. Only `dependency` / `deps-search` reads there, one locked package at a time.
     store: str = ""
 }
 
@@ -242,8 +244,13 @@ fn package_store() -> str needs { std.sys.Env } {
     if home.starts_with("/") { "$home/.cache/blood/v1/pkgs" } else { "" }
 }
 
+fn default_index_cache() -> str needs { std.sys.Env } {
+    let base = std.os.env("XDG_CACHE_HOME") ?? (std.os.env("TMPDIR") ?? "/tmp")
+    if base.starts_with("/") { "$base/bcode-idx-v1" } else { "" }
+}
+
 fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError } {
-    let p = Policy { root: canonical(repo)?, store: package_store() }
+    let p = Policy { root: canonical(repo)?, index_cache: default_index_cache(), store: package_store() }
     let file = if config == "" { "bcode.toml" } else { config }
     let raw = config_text(p.root, file, config == "")?
     let cfg_name = bcode.util.base(file).to_owned()

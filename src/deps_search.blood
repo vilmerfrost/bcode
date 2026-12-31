@@ -1,0 +1,373 @@
+namespace bcode
+
+// F33: Declared package dependency search (`bcode deps-search` / `bcode search --deps` + MCP `code_deps_search`).
+// Searches inside dependencies declared in `package.blood`, `package.json`, `pyproject.toml`, `requirements*.txt`,
+// and local cached Blood / local path deps with clear `dep_name` + `source` attribution.
+// Every package folder gets its own isolated `Policy` with `bsafe.fence` + `bsafe.pinned`: ZERO secret leakage!
+
+priv struct DepTarget {
+    dep_name: str
+    ecosystem: str
+    version: str
+    source: str
+    root: str
+    only: str = ""
+}
+
+priv struct DepHit {
+    dep_name: str
+    ecosystem: str
+    version: str
+    source: str
+    path: str
+    line: u64
+    text: str
+}
+
+/// Extract quoted value after `key:` inside a `Dep { ... }` snippet from `package.blood`.
+priv fn dep_attr(block: str, key: str) -> str {
+    let lead = "$key:"
+    let pos = (block.find(lead) ?? return "") + lead.len()
+    let q1 = block.find_from("\"", pos) ?? return ""
+    let q2 = block.find_from("\"", q1 + 1) ?? return ""
+    block[q1 + 1..q2].clone()
+}
+
+/// Parse PEP 508 requirement name (`requests>=2.31` -> `requests`, `uvicorn[standard]==0.30` -> `uvicorn`).
+priv fn pep508_name(raw: str) -> str {
+    let s = raw.trim()
+    if s == "" || s.starts_with("#") || s.starts_with("-") { return "" }
+    let end: u64 = 0
+    while end < s.len() {
+        let c = s.byte(end)
+        if !(bcode.util.is_word(c) || c == '-' || c == '.') { break }
+        end += 1
+    }
+    let name = s[..end].clone()
+    if package_name(name) { move name } else { "" }
+}
+
+/// Resolve a local path dependency cleanly if it exists as a directory and passes `bsafe.fence`.
+priv fn local_dep_dir(p: Policy, raw_path: str) -> Option<str> needs { std.sys.Fs } {
+    if raw_path == "" || raw_path.contains("\\") || raw_path.starts_with("/") { return .None }
+    let full = "${root_join(p.root)}$raw_path"
+    let real = std.sys.Fs.resolve(full) ?? return .None
+    let st = std.sys.Fs.lstat(real) ?? return .None
+    if !(st.kind is .Dir) { return .None }
+    // Ensure the target directory name itself is not fenced (e.g. `.ssh`, `.git`).
+    let leaf_name = bcode.util.base(real).to_owned()
+    if !bsafe.fence.check_path(fence(p), leaf_name).is_allowed() { return .None }
+    .Some(real)
+}
+
+priv fn push_dep_unique(mut targets: Vec<DepTarget>, mut seen: Set<str>, move item: DepTarget) {
+    let key = "${item.dep_name}\0${item.root}\0${item.only}"
+    if seen.insert(move key) { targets.push(move item) }
+}
+
+/// Slice one balanced `{ ... }` block starting right after `Dep {`.
+priv fn balanced_dep_block(rest: str) -> str {
+    let depth: u64 = 1
+    let in_str = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if in_str {
+            if c == '\\' { i += 2; continue }
+            if c == '"' { in_str = false }
+        } else {
+            if c == '"' { in_str = true }
+            else if c == '{' { depth += 1 }
+            else if c == '}' {
+                depth -= 1
+                if depth == 0 { return rest[..i].clone() }
+            }
+        }
+        i += 1
+    }
+    rest.clone()
+}
+
+/// Discover dependencies declared in `package.blood` (local `.Path` deps + cached `package.lock` Blood deps).
+priv fn collect_blood_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen: Set<str>, mut unresolved: Vec<str>) needs { std.sys.Fs } {
+    let text = working(p, "package.blood") ?? return
+    let parts = text.split("Dep {")
+    for idx in 1..parts.len() {
+        let body = balanced_dep_block(parts[idx])
+        let name = dep_attr(body, "name")
+        if !package_name(name) { continue }
+        let added = false
+        if body.contains(".Path {") {
+            let rel = dep_attr(body, "path")
+            if local_dep_dir(p, rel) is .Some(dir) {
+                push_dep_unique(mut targets, mut seen, DepTarget {
+                    dep_name: name.clone(), ecosystem: "blood", version: "path", source: "package.blood ($rel)", root: dir,
+                })
+                added = true
+            }
+        }
+        let locked: Vec<Package> = []
+        blood_packages(p, name, mut locked)
+        for pkg in move locked {
+            push_dep_unique(mut targets, mut seen, DepTarget {
+                dep_name: name.clone(), ecosystem: "blood", version: pkg.version, source: "package.blood (${pkg.origin})", root: pkg.root, only: pkg.only,
+            })
+            added = true
+        }
+        if !added && !unresolved.contains(name) { unresolved.push(name) }
+    }
+}
+
+/// Discover dependencies declared in `package.json` (`dependencies`, `devDependencies`, `peerDependencies`, `optionalDependencies`).
+priv fn collect_node_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen: Set<str>, mut unresolved: Vec<str>) needs { std.sys.Fs } {
+    let text = working(p, "package.json") ?? return
+    let v = std.json.Value.parse_bytes(text) ?? return
+    for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        let obj = v.get(section) ?? continue
+        if obj is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let name = keys.get(i).clone()
+                if !package_name(name) { continue }
+                let spec = values.get(i).as_str() ?? ""
+                let added = false
+                if spec.starts_with("file:") {
+                    let rel = spec[5..].trim().clone()
+                    if local_dep_dir(p, rel) is .Some(dir) {
+                        push_dep_unique(mut targets, mut seen, DepTarget {
+                            dep_name: name.clone(), ecosystem: "node", version: spec.clone(), source: "package.json ($section)", root: dir,
+                        })
+                        added = true
+                    }
+                }
+                let found: Vec<Package> = []
+                node_packages(p, name, mut found)
+                for pkg in move found {
+                    push_dep_unique(mut targets, mut seen, DepTarget {
+                        dep_name: name.clone(), ecosystem: "node", version: pkg.version, source: "package.json ($section)", root: pkg.root, only: pkg.only,
+                    })
+                    added = true
+                }
+                if !added && !unresolved.contains(name) { unresolved.push(name.clone()) }
+            }
+        }
+    }
+}
+
+/// Discover dependencies declared in `pyproject.toml` (`dependencies = [...]` and `[tool.poetry.dependencies]`).
+priv fn collect_pyproject_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen: Set<str>, mut unresolved: Vec<str>) needs { std.sys.Fs } {
+    let text = working(p, "pyproject.toml") ?? return
+    let names: Vec<str> = []
+    let in_deps_array = false
+    let in_poetry = false
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line == "" || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_deps_array = false
+            in_poetry = line.starts_with("[tool.poetry.dependencies]") || line.starts_with("[tool.poetry.group.")
+            continue
+        }
+        if line.starts_with("dependencies") && line.contains("[") {
+            in_deps_array = true
+        }
+        if in_deps_array {
+            // Pull all double- or single-quoted strings on the line.
+            let i: u64 = 0
+            while i < line.len() {
+                let c = line.byte(i)
+                if c == '"' || c == '\'' {
+                    let q = c
+                    let start = i + 1
+                    i += 1
+                    while i < line.len() && line.byte(i) != q { i += 1 }
+                    if i < line.len() {
+                        let dep = pep508_name(line[start..i].clone())
+                        if dep != "" && !names.contains(dep) { names.push(move dep) }
+                    }
+                }
+                i += 1
+            }
+            if line.contains("]") { in_deps_array = false }
+            continue
+        }
+        if in_poetry {
+            let eq = line.find("=") ?? continue
+            let dep = pep508_name(line[..eq].clone())
+            if dep != "" && dep != "python" && !names.contains(dep) { names.push(move dep) }
+        }
+    }
+    for name in names {
+        let found: Vec<Package> = []
+        python_packages(p, name, mut found)
+        if found.is_empty() {
+            if !unresolved.contains(name) { unresolved.push(name.clone()) }
+            continue
+        }
+        for pkg in move found {
+            push_dep_unique(mut targets, mut seen, DepTarget {
+                dep_name: name.clone(), ecosystem: "python", version: pkg.version, source: "pyproject.toml", root: pkg.root, only: pkg.only,
+            })
+        }
+    }
+}
+
+/// Discover dependencies declared in `requirements*.txt` files at the repository root.
+priv fn collect_requirements_deps(p: Policy, mut targets: Vec<DepTarget>, mut seen: Set<str>, mut unresolved: Vec<str>) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(p.root) ?? return
+    for entry in list {
+        if !(entry.kind is .File) { continue }
+        let fname = entry.name
+        if !(fname.starts_with("requirements") && fname.ends_with(".txt")) { continue }
+        let text = working(p, fname) ?? continue
+        for raw_line in text.lines() {
+            let dep = pep508_name(raw_line)
+            if dep == "" { continue }
+            let found: Vec<Package> = []
+            python_packages(p, dep, mut found)
+            if found.is_empty() {
+                if !unresolved.contains(dep) { unresolved.push(dep) }
+                continue
+            }
+            for pkg in move found {
+                push_dep_unique(mut targets, mut seen, DepTarget {
+                    dep_name: dep.clone(), ecosystem: "python", version: pkg.version, source: fname.clone(), root: pkg.root, only: pkg.only,
+                })
+            }
+        }
+    }
+}
+
+priv fn dep_matches_filter(name: str, filter: Vec<str>) -> bool {
+    if filter.is_empty() { return true }
+    let low = bcode.util.lower(name)
+    for f in filter { if bcode.util.lower(f) == low { return true } }
+    false
+}
+
+/// Search inside one resolved dependency package with its own isolated `Policy` and `bsafe.fence`.
+priv fn search_one_dep(p: Policy, q: Query, finder: Finder, glob: Filters, dep: DepTarget, spent: std.sync.Atomic<u64>, mut files_searched: u64, mut hits: Vec<DepHit>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
+{
+    let own = Policy { root: dep.root.clone(), deny: p.deny.clone(), cache: p.cache.clone() }
+    let raw_paths: Vec<str> = if dep.only != "" {
+        [dep.only.clone()]
+    } else {
+        [f.path.clone() for f in checkout_files(own, glob, Walk { stat: false, ignore: false, nested: false })?]
+    }
+    let files = [path.clone() for path in raw_paths if !path.ends_with(".min.js") && glob.matches(path)]
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let rounds = std.tasks.par_map(make_chunks(files.len(), workers)) { span =>
+        let part: Vec<DepHit> = []
+        let scanned: u64 = 0
+        for idx in span.0..span.1 {
+            let path = files[idx]
+            let data = try { working(own, path)? } catch { bgit.GitError { .. } => continue }
+            scanned += 1
+            let found = find_lines(q, finder, data, 0, REGEX_FUEL, spent)
+            if found.total == 0 { continue }
+            let lines = std.text.lines_views(data)
+            for h in found.hits {
+                if h.line == 0 || h.line > lines.len() { continue }
+                let text = clip(lines[h.line - 1].to_owned(), 400)
+                part.push(DepHit {
+                    dep_name: dep.dep_name.clone(), ecosystem: dep.ecosystem.clone(), version: dep.version.clone(),
+                    source: dep.source.clone(), path: path.clone(), line: h.line, text,
+                })
+                if part.len() >= 512 { break }
+            }
+        }
+        (move part, scanned)
+    }
+    let total_spent = spent.load(.Relaxed)
+    if total_spent > REGEX_FUEL {
+        fail bgit.bad_args("$REGEX_LIMIT_MESSAGE (spent $total_spent/$REGEX_FUEL work units in dependencies)")
+    }
+    for pair in move rounds {
+        let (part, scanned) = move pair
+        files_searched += scanned
+        hits.append_move(move part)
+    }
+}
+
+priv fn order_dep_hits(a: DepHit, b: DepHit) -> std.Ordering {
+    let c = a.dep_name.cmp(b.dep_name)
+    if c != .Equal { return c }
+    let c = a.path.cmp(b.path)
+    if c != .Equal { return c }
+    a.line.cmp(b.line)
+}
+
+/// Package dependency search (`bcode deps-search` / `bcode search --deps` / MCP `code_deps_search`).
+fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let search_q = q.clone()
+    if search_q.patterns.is_empty() && search_q.arg != "" { search_q.patterns.push(search_q.arg.clone()) }
+    if search_q.arg == "" && !search_q.patterns.is_empty() { search_q.arg = search_q.patterns[0].clone() }
+    if search_q.arg == "" { fail bgit.bad_args("missing pattern for bcode deps-search") }
+    let glob = filters(search_q.globs)?
+    let finder = pattern(search_q)?
+
+    let targets: Vec<DepTarget> = []
+    let seen: Set<str> = Set.new()
+    let unresolved: Vec<str> = []
+    collect_blood_deps(p, mut targets, mut seen, mut unresolved)
+    collect_node_deps(p, mut targets, mut seen, mut unresolved)
+    collect_pyproject_deps(p, mut targets, mut seen, mut unresolved)
+    collect_requirements_deps(p, mut targets, mut seen, mut unresolved)
+
+    let filtered: Vec<DepTarget> = [t.clone() for t in targets if dep_matches_filter(t.dep_name, search_q.dep_filter)]
+    let unres_filtered: Vec<str> = [u.clone() for u in unresolved if dep_matches_filter(u, search_q.dep_filter)]
+    filtered.sort_by { a, b =>
+        let c = a.dep_name.cmp(b.dep_name)
+        if c != .Equal { c } else { a.source.cmp(b.source) }
+    }
+
+    let req = page_req_sum(
+        "deps-search", p.root,
+        [search_q.arg.clone()],
+        [search_q.globs.clone(), search_q.patterns.clone(), search_q.dep_filter.clone()],
+        [search_q.regex, search_q.ignore_case]
+    )
+    let pc = decode_page_cursor(search_q.cursor, req)?
+
+    let spent = std.sync.Atomic.new(0u64)
+    let files_searched: u64 = 0
+    let hits: Vec<DepHit> = []
+    let deps_searched: Vec<str> = []
+    for dep in filtered {
+        if !deps_searched.contains(dep.dep_name) { deps_searched.push(dep.dep_name.clone()) }
+        search_one_dep(p, search_q, finder, glob, dep, spent, mut files_searched, mut hits)?
+    }
+    hits.sort_by(order_dep_hits)
+
+    let total = hits.len()
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let more = false
+    let next_idx: u64 = 0
+    let lim = if search_q.limit == 0 { 100u64 } else { search_q.limit }
+    for idx in pc.offset..hits.len() {
+        if rows.len() >= lim { more = true; next_idx = idx; break }
+        let h = hits[idx]
+        let row = if search_q.json {
+            "{\"dep_name\":${quoted(h.dep_name)},\"ecosystem\":${quoted(h.ecosystem)},\"version\":${quoted(h.version)},\"source\":${quoted(h.source)},\"path\":${quoted(h.path)},\"line\":${h.line},\"text\":${quoted(h.text)}}"
+        } else {
+            "[${h.dep_name} (${h.source})] ${h.path}:${h.line}:${h.text}"
+        }
+        let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
+        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        used += row.len() + extra
+        rows.push(move row)
+    }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let mode = if search_q.regex { "regex" } else { "literal" }
+    if !search_q.json {
+        if rows.is_empty() { return "0 matches across ${deps_searched.len()} dependencies ($files_searched files)" }
+        let body = std.text.join(rows, "\n")
+        if more && next_tok != "" {
+            return "$body\n[truncated: ${rows.len()} of $total matches shown. Next page: --cursor $next_tok]"
+        }
+        return body
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"mode\":${quoted(mode)},\"deps_searched\":${std.json.encode(deps_searched)},\"deps_unresolved\":${std.json.encode(unres_filtered)},\"files_searched\":$files_searched,\"tokens\":$used,\"truncated\":$more$next_cur}"
+}

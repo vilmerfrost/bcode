@@ -20,7 +20,7 @@ fn scan_check(root: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { b
     if !result.contains(r#""matches":["src/100","src/101","src/102"],"count":3,"total":270,"total_is_partial":true,"skipped_files":2"#) || !result.contains("\"truncated\":true") { return false }
     q.regex = true
     // The cursor names the kind of pattern, and mode switches honestly from literal to regex.
-    let end = result.find(",\"next_cursor\":\"c1.") ?? return false
+    let end = result.find(",\"next_cursor\":\"bcur_v1_") ?? return false
     let prefix = result[..end].clone().replace("\"mode\":\"literal\"", "\"mode\":\"regex\"")
     if !execute(p, q)?.starts_with(prefix) { return false }
     q.globs = ["/src/**"]

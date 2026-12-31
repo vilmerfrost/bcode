@@ -7,6 +7,16 @@ struct Query {
     globs: Vec<str> = []
     /// Multiple literal or regex patterns for single-pass search (`-e` / `--pattern` / MCP `patterns`).
     patterns: Vec<str> = []
+    /// Search inside declared package dependencies (`bcode deps-search` / `bcode search --deps`).
+    deps: bool = false
+    /// Optional dependency name filter for `deps-search` (`--dep NAME`).
+    dep_filter: Vec<str> = []
+    /// Explicit seeding for `bcode pack` (`--route`, `--symbol`, `--include`/`--must-include`).
+    routes: Vec<str> = []
+    pack_symbols: Vec<str> = []
+    must_include: Vec<str> = []
+    reserve_tests_pct: u64 = 0
+    reserve_docs_pct: u64 = 0
     /// One declaration (`read`, `dependency`) or one Markdown heading (`read`).
     symbol: str = ""
     section: str = ""
@@ -130,11 +140,25 @@ fn Filters.excludes(f: Filters, path: str) -> bool {
 }
 
 /// Whether a folder can hold a match. `filters` pairs every exclusion with its descendants, so an excluded folder
-/// holds none, and neither does a folder beside every scope.
+/// holds none, and neither does a folder beside every scope or outside every rooted include prefix.
 fn Filters.may_hold(f: Filters, dir: str) -> bool {
     if f.excludes(dir) { return false }
-    for scope in f.scopes { if bcode.util.inside(dir, scope) || bcode.util.inside(scope, dir) { return true } }
-    f.scopes.is_empty()
+    if !f.scopes.is_empty() {
+        let in_s = for scope in f.scopes { if bcode.util.inside(dir, scope) || bcode.util.inside(scope, dir) { break true } } else { false }
+        if !in_s { return false }
+    }
+    if !f.include.is_empty() {
+        let dir_slash = "$dir/"
+        let can_match = for g in f.include {
+            let any_seq = for s in g.seqs {
+                if s.prefix == "" { break true }
+                if s.prefix.starts_with(dir_slash) || dir_slash.starts_with(s.prefix) { break true }
+            } else { false }
+            if any_seq { break true }
+        } else { false }
+        if !can_match { return false }
+    }
+    true
 }
 
 fn Filters.matches(f: Filters, path: str) -> bool {
@@ -143,20 +167,31 @@ fn Filters.matches(f: Filters, path: str) -> bool {
     f.include.is_empty()
 }
 
+/// Normalize one glob pattern (`L08`): patterns with `/` match repo-relative paths; bare patterns without `/` match basenames.
+priv fn normalize_one_glob(raw_pat: str) -> str {
+    let pat = raw_pat.clone()
+    let rooted = pat.contains("/")
+    if pat.starts_with("./") { pat = pat[2..].clone() }
+    else if pat.starts_with("/") { pat = pat[1..].clone() }
+    if !rooted { pat = "**/$pat" }
+    if pat.ends_with("/") { pat.push("**") }
+    move pat
+}
+
 fn filters(patterns: Vec<str>) -> Filters fails { bgit.GitError } {
     let f = Filters {}
     for raw in patterns {
         if raw == "" || raw == "!" { fail bgit.bad_args("empty glob") }
         let exclude = raw.starts_with("!")
-        let pat = if exclude { raw[1..].clone() } else { raw.clone() }
-        let rooted = pat.contains("/")
-        if pat.starts_with("./") { pat = pat[2..].clone() }
-        else if pat.starts_with("/") { pat = pat[1..].clone() }
-        if !rooted { pat = "**/$pat" }
-        if pat.ends_with("/") { pat.push("**") }
+        let pat = normalize_one_glob(if exclude { raw[1..].clone() } else { raw.clone() })
         if exclude {
             f.exclude.push(matcher(pat)?)
-            if !pat.ends_with("/**") { f.exclude.push(matcher("$pat/**")?) }
+            if pat.ends_with("/**") && pat.len() > 3 {
+                let stem = pat[..pat.len() - 3].clone()
+                if stem != "*" && stem != "**" { f.exclude.push(matcher(stem)?) }
+            } else if !pat.ends_with("/**") {
+                f.exclude.push(matcher("$pat/**")?)
+            }
         } else { f.include.push(matcher(pat)?) }
     }
     move f

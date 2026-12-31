@@ -174,7 +174,8 @@ fn bad_request(p: Policy, name: str, args: str) -> bool needs { std.sys.Fs, std.
 fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let invalid = [r#"{"path":"missing","ref":7}"#, r#"{"pattern":"a","regex":"true"}"#,
                    r#"{"pattern":"*","root":false}"#, r#"{"path":null}"#,
-                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#, r#"{"package":"a"}"#, r#"{"scope":"bogus"}"#]
+                   r#"{"task":"a","budget":1.5}"#, r#"{"action":"status","staged":1}"#, r#"{"path":"","depth":"2"}"#, r#"{"package":"a"}"#, r#"{"scope":"bogus"}"#,
+                   r#"{"symbol":7}"#, r#"{"pattern":"a","regex":"yes"}"#]
     for i in 0..TOOLS.len() {
         if !bad_request(p, TOOLS[i], invalid[i]) { return false }
         let key = tool_fields(i)[0].clone()

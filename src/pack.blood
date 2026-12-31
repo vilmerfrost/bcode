@@ -1,7 +1,22 @@
 namespace bcode
 
+// F33: Enhanced `pack` with route-, symbol- & mandatory-file seeding, configurable test/doc budget reservation,
+// and V14 opaque `bcur_v1_...` cursor pagination.
+
 /// `part` is the text that a pack shows of the file, cut from the same read that was ranked.
-struct Doc { declared: Vec<bool>, titled: Vec<bool>, phrase: bool, path: str, size: u64, tf: Vec<u64>, part: str, score: f64 = 0.0 }
+struct Doc {
+    declared: Vec<bool>
+    titled: Vec<bool>
+    phrase: bool
+    path: str
+    size: u64
+    tf: Vec<u64>
+    part: str
+    score: f64 = 0.0
+    seed_boost: f64 = 0.0
+    mandatory: bool = false
+}
+
 struct Corpus { phrase: str, terms: Vec<str>, docs: Vec<Doc> = [], df: Vec<u64>, bytes: u64 = 0, count: u64 = 0 }
 
 fn corpus(task: str) -> Corpus {
@@ -42,8 +57,23 @@ fn has_part(file: str, term: str) -> bool {
     false
 }
 
+priv fn is_pack_test(path: str) -> bool {
+    if bsafe.index.is_test_path(path) { return true }
+    let lp = bcode.util.lower(path)
+    lp.starts_with("test") || lp.contains("/test") || lp.contains("_test.") || lp.contains("_tests.") || lp.contains(".test.") || lp.contains(".spec.")
+}
+
+priv fn is_pack_doc(path: str) -> bool {
+    if is_markdown(path) { return true }
+    let lp = bcode.util.lower(path)
+    if lp.starts_with("docs/") || lp.contains("/docs/") { return true }
+    let ext = bcode.util.ext(lp)
+    ext == ".rst" || ext == ".adoc" || lp == "readme" || lp.ends_with("/readme") || ext == ".txt" && (lp.contains("readme") || lp.contains("doc") || lp.contains("guide"))
+}
+
 /// Weigh one file against the task. It only reads the corpus, so workers can share it.
 fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> needs { std.sys.Fs } {
+    if c.terms.is_empty() { return .None }
     let s = bcode.util.lower(data)
     let tf = Vec.with_capacity<u64>(c.terms.len())
     let lower_path = bcode.util.lower(path)
@@ -63,7 +93,7 @@ fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> ne
     }
     if !found { return .None }
     // A phrase can only stand where a term stands.
-    let phrase = if first < s.len() { s.find(c.phrase) ?? s.len() } else { s.len() }
+    let phrase = if first < s.len() && !c.phrase.is_empty() { s.find(c.phrase) ?? s.len() } else { s.len() }
     if phrase < s.len() { first = phrase }
     let line = 1 + (if first < s.len() { std.bytes.count_byte(s[..first], '\n') } else { 0 })
     let declared = Vec.filled(c.terms.len(), false)
@@ -89,12 +119,12 @@ fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
 /// The declaration that the terms name best, else the lines from the first hit on.
 fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> str {
     let lines = std.text.lines_views(data)
-    let start = line
+    let start = if line == 0 { 1u64 } else { line }
     let end = start + 12
     let best: u64 = 0
     for s in syms {
         if s.start == 0 || s.start > s.end || s.end > lines.len() { continue }
-        let score: u64 = if s.start <= line && line <= s.end { 1 } else { 0 }
+        let score: u64 = if s.start <= start && start <= s.end { 1 } else { 0 }
         let name = bcode.util.lower(s.name)
         for term in terms {
             if name == term { score += 5 }
@@ -113,32 +143,325 @@ fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, dat
     move out
 }
 
-fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs } fails { bgit.GitError } {
-    let req = page_req_sum("pack", p.root, [q.arg.clone(), q.rev.clone()], [q.globs.clone(), scopes.clone()], [])
-    let pc = decode_page_cursor(q.cursor, req)?
+/// Parse `"POST /api/orders"` or `"/api/orders"` into `(lower_method, route_path, resource_stem)`.
+priv fn parse_route_spec(spec: str) -> (str, str, str) {
+    let tr = spec.trim().clone()
+    let sp = tr.find(" ") ?? tr.len()
+    let method: str = ""
+    let rpath: str = tr.clone()
+    if sp < tr.len() {
+        let m = bcode.util.lower(tr[..sp].clone())
+        if m == "get" || m == "post" || m == "put" || m == "patch" || m == "delete" || m == "head" || m == "options" {
+            method = move m
+            rpath = tr[sp + 1..].trim().clone()
+        }
+    }
+    let stem: str = ""
+    for seg in rpath.split("/") {
+        let low = bcode.util.lower(seg.trim())
+        if low == "" || low == "api" || low == "v1" || low == "v2" || low == "v3" || low.starts_with(":") || low.starts_with("{") { continue }
+        stem = if low.ends_with("s") && low.len() > 3 { low[..low.len() - 1].clone() } else { move low }
+    }
+    (move method, move rpath, move stem)
+}
+
+priv fn add_boost(mut boosts: Map<str, f64>, mut focus: Map<str, u64>, path: str, delta: f64, line: u64) {
+    let prev = boosts.get(path) ?? 0.0
+    boosts.insert(path.clone(), prev + delta)
+    if line > 0 && !focus.contains(path) { focus.insert(path.clone(), line) }
+}
+
+priv fn is_schema_like_path(path: str, stem: str) -> bool {
+    let lp = bcode.util.lower(path)
+    let schema_word = lp.contains("schema") || lp.contains("dto") || lp.contains("model") || lp.contains("types") || lp.contains("contract") || lp.contains("payload")
+    schema_word && (stem == "" || lp.contains(stem))
+}
+
+/// Seed `pack` from `--route`, `--symbol`, and `--include`/`--must-include` via `bsafe.index`.
+priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap: u64) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
+{
+    let seeded_by: Vec<str> = []
+    let mandatory_order: Vec<str> = []
+    let mandatory_set: Set<str> = Set.new()
+    let boosts: Map<str, f64> = Map.new()
+    let focus: Map<str, u64> = Map.new()
+    let seed_terms: Vec<str> = [t.clone() for t in c.terms]
+
+    // 1. Validate & load mandatory files FIRST (strictly fenced).
+    for raw in q.must_include {
+        let rel = working_path(p, raw, q.rev)?
+        if !mandatory_set.insert(rel.clone()) { continue }
+        let _ = source(p, rel, q.rev, MAX_FILE)?
+        mandatory_order.push(rel.clone())
+        seeded_by.push("must_include:$rel")
+    }
+
+    // 2. Index-powered seeding for `--symbol` and `--route`.
+    if !q.pack_symbols.is_empty() || !q.routes.is_empty() {
+        let live = if q.rev == "" { load_live_index(p)? } else { load_revision_index(p, q.rev)? }
+        for sym in q.pack_symbols {
+            let clean = sym.trim().clone()
+            if clean == "" { continue }
+            seeded_by.push("symbol:$clean")
+            let low_sym = bcode.util.lower(clean)
+            if !seed_terms.contains(low_sym) { seed_terms.push(move low_sym) }
+            for s in live.view.find_symbols(clean) {
+                if s.name != clean && s.qualified_name != clean && !s.qualified_name.ends_with(".$clean") { continue }
+                if !glob.matches(s.file_path) { continue }
+                add_boost(mut boosts, mut focus, s.file_path, 120.0, s.start_line)
+                for imp in live.view.find_importers(s.file_path) {
+                    if glob.matches(imp.file_path) { add_boost(mut boosts, mut focus, imp.file_path, 35.0, imp.line) }
+                }
+            }
+            for e in live.view.find_callers(clean) {
+                if glob.matches(e.file_path) { add_boost(mut boosts, mut focus, e.file_path, 65.0, e.line) }
+            }
+        }
+        for spec in q.routes {
+            let clean = spec.trim().clone()
+            if clean == "" { continue }
+            seeded_by.push("route:$clean")
+            let (_, rpath, stem) = parse_route_spec(clean)
+            let low_route = bcode.util.lower(rpath)
+            if stem != "" && !seed_terms.contains(stem) { seed_terms.push(stem.clone()) }
+            let handlers: Vec<(str, u64)> = []
+            let seen_h: Set<str> = Set.new()
+            for s in live.view.symbols() {
+                if s.kind != .Route || !glob.matches(s.file_path) { continue }
+                if bcode.util.lower(s.name).contains(low_route) || bcode.util.lower(s.signature).contains(low_route) {
+                    if seen_h.insert(s.file_path.clone()) { handlers.push((s.file_path.clone(), s.start_line)) }
+                }
+            }
+            for e in live.view.calls() {
+                if e.edge_kind != .Route || !glob.matches(e.file_path) { continue }
+                if bcode.util.lower(e.callee_name).contains(low_route) {
+                    if seen_h.insert(e.file_path.clone()) { handlers.push((e.file_path.clone(), e.line)) }
+                }
+            }
+            // Fallback text check for route literals in frameworks whose decorators aren't emitted as `.Route`.
+            for f in live.view.files() {
+                if seen_h.contains(f.rel_path) || !glob.matches(f.rel_path) { continue }
+                let txt = source(p, f.rel_path, q.rev, MAX_FILE) ?? continue
+                let pos = bcode.util.lower(txt).find(low_route) ?? continue
+                let ln = 1 + std.bytes.count_byte(txt[..pos], '\n')
+                let _ = seen_h.insert(f.rel_path.clone())
+                handlers.push((f.rel_path.clone(), ln))
+            }
+            for h in handlers {
+                add_boost(mut boosts, mut focus, h.0, 140.0, h.1)
+                for hs in live.view.file_symbols(h.0) {
+                    if hs.start_line <= h.1 && h.1 <= hs.end_line || hs.start_line == h.1 || hs.start_line == h.1 + 1 {
+                        for ce in live.view.find_callers(hs.name) {
+                            if ce.file_path != h.0 && glob.matches(ce.file_path) {
+                                add_boost(mut boosts, mut focus, ce.file_path, 65.0, ce.line)
+                            }
+                        }
+                    }
+                }
+                for imp in live.view.find_importers(h.0) {
+                    if glob.matches(imp.file_path) { add_boost(mut boosts, mut focus, imp.file_path, 45.0, imp.line) }
+                }
+                // Boost files imported by the route handler (schemas, DTOs, services).
+                for imp in live.view.imports() {
+                    if imp.file_path != h.0 { continue }
+                    let target_low = bcode.util.lower(imp.target)
+                    for f in live.view.files() {
+                        if f.rel_path == h.0 || !glob.matches(f.rel_path) { continue }
+                        let fp_low = bcode.util.lower(f.rel_path)
+                        if fp_low.contains(target_low) || is_schema_like_path(f.rel_path, stem) {
+                            add_boost(mut boosts, mut focus, f.rel_path, 55.0, 1)
+                        }
+                    }
+                }
+            }
+            if stem != "" {
+                for f in live.view.files() {
+                    if glob.matches(f.rel_path) && is_schema_like_path(f.rel_path, stem) {
+                        add_boost(mut boosts, mut focus, f.rel_path, 50.0, 1)
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply boosts & materialize mandatory / seeded docs not yet present in `c.docs`.
+    let present: Map<str, u64> = Map.new()
+    for i in 0..c.docs.len() { present.insert(c.docs[i].path.clone(), i) }
+
+    for mpath in mandatory_order {
+        if present.get_view_str(mpath) is .Some(idx) {
+            c.docs[idx].mandatory = true
+            c.docs[idx].seed_boost += 10000.0
+        } else {
+            let data = source(p, mpath, q.rev, MAX_FILE)?
+            let syms = symbols(p, language_of(mpath, data), data)
+            let fl = focus.get(mpath) ?? 1u64
+            let part = excerpt(mpath, fl, syms, seed_terms, data, cap)
+            let n = c.terms.len()
+            present.insert(mpath.clone(), c.docs.len())
+            c.docs.push(Doc {
+                declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
+                path: mpath.clone(), size: data.len(), tf: Vec.filled(n, 0u64), part,
+                seed_boost: 10000.0, mandatory: true,
+            })
+        }
+    }
+
+    for k in boosts.keys_view() {
+        let boost = boosts.get(k) ?? 0.0
+        let fl = focus.get(k) ?? 1u64
+        if present.get_view_str(k) is .Some(idx) {
+            c.docs[idx].seed_boost += boost
+        } else if (try source(p, k, q.rev, MAX_FILE)) is .Ok(data) {
+            let syms = symbols(p, language_of(k, data), data)
+            let part = excerpt(k, fl, syms, seed_terms, data, cap)
+            let n = c.terms.len()
+            present.insert(k.clone(), c.docs.len())
+            c.docs.push(Doc {
+                declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
+                path: k.clone(), size: data.len(), tf: Vec.filled(n, 0u64), part,
+                seed_boost: boost,
+            })
+        }
+    }
+
+    (move seeded_by, move mandatory_order)
+}
+
+/// Arrange ranked docs so mandatory files come first, followed by budget-reserved source/test/doc slices
+/// when `--reserve-tests-pct` or `--reserve-docs-pct` is set, then remaining docs for spillover / next pages.
+priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: u64, test_pct: u64, doc_pct: u64) -> Vec<Doc> {
+    let mand_map: Map<str, u64> = Map.new()
+    for i in 0..mandatory_order.len() { mand_map.insert(mandatory_order[i].clone(), i) }
+
+    let mand: Vec<Doc> = []
+    let tests: Vec<Doc> = []
+    let ddocs: Vec<Doc> = []
+    let srcs: Vec<Doc> = []
+    for d in docs {
+        if d.mandatory { mand.push(d.clone()) }
+        else if is_pack_test(d.path) { tests.push(d.clone()) }
+        else if is_pack_doc(d.path) { ddocs.push(d.clone()) }
+        else { srcs.push(d.clone()) }
+    }
+    mand.sort_by { a, b => (mand_map.get(a.path) ?? 0).cmp(mand_map.get(b.path) ?? 0) }
+    if test_pct == 0 && doc_pct == 0 {
+        let out: Vec<Doc> = []
+        for d in move mand { out.push(move d) }
+        for d in docs { if !d.mandatory { out.push(d.clone()) } }
+        return move out
+    }
+
+    let mand_bytes: u64 = 0
+    for d in mand { mand_bytes += d.part.len() }
+    let avail = if cap > mand_bytes { cap - mand_bytes } else { 0u64 }
+    let want_test = std.num.min((cap * test_pct) / 100, avail)
+    let want_doc = std.num.min((cap * doc_pct) / 100, if avail > want_test { avail - want_test } else { 0u64 })
+    let test_cap = if tests.is_empty() { 0u64 } else { want_test }
+    let doc_cap = if ddocs.is_empty() { 0u64 } else { want_doc }
+    let src_cap = if avail > test_cap + doc_cap { avail - test_cap - doc_cap } else { 0u64 }
+
+    let out: Vec<Doc> = []
+    let leftovers: Vec<Doc> = []
+    for d in move mand { out.push(move d) }
+
+    let used_s: u64 = 0
+    for d in move srcs {
+        if src_cap > 0 && used_s < src_cap {
+            let room = src_cap - used_s
+            let item = d.clone()
+            if item.part.len() > room && (test_cap > 0 || doc_cap > 0) {
+                item.part = clip(item.part, room)
+            }
+            used_s += item.part.len()
+            out.push(move item)
+        } else { leftovers.push(move d) }
+    }
+    let used_t: u64 = 0
+    for d in move tests {
+        if test_cap > 0 && used_t < test_cap {
+            let room = test_cap - used_t
+            let item = d.clone()
+            if item.part.len() > room && doc_cap > 0 { item.part = clip(item.part, room) }
+            used_t += item.part.len()
+            out.push(move item)
+        } else { leftovers.push(move d) }
+    }
+    let used_d: u64 = 0
+    for d in move ddocs {
+        if doc_cap > 0 && used_d < doc_cap {
+            let room = doc_cap - used_d
+            let item = d.clone()
+            if item.part.len() > room { item.part = clip(item.part, room) }
+            used_d += item.part.len()
+            out.push(move item)
+        } else { leftovers.push(move d) }
+    }
+    leftovers.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.path.cmp(b.path) } }
+    for d in move leftovers { out.push(move d) }
+    move out
+}
+
+priv fn pack_tree_fp(docs: [Doc]) -> str {
+    let raw = std.bytes.Bytes.new()
+    for d in docs {
+        raw.push_str(d.path)
+        raw.push_byte(0)
+        raw.push_u64_le(d.size)
+        raw.push_byte('\n')
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(raw))
+    bsafe.handle.tree_fingerprint(["pack", hex])
+}
+
+fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, partial: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    if q.reserve_tests_pct > 100 || q.reserve_docs_pct > 100 || q.reserve_tests_pct + q.reserve_docs_pct > 100 {
+        fail bgit.bad_args("reserve percentages must be 0..100 and sum to at most 100")
+    }
+    let glob = filters(q.globs)?
+    glob.scopes = scopes.clone()
+    let (seeded_by, mandatory_order) = apply_pack_seeds(p, q, glob, mut c, cap)?
     let recent = activity(p, q.rev) ?? Map.new()
     rank(mut c, recent)
-    let total = c.docs.len()
+    let ordered = order_with_reservations(c.docs, mandatory_order, cap, q.reserve_tests_pct, q.reserve_docs_pct)
+    let tree_fp = pack_tree_fp(ordered)
+    let req = page_req_sum(
+        "pack", p.root,
+        [q.arg.clone(), q.rev.clone(), "${q.reserve_tests_pct}", "${q.reserve_docs_pct}"],
+        [q.globs.clone(), scopes.clone(), q.routes.clone(), q.pack_symbols.clone(), q.must_include.clone()],
+        []
+    )
+    let pc = decode_page_cursor_tree(q.cursor, req, tree_fp)?
+    let total = ordered.len()
     let body: str = ""
     let cut = partial
     let count: u64 = 0
     let next_idx: u64 = 0
     let more = false
-    for idx in pc.offset..c.docs.len() {
-        let d = c.docs[idx]
+    let mandatory_included: Vec<str> = []
+    let test_budget_used: u64 = 0
+    let doc_budget_used: u64 = 0
+    for idx in pc.offset..ordered.len() {
+        let d = ordered[idx]
         if body.len() >= cap { cut = true; more = true; next_idx = idx; break }
         if d.part.len() > cap - body.len() {
             cut = true
             if count > 0 { more = true; next_idx = idx; break }
         }
-        body.push(clip(d.part, cap - body.len()))
+        let piece = clip(d.part, cap - body.len())
+        let plen = piece.len()
+        body.push(piece)
         count += 1
-        if idx + 1 < c.docs.len() && body.len() >= cap { cut = true; more = true; next_idx = idx + 1; break }
+        if d.mandatory { mandatory_included.push(d.path.clone()) }
+        if is_pack_test(d.path) { test_budget_used += plen }
+        if is_pack_doc(d.path) { doc_budget_used += plen }
+        if idx + 1 < ordered.len() && body.len() >= cap { cut = true; more = true; next_idx = idx + 1; break }
     }
-    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let next_tok = if more && next_idx > pc.offset { encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx }) } else { "" }
     if !q.json { return body }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"content\":${quoted(body)},\"count\":$count,\"returned\":$count,\"total\":$total,\"tokens\":${body.len()},\"budget\":$cap,\"truncated\":$cut$next_cur}"
+    "{\"content\":${quoted(body)},\"count\":$count,\"returned\":$count,\"total\":$total,\"tokens\":${body.len()},\"budget\":$cap,\"seeded_by\":${std.json.encode(seeded_by)},\"mandatory_included\":${std.json.encode(mandatory_included)},\"test_budget_used\":$test_budget_used,\"doc_budget_used\":$doc_budget_used,\"truncated\":$cut$next_cur}"
 }
 
 fn rank(mut c: Corpus, recent: Map<str, u64>) {
@@ -157,8 +480,7 @@ fn rank(mut c: Corpus, recent: Map<str, u64>) {
             score += weight[i] * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * doc.size.to_f64() / avg))
         }
         if doc.phrase { score += 3.0 }
-        let path = bcode.util.lower(doc.path)
-        let test_file = path.starts_with("test") || path.contains("/test") || path.contains("_test.") || path.contains("_tests.") || path.contains(".test.") || path.contains(".spec.")
+        let test_file = is_pack_test(doc.path)
         let recency = std.num.min(recent.get(doc.path) ?? 0, 10u64)
         doc.score = score * (1.0 + 0.06 * recency.to_f64())
         // A rare task word says more than a common one. A helper that happens to
@@ -171,8 +493,8 @@ fn rank(mut c: Corpus, recent: Map<str, u64>) {
             if doc.declared[i] { named = std.num.max(named, reward * weight[i] / top) }
             if doc.titled[i] { titled += 6.0 * weight[i] / top }
         }
-        doc.score += named + titled
-        if test_file { doc.score *= 0.7 }
+        doc.score += named + titled + doc.seed_boost
+        if test_file && doc.seed_boost == 0.0 { doc.score *= 0.7 }
     }
     c.docs.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.path.cmp(b.path) } }
 }

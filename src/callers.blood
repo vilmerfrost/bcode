@@ -1,0 +1,189 @@
+namespace bcode
+
+// F33 + V06: Context-rich `callers` (CLI `bcode callers <symbol>` and MCP `code_callers`).
+// Powered by `bsafe.index` shared snapshot + live content-hash-verified dirty overlay,
+// returning surrounding code snippet lines (`context_lines`), enclosing caller symbol,
+// file:line, edge kind, and opaque `V14` `bcur_v1_...` cursor pagination.
+
+const DEFAULT_CALLER_CONTEXT: u64 = 2
+
+priv fn edge_kind_label(k: bsafe.index.EdgeKind) -> str {
+    match k {
+        .Direct => "direct",
+        .Method => "method",
+        .StringDispatch => "string_dispatch",
+        .Route => "route",
+        .Sql => "sql",
+        .Queue => "queue",
+    }
+}
+
+priv fn sym_kind_label(k: bsafe.index.SymbolKind) -> str {
+    match k {
+        .Fn => "function",
+        .Method => "method",
+        .Class => "class",
+        .Struct => "struct",
+        .Enum => "enum",
+        .Trait => "trait",
+        .Const => "const",
+        .Test => "test",
+        .Route => "route",
+        .Table => "table",
+        .Heading => "heading",
+        .Other => "other",
+    }
+}
+
+priv struct CallerHit {
+    path: str
+    line: u64
+    caller: str
+    callee: str
+    edge_kind: str
+}
+
+priv struct DefHit {
+    path: str
+    name: str
+    qualified_name: str
+    kind: str
+    start_line: u64
+    end_line: u64
+}
+
+priv fn order_caller_hits(a: CallerHit, b: CallerHit) -> std.Ordering {
+    let c = a.path.cmp(b.path)
+    if c != .Equal { return c }
+    let c = a.line.cmp(b.line)
+    if c != .Equal { return c }
+    let c = a.callee.cmp(b.callee)
+    if c != .Equal { return c }
+    let c = a.caller.cmp(b.caller)
+    if c != .Equal { return c }
+    a.edge_kind.cmp(b.edge_kind)
+}
+
+/// Extract the matched line and `context_lines` surrounding lines around 1-based `line_no`.
+priv fn snippet_for(data: str, line_no: u64, ctx: u64) -> (str, Vec<(u64, str)>) {
+    let lines = std.text.lines_views(data)
+    if lines.is_empty() || line_no == 0 || line_no > lines.len() { return ("", []) }
+    let matched = clip(lines[line_no - 1].to_owned(), 512)
+    let lo = if line_no > ctx { line_no - ctx } else { 1u64 }
+    let hi = std.num.min(lines.len(), line_no + ctx)
+    let snippet: Vec<(u64, str)> = []
+    for ln in lo..=hi {
+        snippet.push((ln, clip(lines[ln - 1].to_owned(), 512)))
+    }
+    (move matched, move snippet)
+}
+
+priv fn format_caller_json(h: CallerHit, matched: str, snippet: Vec<(u64, str)>) -> str {
+    let ctx_rows: Vec<str> = []
+    for pair in snippet {
+        ctx_rows.push("{\"line\":${pair.0},\"text\":${quoted(pair.1)}}")
+    }
+    "{\"path\":${quoted(h.path)},\"line\":${h.line},\"caller\":${quoted(h.caller)},\"callee\":${quoted(h.callee)},\"edge_kind\":${quoted(h.edge_kind)},\"text\":${quoted(matched)},\"context\":[${std.text.join(ctx_rows, ",")}]}"
+}
+
+priv fn format_caller_text(h: CallerHit, matched: str, snippet: Vec<(u64, str)>) -> str {
+    let caller_lbl = if h.caller == "" { "<top-level>" } else { h.caller.clone() }
+    let out = "${h.path}:${h.line} [${h.edge_kind}] in $caller_lbl -> ${h.callee}\n"
+    if snippet.is_empty() {
+        if matched != "" { out.push("  ${h.line}: $matched\n") }
+        return move out
+    }
+    for pair in snippet {
+        let mark = if pair.0 == h.line { ">" } else { " " }
+        out.push(" $mark ${pair.0}: ${pair.1}\n")
+    }
+    move out
+}
+
+fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let sym = q.arg.trim().clone()
+    if sym == "" { fail bgit.bad_args("missing symbol for bcode callers") }
+    let ctx_lines = q.around ?? DEFAULT_CALLER_CONTEXT
+    let glob = filters(q.globs)?
+    glob.scopes = scan_scopes(p, q.paths, q.rev)?
+
+    let live = if q.rev == "" { load_live_index(p)? } else { load_revision_index(p, q.rev)? }
+    let req = page_req_sum("callers", p.root, [sym.clone(), q.rev.clone(), "$ctx_lines"], [q.globs.clone(), glob.scopes.clone()], [])
+    let pc = decode_page_cursor_tree(q.cursor, req, live.tree_fp)?
+
+    // Collect matching definitions for reference context.
+    let defs: Vec<DefHit> = []
+    for s in live.view.find_symbols(sym) {
+        if s.name != sym && s.qualified_name != sym && !s.qualified_name.ends_with(".$sym") { continue }
+        if !glob.matches(s.file_path) { continue }
+        defs.push(DefHit {
+            path: s.file_path.clone(),
+            name: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: sym_kind_label(s.kind),
+            start_line: s.start_line,
+            end_line: s.end_line,
+        })
+        if defs.len() >= 16 { break }
+    }
+
+    // Collect callers from `bsafe.index` (deduplicated & deterministically sorted).
+    let hits: Vec<CallerHit> = []
+    for e in live.view.find_callers(sym) {
+        if !glob.matches(e.file_path) { continue }
+        hits.push(CallerHit {
+            path: e.file_path.clone(),
+            line: e.line,
+            caller: e.caller_sym.clone(),
+            callee: e.callee_name.clone(),
+            edge_kind: edge_kind_label(e.edge_kind),
+        })
+    }
+    hits.sort_by(order_caller_hits)
+
+    let total = hits.len()
+    let file_cache: Map<str, str> = Map.new()
+    let rows: Vec<str> = []
+    let used: u64 = 0
+    let more = false
+    let next_idx: u64 = 0
+    let lim = if q.limit == 0 { 100u64 } else { q.limit }
+
+    for idx in pc.offset..hits.len() {
+        if rows.len() >= lim { more = true; next_idx = idx; break }
+        let h = hits[idx]
+        let data = if file_cache.get_view_str(h.path) is .Some(cached) {
+            cached.to_owned()
+        } else {
+            let loaded = source(p, h.path, q.rev, MAX_FILE) ?? ""
+            file_cache.insert(h.path.clone(), loaded.clone())
+            loaded
+        }
+        let (matched, snippet) = snippet_for(data, h.line, ctx_lines)
+        let row = if q.json { format_caller_json(h, matched, snippet) } else { format_caller_text(h, matched, snippet) }
+        let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
+        if !rows.is_empty() && used + row.len() + extra > cap { more = true; next_idx = idx; break }
+        used += row.len() + extra
+        rows.push(move row)
+    }
+
+    let next_tok = if more && next_idx > pc.offset {
+        encode_page_cursor_tree(req, live.tree_fp, PageCursor { offset: next_idx })
+    } else { "" }
+
+    if !q.json {
+        if rows.is_empty() { return "0 callers of $sym (checked ${live.files_checked} files, ${live.source})\n" }
+        let body = std.text.join(rows, "\n")
+        if more && next_tok != "" {
+            return "${body}[truncated: ${rows.len()} of $total callers shown. Next page: --cursor $next_tok]\n"
+        }
+        return body
+    }
+
+    let def_rows: Vec<str> = []
+    for d in defs {
+        def_rows.push("{\"path\":${quoted(d.path)},\"name\":${quoted(d.name)},\"qualified_name\":${quoted(d.qualified_name)},\"kind\":${quoted(d.kind)},\"start_line\":${d.start_line},\"end_line\":${d.end_line}}")
+    }
+    let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
+    "{\"symbol\":${quoted(sym)},\"callers\":[${std.text.join(rows, ",")}],\"definitions\":[${std.text.join(def_rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"context_lines\":$ctx_lines,\"index_source\":${quoted(live.source)},\"dirty_files\":${live.dirty_files},\"files_checked\":${live.files_checked},\"tokens\":$used,\"truncated\":$more$next_cur}"
+}
