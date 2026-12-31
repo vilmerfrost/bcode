@@ -3,10 +3,19 @@ namespace bcode
 // V06: Shared `bsafe.index` snapshot + live content-hash-verified dirty overlay.
 // Reads a shared commit snapshot when present (`.git/bindex` or bcode index cache), verifies EVERY live file's
 // SHA-256 content hash in parallel through `bsafe.pinned`, overlays added/modified/deleted files via `WorktreeOverlay`,
-// and falls back seamlessly to parallel on-the-fly extraction when no snapshot exists.
+// and falls back seamlessly to bounded parallel pre-filtered extraction when no snapshot exists or queries are scoped.
 
 struct LiveIndex {
     view: bsafe.index.MergedIndexView
+    tree_fp: str
+    source: str
+    dirty_files: u64
+    files_checked: u64
+}
+
+struct CallersScan {
+    defs: Vec<bsafe.index.SymbolEntry>
+    calls: Vec<bsafe.index.CallEdge>
     tree_fp: str
     source: str
     dirty_files: u64
@@ -20,6 +29,18 @@ priv struct CheckedFile {
     modified: bool = false
     facts: Option<bsafe.index.FileFacts> = .None
 }
+
+priv struct ScannedCallerFile {
+    rel_path: str
+    live_hash: str
+    added: bool = false
+    modified: bool = false
+    defs: Vec<bsafe.index.SymbolEntry> = []
+    calls: Vec<bsafe.index.CallEdge> = []
+}
+
+const INDEX_BATCH: u64 = 256
+const SNAPSHOT_PERSIST_MAX: u64 = 256
 
 /// Current HEAD commit SHA (or `"worktree"` when not a Git repository or unborn HEAD).
 priv fn head_commit_sha(p: Policy) -> (str, str) needs { std.sys.Fs } {
@@ -58,6 +79,19 @@ priv fn index_tree_fingerprint(view: bsafe.index.MergedIndexView) -> str {
     bsafe.handle.tree_fingerprint(["bindex", hex])
 }
 
+/// Identical tree fingerprint format over sorted `(rel_path, content_hash)` pairs.
+priv fn tree_fingerprint_hashes(pairs: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    for pair in pairs {
+        out.push_str(pair.0)
+        out.push_byte(0)
+        out.push_str(pair.1)
+        out.push_byte('\n')
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(out))
+    bsafe.handle.tree_fingerprint(["bindex", hex])
+}
+
 /// Best-effort atomic snapshot write (read-only cache directories must never break a read query).
 priv fn persist_snapshot(dir: str, snap: bsafe.index.CodeSnapshot) -> bool needs { std.sys.Fs } {
     (try bsafe.index.write_snapshot(dir, snap)).is_ok()
@@ -74,6 +108,461 @@ priv fn read_index_bytes(fp: bsafe.fence.FencePolicy, root: str, rel: str) -> Op
         if f.rel == rel { return .Some(f.bytes) }
     }
     .None
+}
+
+/// Whether `rel` is both fence-allowed and a supported code language for `bsafe.index`.
+priv fn is_index_source(rel: str) -> bool {
+    bsafe.index.is_indexable(rel) && bsafe.index.language_of(rel) != .Other
+}
+
+priv fn is_js_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128
+}
+
+priv fn is_js_loop_keyword(w: [u8]) -> bool {
+    std.bytes.eq(w, "import") || std.bytes.eq(w, "export") ||
+    std.bytes.eq(w, "class") || std.bytes.eq(w, "interface") || std.bytes.eq(w, "enum") ||
+    std.bytes.eq(w, "const") || std.bytes.eq(w, "let") || std.bytes.eq(w, "var")
+}
+
+/// Advance through a template-literal body starting at `pos` until `` ` `` or `${`.
+priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces: u64) -> u64 {
+    let i = pos
+    while i < src.len() {
+        let c = src[i]
+        if c == '\\' { i += 2; continue }
+        if c == '`' { return i + 1 }
+        if c == '$' && i + 1 < src.len() && src[i + 1] == '{' {
+            tpl_braces.push(braces)
+            braces = 0
+            return i + 2
+        }
+        i += 1
+    }
+    src.len()
+}
+
+/// Insert a same-line `;` before any closing bracket that closes a scope containing an unterminated
+/// `import`/`export`/`class`/`interface`/`enum`/`const`/`let`/`var` keyword. This guards against
+/// backward-jump bracket loops in `bsafe.index` JS/TS parsing without altering any line number.
+priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
+    let risky: Vec<bool> = []
+    let inserts: Vec<u64> = []
+    let tpl_braces: Vec<u64> = []
+    let braces: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == '/' && i + 1 < src.len() {
+            if src[i + 1] == '/' { i = std.bytes.find_byte(src, i + 2, src.len(), '\n'); continue }
+            if src[i + 1] == '*' {
+                let end = std.bytes.find(src, i + 2, src.len(), "*/")
+                i = std.num.min(end + 2, src.len())
+                continue
+            }
+        }
+        if b == '\'' || b == '"' {
+            let q = b
+            i += 1
+            while i < src.len() && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            if i < src.len() && src[i] == q { i += 1 }
+            continue
+        }
+        if b == '`' { i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces); continue }
+        if b == '}' && braces == 0 && !tpl_braces.is_empty() {
+            braces = tpl_braces.pop() ?? 0
+            i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
+            continue
+        }
+        if is_js_ident_byte(b) {
+            let start = i
+            while i < src.len() && is_js_ident_byte(src[i]) { i += 1 }
+            if !risky.is_empty() && is_js_loop_keyword(src[start..i]) { risky[risky.len() - 1] = true }
+            continue
+        }
+        if b == ';' {
+            if !risky.is_empty() { risky[risky.len() - 1] = false }
+            i += 1
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            if b == '{' { braces += 1 }
+            risky.push(false)
+            i += 1
+            continue
+        }
+        if b == ')' || b == ']' || b == '}' {
+            if b == '}' && braces > 0 { braces -= 1 }
+            if (risky.pop() ?? false) { inserts.push(i) }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if inserts.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(src.len() + inserts.len())
+    let prev: u64 = 0
+    for pos in inserts {
+        for k in prev..pos { out.push(src[k]) }
+        out.push(';')
+        prev = pos
+    }
+    for k in prev..src.len() { out.push(src[k]) }
+    .Some(move out)
+}
+
+priv fn sanitize_js_for_index(raw: [u8], is_vue: bool) -> Option<Vec<u8>> {
+    if !is_vue { return sanitize_js_slice(raw) }
+    let out: Vec<u8> = []
+    let changed = false
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let open = std.bytes.find(raw, at, raw.len(), "<script")
+        if open == raw.len() { break }
+        let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
+        let to = std.bytes.find(raw, from, raw.len(), "</script")
+        if sanitize_js_slice(raw[from..to]) is .Some(clean) {
+            if !changed { out = Vec.with_capacity(raw.len() + 32); changed = true }
+            for k in copied..from { out.push(raw[k]) }
+            out.append_move(move clean)
+            copied = to
+        }
+        at = to + 1
+    }
+    if !changed { return .None }
+    for k in copied..raw.len() { out.push(raw[k]) }
+    .Some(move out)
+}
+
+/// Safe wrapper around `bsafe.index.extract_file_facts` that prevents JS/TS/Vue bracket-jump hangs
+/// while preserving exact original `content_hash`, `size_bytes`, and line numbers.
+priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileFacts> {
+    let lang = bsafe.index.language_of(rel)
+    if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
+        if sanitize_js_for_index(raw, lang == .Vue) is .Some(clean) {
+            let .Some(ff) = bsafe.index.extract_file_facts(rel, clean, raw.len(), 0) else { return .None }
+            ff.file.content_hash = live_content_hash(raw)
+            ff.file.size_bytes = raw.len()
+            return .Some(move ff)
+        }
+    }
+    bsafe.index.extract_file_facts(rel, raw, raw.len(), 0)
+}
+
+/// Literal byte substring that MUST appear in a file (or a `.vue` filename) for `bsafe.index`
+/// to emit any caller edge or definition matching `sym`.
+priv fn callers_prefilter_needle(sym: str) -> str {
+    let s: [u8] = sym
+    let has_slash_or_space = for b in s {
+        if b == '/' || b == ' ' { break true }
+    } else { false }
+    if !has_slash_or_space {
+        return match std.bytes.rfind_byte(s, '.') {
+            .Some(dot) => sym[dot + 1..].clone(),
+            .None => sym.clone(),
+        }
+    }
+    if sym.ends_with("*") && sym.len() > 1 { return sym[..sym.len() - 1].clone() }
+    sym.clone()
+}
+
+priv fn bytes_may_match_symbol(rel: str, raw: [u8], needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if std.bytes.find(raw, 0, raw.len(), needle) < raw.len() { return true }
+    bsafe.index.language_of(rel) == .Vue && rel.contains(needle)
+}
+
+priv fn callee_last_name(name: str) -> [u8] from { name } {
+    let s: [u8] = name
+    for b in s { if b == '/' || b == ' ' { return s } }
+    match std.bytes.rfind_byte(s, '.') { .Some(dot) => s[dot + 1..], .None => s }
+}
+
+priv fn symbol_matches_query(s: bsafe.index.SymbolEntry, sym: str) -> bool {
+    s.name == sym || s.qualified_name == sym || s.qualified_name.ends_with(".$sym")
+}
+
+priv fn call_matches_query(callee: str, sym: str, sym_last: [u8], whole: bool, inner: str) -> bool {
+    std.bytes.eq(callee_last_name(callee), sym_last) &&
+        (whole || callee == sym || callee.ends_with(inner))
+}
+
+priv fn order_sym_entries(a: bsafe.index.SymbolEntry, b: bsafe.index.SymbolEntry) -> std.Ordering {
+    let c = a.name.cmp(b.name)
+    if c != .Equal { return c }
+    let c = a.file_path.cmp(b.file_path)
+    if c != .Equal { return c }
+    let c = a.start_line.cmp(b.start_line)
+    if c != .Equal { return c }
+    a.qualified_name.cmp(b.qualified_name)
+}
+
+/// Extract ONLY definitions and callers matching `sym` from one file's facts.
+priv fn collect_matching_from_facts(
+    move ff: bsafe.index.FileFacts,
+    sym: str,
+    sym_last: [u8],
+    whole: bool,
+    inner: str,
+    mut defs: Vec<bsafe.index.SymbolEntry>,
+    mut calls: Vec<bsafe.index.CallEdge>,
+) {
+    let bsafe.index.FileFacts { symbols, calls: raw_calls, .. } = move ff
+    for s in move symbols {
+        if symbol_matches_query(s, sym) { defs.push(move s) }
+    }
+    for e in move raw_calls {
+        if call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
+    }
+}
+
+/// Bounded parallel pre-filtered live callers scan over `paths` (already scoped by `glob` and path args).
+priv fn scan_callers_batched(
+    p: Policy,
+    paths: Vec<str>,
+    sym: str,
+    needle: str,
+    sym_last: [u8],
+    whole: bool,
+    inner: str,
+) -> CallersScan needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let fp = fence(p)
+    let hash_pairs: Vec<(str, str)> = Vec.with_capacity(paths.len())
+    let defs: Vec<bsafe.index.SymbolEntry> = []
+    let calls: Vec<bsafe.index.CallEdge> = []
+    let base: u64 = 0
+    while base < paths.len() {
+        let n = std.num.min(paths.len() - base, INDEX_BATCH)
+        let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+            let part: Vec<ScannedCallerFile> = []
+            for off in span.0..span.1 {
+                let rel = paths[base + off]
+                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                let h = live_content_hash(raw_bytes)
+                let fdefs: Vec<bsafe.index.SymbolEntry> = []
+                let fcalls: Vec<bsafe.index.CallEdge> = []
+                if bytes_may_match_symbol(rel, raw_bytes, needle) {
+                    if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) {
+                        collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
+                    }
+                }
+                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls })
+            }
+            move part
+        }
+        for part in move rounds {
+            for item in move part {
+                hash_pairs.push((item.rel_path, item.live_hash))
+                defs.append_move(move item.defs)
+                calls.append_move(move item.calls)
+            }
+        }
+        base += n
+    }
+    defs.sort_by(order_sym_entries)
+    let checked = hash_pairs.len()
+    let tree_fp = tree_fingerprint_hashes(hash_pairs)
+    CallersScan { defs, calls, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
+}
+
+/// Fast, path/glob-scoped, literal-prefiltered live callers scan with snapshot+live verification for unscoped repos.
+fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> CallersScan needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let listed = checkout_files(p, glob, Walk { stat: false, ignore: true, nested: false, skip_heavy: true })?
+    let paths: Vec<str> = [f.path.clone() for f in listed if is_index_source(f.path)]
+    let needle = callers_prefilter_needle(sym)
+    let sym_last = callee_last_name(sym)
+    let whole = sym_last.len() == sym.len()
+    let inner = ".$sym"
+
+    if is_scoped || paths.len() > SNAPSHOT_PERSIST_MAX {
+        return scan_callers_batched(p, paths, sym, needle, sym_last, whole, inner)
+    }
+
+    let (head_sha, shared_dir) = head_commit_sha(p)
+    let own_dir = cache_index_dir(p)
+    let loaded: Option<bsafe.index.CodeSnapshot> = .None
+    let from_shared = false
+    if shared_dir != "" {
+        if (try bsafe.index.read_snapshot(shared_dir)) is .Ok(s) {
+            if s.commit_sha == head_sha { loaded = .Some(move s); from_shared = true }
+        }
+    }
+    if loaded.is_none() && own_dir != "" {
+        if (try bsafe.index.read_snapshot(own_dir)) is .Ok(s) {
+            if s.commit_sha == head_sha { loaded = .Some(move s) }
+        }
+    }
+
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let fp = fence(p)
+
+    if loaded is .Some(snap) {
+        let snap_hashes: Map<str, str> = Map.with_capacity(snap.files.len())
+        for f in snap.files { snap_hashes.insert(f.rel_path.clone(), f.content_hash.clone()) }
+        let live_set: Set<str> = Set.new()
+        for path in paths { let _ = live_set.insert(path.clone()) }
+        let deleted_count: u64 = 0
+        for f in snap.files { if !live_set.contains(f.rel_path) { deleted_count += 1 } }
+
+        let hash_pairs: Vec<(str, str)> = Vec.with_capacity(paths.len())
+        let unchanged: Set<str> = Set.new()
+        let defs: Vec<bsafe.index.SymbolEntry> = []
+        let calls: Vec<bsafe.index.CallEdge> = []
+        let dirty: u64 = deleted_count
+        let base: u64 = 0
+        while base < paths.len() {
+            let n = std.num.min(paths.len() - base, INDEX_BATCH)
+            let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+                let part: Vec<ScannedCallerFile> = []
+                for off in span.0..span.1 {
+                    let rel = paths[base + off]
+                    let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                    let h = live_content_hash(raw_bytes)
+                    if snap_hashes.get_view_str(rel) is .Some(old_h) {
+                        if old_h == h {
+                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h })
+                        } else {
+                            let fdefs: Vec<bsafe.index.SymbolEntry> = []
+                            let fcalls: Vec<bsafe.index.CallEdge> = []
+                            if bytes_may_match_symbol(rel, raw_bytes, needle) {
+                                if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) {
+                                    collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
+                                }
+                            }
+                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, modified: true, defs: move fdefs, calls: move fcalls })
+                        }
+                    } else {
+                        let fdefs: Vec<bsafe.index.SymbolEntry> = []
+                        let fcalls: Vec<bsafe.index.CallEdge> = []
+                        if bytes_may_match_symbol(rel, raw_bytes, needle) {
+                            if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) {
+                                collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
+                            }
+                        }
+                        part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, added: true, defs: move fdefs, calls: move fcalls })
+                    }
+                }
+                move part
+            }
+            for part in move rounds {
+                for item in move part {
+                    if item.added || item.modified {
+                        dirty += 1
+                        defs.append_move(move item.defs)
+                        calls.append_move(move item.calls)
+                    } else {
+                        let _ = unchanged.insert(item.rel_path.clone())
+                    }
+                    hash_pairs.push((item.rel_path, item.live_hash))
+                }
+            }
+            base += n
+        }
+        let bsafe.index.CodeSnapshot { symbols: snap_syms, calls: snap_calls, .. } = move snap
+        for s in move snap_syms {
+            if unchanged.contains(s.file_path) && symbol_matches_query(s, sym) { defs.push(move s) }
+        }
+        for e in move snap_calls {
+            if unchanged.contains(e.file_path) && call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
+        }
+        defs.sort_by(order_sym_entries)
+        let checked = hash_pairs.len()
+        let tree_fp = tree_fingerprint_hashes(hash_pairs)
+        let src = if from_shared { "shared-snapshot+live" } else { "snapshot+live" }
+        return CallersScan { defs, calls, tree_fp, source: src, dirty_files: dirty, files_checked: checked }
+    }
+
+    // Small unscoped repo with cache: persist a complete snapshot so warm follow-ups hit `snapshot+live`.
+    if own_dir != "" && paths.len() <= SNAPSHOT_PERSIST_MAX {
+        let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
+            let part: Vec<bsafe.index.FileFacts> = []
+            for idx in span.0..span.1 {
+                let rel = paths[idx]
+                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) { part.push(move ff) }
+            }
+            move part
+        }
+        let all_facts: Vec<bsafe.index.FileFacts> = []
+        for part in move rounds { all_facts.append_move(move part) }
+        let snap = bsafe.index.CodeSnapshot.from_facts(head_sha, "", 0, move all_facts)
+        let _ = persist_snapshot(own_dir, snap)
+        let hash_pairs: Vec<(str, str)> = [(f.rel_path.clone(), f.content_hash.clone()) for f in snap.files]
+        let defs: Vec<bsafe.index.SymbolEntry> = []
+        let calls: Vec<bsafe.index.CallEdge> = []
+        let bsafe.index.CodeSnapshot { symbols: snap_syms, calls: snap_calls, .. } = move snap
+        for s in move snap_syms {
+            if symbol_matches_query(s, sym) { defs.push(move s) }
+        }
+        for e in move snap_calls {
+            if call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
+        }
+        defs.sort_by(order_sym_entries)
+        let checked = hash_pairs.len()
+        let tree_fp = tree_fingerprint_hashes(hash_pairs)
+        return CallersScan { defs, calls, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
+    }
+
+    scan_callers_batched(p, paths, sym, needle, sym_last, whole, inner)
+}
+
+/// Scoped, literal-prefiltered callers scan for a historical Git revision (`--ref REV`).
+fn scan_callers_revision(p: Policy, rev: str, glob: Filters, sym: str) -> CallersScan needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let r = repository(p)?
+    defer bgit.close(move r)
+    let oid = r.resolve(rev)?
+    let (root, raw_files) = revision_files(p, mut r, oid, glob)?
+    let files = [f.clone() for f in raw_files if is_index_source(f)]
+    let needle = callers_prefilter_needle(sym)
+    let sym_last = callee_last_name(sym)
+    let whole = sym_last.len() == sym.len()
+    let inner = ".$sym"
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+
+    let hash_pairs: Vec<(str, str)> = Vec.with_capacity(files.len())
+    let defs: Vec<bsafe.index.SymbolEntry> = []
+    let calls: Vec<bsafe.index.CallEdge> = []
+    let base: u64 = 0
+    while base < files.len() {
+        let n = std.num.min(files.len() - base, INDEX_BATCH)
+        let texts: Vec<(str, str)> = []
+        for off in 0..n {
+            let path = files[base + off]
+            let data = tree_text(mut r, root, path) ?? continue
+            texts.push((path.clone(), move data))
+        }
+        let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
+            let part: Vec<ScannedCallerFile> = []
+            for idx in span.0..span.1 {
+                let rel = texts[idx].0
+                let b: [u8] = texts[idx].1
+                let h = live_content_hash(b)
+                let fdefs: Vec<bsafe.index.SymbolEntry> = []
+                let fcalls: Vec<bsafe.index.CallEdge> = []
+                if bytes_may_match_symbol(rel, b, needle) {
+                    if extract_file_facts_safe(rel, b) is .Some(ff) {
+                        collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
+                    }
+                }
+                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls })
+            }
+            move part
+        }
+        for part in move rounds {
+            for item in move part {
+                hash_pairs.push((item.rel_path, item.live_hash))
+                defs.append_move(move item.defs)
+                calls.append_move(move item.calls)
+            }
+        }
+        base += n
+    }
+    defs.sort_by(order_sym_entries)
+    let checked = hash_pairs.len()
+    let tree_fp = tree_fingerprint_hashes(hash_pairs)
+    CallersScan { defs, calls, tree_fp, source: "revision", dirty_files: 0, files_checked: checked }
 }
 
 /// Load or build a fresh, live content-hash-verified `bsafe.index.MergedIndexView` for `p.root`.
@@ -97,9 +586,9 @@ fn load_live_index(p: Policy) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks }
         }
     }
 
-    // List all fenced checkout files in deterministic path order.
-    let listed = checkout_files(p, Filters {}, Walk { stat: false })?
-    let paths: Vec<str> = [f.path.clone() for f in listed if bsafe.index.is_indexable(f.path)]
+    // List all fenced checkout code files in deterministic path order.
+    let listed = checkout_files(p, Filters {}, Walk { stat: false, ignore: true, nested: false, skip_heavy: true })?
+    let paths: Vec<str> = [f.path.clone() for f in listed if is_index_source(f.path)]
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
     let fp = fence(p)
 
@@ -112,38 +601,43 @@ fn load_live_index(p: Policy) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks }
         for f in snap.files { if !live_set.contains(f.rel_path) { deleted.push(f.rel_path.clone()) } }
 
         // Verify every live file's SHA-256 content hash in parallel; extract ONLY added or modified files.
-        let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
-            let part: Vec<CheckedFile> = []
-            for idx in span.0..span.1 {
-                let rel = paths[idx]
-                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
-                let h = live_content_hash(raw_bytes)
-                if snap_hashes.get_view_str(rel) is .Some(old_h) {
-                    if old_h == h {
-                        part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h })
-                    } else {
-                        let facts = bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0)
-                        part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, modified: true, facts })
-                    }
-                } else {
-                    let facts = bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0)
-                    part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, added: true, facts })
-                }
-            }
-            move part
-        }
         let added_facts: Vec<bsafe.index.FileFacts> = []
         let mod_facts: Vec<bsafe.index.FileFacts> = []
         let checked: u64 = 0
-        for part in move rounds {
-            for item in move part {
-                checked += 1
-                if item.added {
-                    if item.facts is .Some(ff) { added_facts.push(move ff) }
-                } else if item.modified {
-                    if item.facts is .Some(ff) { mod_facts.push(move ff) }
+        let base: u64 = 0
+        while base < paths.len() {
+            let n = std.num.min(paths.len() - base, INDEX_BATCH)
+            let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+                let part: Vec<CheckedFile> = []
+                for off in span.0..span.1 {
+                    let rel = paths[base + off]
+                    let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                    let h = live_content_hash(raw_bytes)
+                    if snap_hashes.get_view_str(rel) is .Some(old_h) {
+                        if old_h == h {
+                            part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h })
+                        } else {
+                            let facts = extract_file_facts_safe(rel, raw_bytes)
+                            part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, modified: true, facts })
+                        }
+                    } else {
+                        let facts = extract_file_facts_safe(rel, raw_bytes)
+                        part.push(CheckedFile { rel_path: rel.clone(), live_hash: move h, added: true, facts })
+                    }
+                }
+                move part
+            }
+            for part in move rounds {
+                for item in move part {
+                    checked += 1
+                    if item.added {
+                        if item.facts is .Some(ff) { added_facts.push(move ff) }
+                    } else if item.modified {
+                        if item.facts is .Some(ff) { mod_facts.push(move ff) }
+                    }
                 }
             }
+            base += n
         }
         let dirty = added_facts.len() + mod_facts.len() + deleted.len()
         let overlay = bsafe.index.WorktreeOverlay.from_facts(wt_hash, head_sha, 0, move added_facts, move mod_facts, move deleted)
@@ -155,20 +649,25 @@ fn load_live_index(p: Policy) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks }
         }
     }
 
-    // Cold path (no valid snapshot): extract all fenced files in parallel and persist snapshot atomically.
-    let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
-        let part: Vec<bsafe.index.FileFacts> = []
-        for idx in span.0..span.1 {
-            let rel = paths[idx]
-            let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
-            if bsafe.index.extract_file_facts(rel, raw_bytes, raw_bytes.len(), 0) is .Some(ff) {
-                part.push(move ff)
-            }
-        }
-        move part
-    }
+    // Cold path (no valid snapshot): extract all fenced code files in bounded parallel batches and persist snapshot.
     let all_facts: Vec<bsafe.index.FileFacts> = []
-    for part in move rounds { all_facts.append_move(move part) }
+    let base: u64 = 0
+    while base < paths.len() {
+        let n = std.num.min(paths.len() - base, INDEX_BATCH)
+        let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+            let part: Vec<bsafe.index.FileFacts> = []
+            for off in span.0..span.1 {
+                let rel = paths[base + off]
+                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) {
+                    part.push(move ff)
+                }
+            }
+            move part
+        }
+        for part in move rounds { all_facts.append_move(move part) }
+        base += n
+    }
     let checked = all_facts.len()
     let snap = bsafe.index.CodeSnapshot.from_facts(head_sha, "", 0, move all_facts)
     if own_dir != "" { let _ = persist_snapshot(own_dir, snap) }
@@ -184,25 +683,31 @@ fn load_revision_index(p: Policy, rev: str) -> LiveIndex needs { std.sys.Fs, std
     defer bgit.close(move r)
     let oid = r.resolve(rev)?
     let (root, raw_files) = revision_files(p, mut r, oid, Filters {})?
-    let files = [f.clone() for f in raw_files if bsafe.index.is_indexable(f)]
-    let texts: Vec<(str, str)> = []
-    for path in files {
-        let data = tree_text(mut r, root, path) ?? continue
-        texts.push((path.clone(), move data))
-    }
+    let files = [f.clone() for f in raw_files if is_index_source(f)]
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
-    let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
-        let part: Vec<bsafe.index.FileFacts> = []
-        for idx in span.0..span.1 {
-            let b: [u8] = texts[idx].1
-            if bsafe.index.extract_file_facts(texts[idx].0, b, b.len(), 0) is .Some(ff) {
-                part.push(move ff)
-            }
-        }
-        move part
-    }
     let all_facts: Vec<bsafe.index.FileFacts> = []
-    for part in move rounds { all_facts.append_move(move part) }
+    let base: u64 = 0
+    while base < files.len() {
+        let n = std.num.min(files.len() - base, INDEX_BATCH)
+        let texts: Vec<(str, str)> = []
+        for off in 0..n {
+            let path = files[base + off]
+            let data = tree_text(mut r, root, path) ?? continue
+            texts.push((path.clone(), move data))
+        }
+        let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
+            let part: Vec<bsafe.index.FileFacts> = []
+            for idx in span.0..span.1 {
+                let b: [u8] = texts[idx].1
+                if extract_file_facts_safe(texts[idx].0, b) is .Some(ff) {
+                    part.push(move ff)
+                }
+            }
+            move part
+        }
+        for part in move rounds { all_facts.append_move(move part) }
+        base += n
+    }
     let checked = all_facts.len()
     let sha = oid.hex()
     let snap = bsafe.index.CodeSnapshot.from_facts(sha, "", 0, move all_facts)

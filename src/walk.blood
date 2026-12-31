@@ -15,6 +15,8 @@ struct Walk {
     ignore: bool = true
     /// Leave out `node_modules` below the start: those are other packages.
     nested: bool = true
+    /// Skip heavy build/cache/dependency directories (`node_modules`, `dist`, `.venv`, `build`, `target`, etc.).
+    skip_heavy: bool = false
 }
 
 struct Level { layer: Option<Layer> = .None, dirs: Vec<Folder> = [], files: Vec<Listed> = [] }
@@ -46,7 +48,8 @@ priv fn list_folder(p: Policy, ff: FastFence, glob: Filters, how: Walk, layers: 
         if (if folder { !glob.may_hold(path) } else { !glob.matches(path) }) || !fast_allowed(ff, item.name, path, at.watch) { continue }
         if layer > 0 && ignored_split(layers, own, layer, path, folder) { continue }
         if folder {
-            if how.nested || item.name != "node_modules" { out.dirs.push(Folder { prefix: "$path/", parent: layer, watch: at.watch || is_watch_dir(item.name) }) }
+            if (!how.nested && item.name == "node_modules") || (how.skip_heavy && heavy(item.name)) { continue }
+            out.dirs.push(Folder { prefix: "$path/", parent: layer, watch: at.watch || is_watch_dir(item.name) })
         } else if how.stat {
             if regular("$dir${item.name}") is .Some(bytes) { out.files.push(Listed { path, bytes }) }
         } else { out.files.push(Listed { path }) }

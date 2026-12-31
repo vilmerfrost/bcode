@@ -106,16 +106,19 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
     let ctx_lines = q.around ?? DEFAULT_CALLER_CONTEXT
     let glob = filters(q.globs)?
     glob.scopes = scan_scopes(p, q.paths, q.rev)?
+    let is_scoped = !q.globs.is_empty() || !glob.scopes.is_empty()
 
-    let live = if q.rev == "" { load_live_index(p)? } else { load_revision_index(p, q.rev)? }
+    let scan = if q.rev == "" {
+        scan_callers_live(p, glob, is_scoped, sym)?
+    } else {
+        scan_callers_revision(p, q.rev, glob, sym)?
+    }
     let req = page_req_sum("callers", p.root, [sym.clone(), q.rev.clone(), "$ctx_lines"], [q.globs.clone(), glob.scopes.clone()], [])
-    let pc = decode_page_cursor_tree(q.cursor, req, live.tree_fp)?
+    let pc = decode_page_cursor_tree(q.cursor, req, scan.tree_fp)?
 
     // Collect matching definitions for reference context.
     let defs: Vec<DefHit> = []
-    for s in live.view.find_symbols(sym) {
-        if s.name != sym && s.qualified_name != sym && !s.qualified_name.ends_with(".$sym") { continue }
-        if !glob.matches(s.file_path) { continue }
+    for s in scan.defs {
         defs.push(DefHit {
             path: s.file_path.clone(),
             name: s.name.clone(),
@@ -127,10 +130,9 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
         if defs.len() >= 16 { break }
     }
 
-    // Collect callers from `bsafe.index` (deduplicated & deterministically sorted).
+    // Collect callers (deduplicated & deterministically sorted).
     let hits: Vec<CallerHit> = []
-    for e in live.view.find_callers(sym) {
-        if !glob.matches(e.file_path) { continue }
+    for e in scan.calls {
         hits.push(CallerHit {
             path: e.file_path.clone(),
             line: e.line,
@@ -169,11 +171,11 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
     if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
 
     let next_tok = if more && next_idx > pc.offset {
-        encode_page_cursor_tree(req, live.tree_fp, PageCursor { offset: next_idx })
+        encode_page_cursor_tree(req, scan.tree_fp, PageCursor { offset: next_idx })
     } else { "" }
 
     if !q.json {
-        if rows.is_empty() { return "0 callers of $sym (checked ${live.files_checked} files, ${live.source})\n" }
+        if rows.is_empty() { return "0 callers of $sym (checked ${scan.files_checked} files, ${scan.source})\n" }
         let body = std.text.join(rows, "\n")
         if more && next_tok != "" {
             return "${body}[truncated: ${rows.len()} of $total callers shown. Next page: --cursor $next_tok]\n"
@@ -186,5 +188,5 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
         def_rows.push("{\"path\":${quoted(d.path)},\"name\":${quoted(d.name)},\"qualified_name\":${quoted(d.qualified_name)},\"kind\":${quoted(d.kind)},\"start_line\":${d.start_line},\"end_line\":${d.end_line}}")
     }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"symbol\":${quoted(sym)},\"callers\":[${std.text.join(rows, ",")}],\"definitions\":[${std.text.join(def_rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"context_lines\":$ctx_lines,\"index_source\":${quoted(live.source)},\"dirty_files\":${live.dirty_files},\"files_checked\":${live.files_checked},\"tokens\":$used,\"truncated\":$more$next_cur}"
+    "{\"symbol\":${quoted(sym)},\"callers\":[${std.text.join(rows, ",")}],\"definitions\":[${std.text.join(def_rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"context_lines\":$ctx_lines,\"index_source\":${quoted(scan.source)},\"dirty_files\":${scan.dirty_files},\"files_checked\":${scan.files_checked},\"tokens\":$used,\"truncated\":$more$next_cur}"
 }

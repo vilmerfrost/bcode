@@ -767,7 +767,7 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
                 if json_requested(args) {
                     let ccode = if code is .BadArgs { cursor_error_code(message) } else { "" }
                     let code_kv = if ccode != "" { ",\"code\":${quoted(ccode)}" } else { "" }
-                    let detail = if hint || (code is .BadArgs && (message.starts_with(REGEX_LIMIT_MESSAGE) || cursor_notice(message))) { "$code_kv,\"message\":${quoted(message)}" } else { "" }
+                    let detail = if hint || (code is .BadArgs && message != "") { "$code_kv,\"message\":${quoted(message)}" } else { "" }
                     try { std.sys.Stdio.write_out("{\"error\":${quoted(code.slug())}$detail}\n")? } catch { std.sys.IoError { .. } => return 3 }
                 } else if hint { std.sys.Stdio.eprintln(message) }
                 else if !(code is .BadArgs) { std.sys.Stdio.eprintln("${code.slug()}: $message") }

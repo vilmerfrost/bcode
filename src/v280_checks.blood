@@ -678,15 +678,87 @@ fn v280_long_line_all_pages_check(base: str) -> bool needs { std.sys.Fs, std.sys
     v0701_batch_read_advice_check(root)? && v0701_deps_search_pagination_check(root)?
 }
 
-/// All v2.8.0 torture checks (#62-#67), each in its own isolated folder.
-fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+/// #68: Scoped/prefiltered `callers` (skips sibling/heavy dirs & guards JS/TS bracket loops) + actionable JSON `bad_args` `message`.
+fn v0701_callers_scope_and_json_err_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v0701_callers_err"
+    std.sys.Fs.make_dir_all(root)?
+    let entries: Vec<(str, str)> = [
+        ("README.md", "# Demo\n"),
+        ("sub/router/recovery.ts", "export function installHandler(x: number): number {\n  return x + 1;\n}\n"),
+        ("sub/router/recovery.test.ts", "import { describe, it } from 'vitest';\nimport { installHandler } from './recovery';\ndescribe('recovery', () => {\n  it('runs', () => {\n    installHandler(1);\n    installHandler(2);\n  });\n});\n"),
+        ("sub/main.ts", "import { installHandler } from './router/recovery';\ndeclare module 'demo' {\n  export { installHandler }\n}\nconst dev = (\n  import.meta.env.DEV\n);\ninstallHandler(dev ? 3 : 4);\n"),
+        ("node_modules/dep/index.ts", "installHandler(999);\n"),
+        ("dist/bundle.ts", "installHandler(888);\n"),
+        ("assets/data.json", "{\"note\":\"installHandler\"}\n"),
+    ]
+    for i in 0u64..40 {
+        let pad = if i < 10 { "0$i" } else { "$i" }
+        entries.push(("sibling/other_$pad.ts", "export const flag_$pad = (\n  import.meta.env.DEV\n);\nexport function noop_$pad(v: number): number { return v + $i; }\n"))
+    }
+    bsafe.fixture.write_fixture_tree(root, entries)?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_v0701_callers" }
+
+    // 1. Scoped `callers <sym> sub/router -g '*.ts'` walks ONLY `sub/router` (2 files) and finishes fast with exact results.
+    let t0 = std.perf.now_ns()
+    let scoped = json_of(p, ["callers", "installHandler", "sub/router", "-C", "0", "-g", "*.ts", "--json"])?
+    let scoped_ms = (std.perf.now_ns() - t0) / 1000000
+    if scoped_ms >= 500 || count_of(scoped, "files_checked") != 2 || count_of(scoped, "total") != 2 || count_of(scoped, "returned") != 2 {
+        return false
+    }
+    let s_defs = scoped.get("definitions") ?? return false
+    if s_defs.len() != 1 || field(item(scoped, "definitions", 0), "path") != "sub/router/recovery.ts" { return false }
+    if field(item(scoped, "callers", 0), "path") != "sub/router/recovery.test.ts" ||
+        field(item(scoped, "callers", 1), "path") != "sub/router/recovery.test.ts" { return false }
+
+    // 2. Repo-wide `-g '*.ts'` skips `node_modules`/`dist`/non-code assets, guards `import.meta`/`declare module` loops, and finds all 3 callers.
+    let t1 = std.perf.now_ns()
+    let all_ts = json_of(p, ["callers", "installHandler", "-C", "0", "-g", "*.ts", "--json"])?
+    let all_ms = (std.perf.now_ns() - t1) / 1000000
+    if all_ms >= 1000 || count_of(all_ts, "total") != 3 || count_of(all_ts, "returned") != 3 { return false }
+    let all_raw = std.json.encode(all_ts)
+    if !all_raw.contains("sub/main.ts") || all_raw.contains("node_modules") || all_raw.contains("dist/bundle.ts") { return false }
+
+    // 3. Unscoped `callers` also excludes heavy dirs & `.json` and finds exact 3 callers.
+    let unscoped = json_of(p, ["callers", "installHandler", "-C", "0", "--json"])?
+    if count_of(unscoped, "total") != 3 || std.json.encode(unscoped).contains("node_modules") { return false }
+
+    // 4. Q5: CLI `--json` `bad_args` errors emit valid JSON with BOTH `"error":"bad_args"` AND actionable `"message"`.
+    let bad_cases: Vec<(Vec<str>, str)> = [
+        (["read", "README.md", "--florp", "--repo", root.clone(), "--json"], "--florp"),
+        (["read", "README.md", "--lines", "5..2", "--repo", root.clone(), "--json"], "reversed --lines"),
+        (["read", "README.md", "--start", "--repo", root.clone(), "--json"], "missing value for --start"),
+        (["read", "--repo", root.clone(), "--json"], "missing target"),
+    ]
+    for item_case in bad_cases {
+        provide { std.sys.Stdio.Capture } {
+            let bytes = std.sync.Atomic.new(0u64)
+            let code = run_counted(item_case.0, bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? return false
+            let parsed = std.json.Value.parse_bytes(out) ?? return false
+            if code != 2 || field(parsed, "error") != "bad_args" || !field(parsed, "message").contains(item_case.1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// All v2.8.0 torture checks (#62-#68), each in its own isolated folder.
+fn v280_torture(base: str) -> Vec<(str, bool)>
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
     let at = "$base/v280"
     [("F33 seeded pack (--route/--symbol/--must-include/reserves) and deps-search", v280_pack_deps_check("$at/pack_deps")?),
      ("L08 repo-relative --glob and --lines START..END alias", v280_l08_glob_lines_check("$at/l08")?),
      ("V06/F33 live-fresh callers and V14 opaque cursor zero-path-leak/stale-tree", v280_callers_v14_check("$at/callers")?),
      ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?),
      ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?),
-     ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?)]
+     ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?),
+     ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -816,5 +888,13 @@ test "v0701 100 KB Unicode long-line read and 30k-match --all-pages CLI and MCP"
             let dep_ok = std.sys.Stdio.Capture.stdout_text()?
             assert dep_ok.contains("\"returned\":1000,\"total\":1000") && dep_ok.contains("\"truncated\":false")
         }
+    }
+}
+
+test "v0701 scoped callers prefilter and actionable JSON bad_args messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-callers-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_callers_scope_and_json_err_check(canonical(dir.path())?)?
     }
 }
