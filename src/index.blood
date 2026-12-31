@@ -119,10 +119,94 @@ priv fn is_js_ident_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128
 }
 
-priv fn is_js_loop_keyword(w: [u8]) -> bool {
-    std.bytes.eq(w, "import") || std.bytes.eq(w, "export") ||
+priv fn is_js_regex_kw(w: [u8]) -> bool {
+    for k in ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "else", "do", "await", "yield"] {
+        if std.bytes.eq(w, k) { return true }
+    }
+    false
+}
+
+/// Exact match for `bsafe.index` `regex_may_start`: `/` starts a regex after operators,
+/// open delimiters, start-of-input, or prefix keywords, and divides after values/closers.
+priv fn js_regex_may_start(prev_kind: u8, prev_ch: u8, prev_regex_kw: bool) -> bool {
+    if prev_kind == 0 { return true }
+    if prev_kind == 2 || prev_kind == 3 { return false }
+    if prev_kind == 4 { return !(prev_ch == ')' || prev_ch == ']' || prev_ch == '}' || prev_ch == '<') }
+    prev_regex_kw
+}
+
+/// Exact match for `bsafe.index` `regex_end`, including escaped `\/`, character classes `[...]`,
+/// quotes inside regexes, and trailing flags; returns `at` if not terminated on the same line.
+priv fn js_regex_end(src: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let inside = false
+    let limit = std.num.min(at + 1000, src.len())
+    while i < limit && src[i] != '\n' {
+        let b = src[i]
+        if b == '\\' { i += 2; continue }
+        if b == '[' { inside = true } else if b == ']' { inside = false } else if b == '/' && !inside {
+            i += 1
+            while i < src.len() && std.text.is_ascii_alpha(src[i]) { i += 1 }
+            return i
+        }
+        i += 1
+    }
+    at
+}
+
+priv fn skip_js_ws_and_comments(src: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < src.len() {
+        let b = src[i]
+        if b <= ' ' { i += 1; continue }
+        if b == '\\' && i + 1 < src.len() && src[i + 1] == '\n' { i += 2; continue }
+        if b == '/' && i + 1 < src.len() {
+            if src[i + 1] == '/' { i = std.bytes.find_byte(src, i + 2, src.len(), '\n'); continue }
+            if src[i + 1] == '*' {
+                i = std.num.min(std.bytes.find(src, i + 2, src.len(), "*/") + 2, src.len())
+                continue
+            }
+        }
+        break
+    }
+    i
+}
+
+/// True when `import` is followed by `.` or `?.` (e.g. `import.meta.env.DEV`), which is
+/// never an ES static `import` declaration.
+priv fn is_js_import_member(src: [u8], pos: u64) -> bool {
+    let next = skip_js_ws_and_comments(src, pos)
+    if next >= src.len() { return false }
+    src[next] == '.' || (src[next] == '?' && next + 1 < src.len() && src[next + 1] == '.')
+}
+
+/// True when `import` is followed directly by `(` (dynamic import) or a string literal
+/// (side-effect import), both handled in O(1) by `bsafe.index.read_js_import`.
+priv fn is_js_import_direct(src: [u8], pos: u64) -> bool {
+    let next = skip_js_ws_and_comments(src, pos)
+    if next >= src.len() { return false }
+    let b = src[next]
+    b == '(' || b == '"' || b == '\'' || b == '`'
+}
+
+priv fn is_js_scope_keyword(w: [u8]) -> bool {
     std.bytes.eq(w, "class") || std.bytes.eq(w, "interface") || std.bytes.eq(w, "enum") ||
-    std.bytes.eq(w, "const") || std.bytes.eq(w, "let") || std.bytes.eq(w, "var")
+    std.bytes.eq(w, "const") || std.bytes.eq(w, "let") || std.bytes.eq(w, "var") ||
+    std.bytes.eq(w, "function")
+}
+
+@derive(Copy)
+priv struct JsScope {
+    kind: u64
+    risky: bool
+    angle: u64
+    seen_eq: bool
+}
+
+@derive(Copy)
+priv struct JsEdit {
+    pos: u64
+    ch: u8
 }
 
 /// Advance through a template-literal body starting at `pos` until `` ` `` or `${`.
@@ -142,22 +226,37 @@ priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces:
     src.len()
 }
 
-/// Insert a same-line `;` before any closing bracket that closes a scope containing an unterminated
-/// `import`/`export`/`class`/`interface`/`enum`/`const`/`let`/`var` keyword. This guards against
-/// backward-jump bracket loops in `bsafe.index` JS/TS parsing without altering any line number.
+/// Guard against EVERY backward-jump `over(code, k)` loop in `bsafe.index` JS/TS parsing without
+/// changing line count, line numbers, or valid ES static `import`/`export` extraction:
+/// 1. Matches `bsafe.index` JS lexing (comments, line continuations, strings, template literals
+///    with nested `${...}`, regex literals with `\/` and `[...]`, numbers, `?.`, `=>`) and exact
+///    mismatched-bracket `pair` stack semantics.
+/// 2. Neutralizes line-start / post-`;` `import.` / `import?.` expressions at any depth via a
+///    same-line `@` prefix so `read_js_import` never scans them while preserving `import.meta.*` calls.
+/// 3. Inserts a same-line `;` before any matched closing `)`/`]`/`}` whose scope holds an
+///    unterminated `import`/`export`/declaration keyword, unclosed `<`, or member `= ... :`.
 priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
-    let risky: Vec<bool> = []
-    let inserts: Vec<u64> = []
+    let scopes: Vec<JsScope> = []
+    let open: [u64; 3] = [0, 0, 0]
+    let edits: Vec<JsEdit> = []
     let tpl_braces: Vec<u64> = []
     let braces: u64 = 0
+    // Previous token kind for exact `bsafe.index` regex disambiguation:
+    // 0 = none, 1 = Word, 2 = Number/Regex, 3 = Text, 4 = Mark.
+    let prev_kind: u8 = 0
+    let prev_ch: u8 = 0
+    let prev_regex_kw = false
+    let fresh = true
     let i: u64 = 0
     while i < src.len() {
         let b = src[i]
+        if b == '\n' { fresh = true; i += 1; continue }
+        if b <= ' ' { i += 1; continue }
+        if b == '\\' && i + 1 < src.len() && src[i + 1] == '\n' { i += 2; continue }
         if b == '/' && i + 1 < src.len() {
             if src[i + 1] == '/' { i = std.bytes.find_byte(src, i + 2, src.len(), '\n'); continue }
             if src[i + 1] == '*' {
-                let end = std.bytes.find(src, i + 2, src.len(), "*/")
-                i = std.num.min(end + 2, src.len())
+                i = std.num.min(std.bytes.find(src, i + 2, src.len(), "*/") + 2, src.len())
                 continue
             }
         }
@@ -165,47 +264,126 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
             let q = b
             i += 1
             while i < src.len() && src[i] != q && src[i] != '\n' { i += if src[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i, src.len())
             if i < src.len() && src[i] == q { i += 1 }
+            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
             continue
         }
-        if b == '`' { i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces); continue }
-        if b == '}' && braces == 0 && !tpl_braces.is_empty() {
-            braces = tpl_braces.pop() ?? 0
+        if b == '`' {
             i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
+            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
             continue
+        }
+        if b == '/' && js_regex_may_start(prev_kind, prev_ch, prev_regex_kw) {
+            let end = js_regex_end(src, i)
+            if end > i {
+                i = end
+                prev_kind = 2; prev_ch = 0; prev_regex_kw = false; fresh = false
+                continue
+            }
         }
         if is_js_ident_byte(b) {
             let start = i
+            let number = std.text.is_ascii_digit(b)
+            i += 1
             while i < src.len() && is_js_ident_byte(src[i]) { i += 1 }
-            if !risky.is_empty() && is_js_loop_keyword(src[start..i]) { risky[risky.len() - 1] = true }
+            if number && i + 1 < src.len() && src[i] == '.' && std.text.is_ascii_digit(src[i + 1]) {
+                i += 1
+                while i < src.len() && is_js_ident_byte(src[i]) { i += 1 }
+            }
+            let was_fresh = fresh
+            let prev_semi = prev_kind == 4 && prev_ch == ';'
+            if number {
+                prev_kind = 2; prev_ch = 0; prev_regex_kw = false; fresh = false
+                continue
+            }
+            let w = src[start..i]
+            if (was_fresh || prev_semi) && std.bytes.eq(w, "import") {
+                if is_js_import_member(src, i) {
+                    edits.push(JsEdit { pos: start, ch: '@' })
+                } else if !is_js_import_direct(src, i) && !scopes.is_empty() {
+                    scopes[scopes.len() - 1].risky = true
+                }
+            } else if (was_fresh || prev_semi) && std.bytes.eq(w, "export") {
+                if !scopes.is_empty() { scopes[scopes.len() - 1].risky = true }
+            } else if !scopes.is_empty() && is_js_scope_keyword(w) {
+                scopes[scopes.len() - 1].risky = true
+            }
+            prev_kind = 1; prev_ch = 0; prev_regex_kw = is_js_regex_kw(w); fresh = false
+            continue
+        }
+        if b == '}' && braces == 0 && !tpl_braces.is_empty() {
+            braces = tpl_braces.pop() ?? 0
+            i = scan_tpl_body(src, i + 1, mut tpl_braces, mut braces)
+            prev_kind = 3; prev_ch = 0; prev_regex_kw = false; fresh = false
+            continue
+        }
+        if b == '?' && i + 1 < src.len() && src[i + 1] == '.' {
+            prev_kind = 4; prev_ch = '.'; prev_regex_kw = false; fresh = false
+            i += 2
+            continue
+        }
+        if b == '=' && i + 1 < src.len() && src[i + 1] == '>' {
+            prev_kind = 4; prev_ch = '>'; prev_regex_kw = false; fresh = false
+            i += 2
             continue
         }
         if b == ';' {
-            if !risky.is_empty() { risky[risky.len() - 1] = false }
+            if !scopes.is_empty() {
+                let top = scopes.len() - 1
+                scopes[top].risky = false
+                scopes[top].angle = 0
+                scopes[top].seen_eq = false
+            }
+            prev_kind = 4; prev_ch = ';'; prev_regex_kw = false; fresh = false
             i += 1
             continue
         }
         if b == '(' || b == '[' || b == '{' {
+            let kind: u64 = if b == '(' { 0 } else if b == '[' { 1 } else { 2 }
             if b == '{' { braces += 1 }
-            risky.push(false)
+            scopes.push(JsScope { kind, risky: false, angle: 0, seen_eq: false })
+            open[kind] += 1
+            prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
             i += 1
             continue
         }
         if b == ')' || b == ']' || b == '}' {
+            let kind: u64 = if b == ')' { 0 } else if b == ']' { 1 } else { 2 }
             if b == '}' && braces > 0 { braces -= 1 }
-            if (risky.pop() ?? false) { inserts.push(i) }
+            if open[kind] > 0 {
+                let need_semi = false
+                while !scopes.is_empty() {
+                    let top = scopes.pop() ?? JsScope { kind: 0, risky: false, angle: 0, seen_eq: false }
+                    open[top.kind] -= 1
+                    if top.risky || top.angle > 0 { need_semi = true }
+                    if top.kind == kind { break }
+                }
+                if need_semi { edits.push(JsEdit { pos: i, ch: ';' }) }
+            }
+            prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
             i += 1
             continue
         }
+        if !scopes.is_empty() {
+            let top = scopes.len() - 1
+            if scopes[top].kind == 2 {
+                if b == '<' { scopes[top].angle += 1 }
+                else if b == '>' && scopes[top].angle > 0 { scopes[top].angle -= 1 }
+                else if b == '=' { scopes[top].seen_eq = true }
+                else if b == ':' && scopes[top].seen_eq { scopes[top].risky = true }
+            }
+        }
+        prev_kind = 4; prev_ch = b; prev_regex_kw = false; fresh = false
         i += 1
     }
-    if inserts.is_empty() { return .None }
-    let out: Vec<u8> = Vec.with_capacity(src.len() + inserts.len())
+    if edits.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(src.len() + edits.len())
     let prev: u64 = 0
-    for pos in inserts {
-        for k in prev..pos { out.push(src[k]) }
-        out.push(';')
-        prev = pos
+    for ed in edits {
+        for k in prev..ed.pos { out.push(src[k]) }
+        out.push(ed.ch)
+        prev = ed.pos
     }
     for k in prev..src.len() { out.push(src[k]) }
     .Some(move out)

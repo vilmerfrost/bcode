@@ -746,7 +746,107 @@ fn v0701_callers_scope_and_json_err_check(base: str) -> bool
     true
 }
 
-/// All v2.8.0 torture checks (#62-#68), each in its own isolated folder.
+/// #69: Bulletproof JS/TS/Vue `bsafe.index` sanitizer — regex literals (`/"/`, `/["'`]/`, `/\/"/`),
+/// template literals & nested `${(...)}`, `import.meta`/`import?.`/dynamic `import("./x")`,
+/// `declare module { export { ... } }`, division `/` + real ES imports, class/arrow/mismatched edge cases.
+fn v0701_js_sanitizer_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v0701_js_sanitize"
+    std.sys.Fs.make_dir_all(root)?
+    let astra_src = "export function foo() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nfoo()\n"
+    let charclass_src = "export function cc_fn() {}\nconst re = /[\"'`]/.test(\"ok\") && (\n  import.meta.env.DEV\n)\ncc_fn()\n"
+    let esc_slash_src = "export function es_fn() {}\nconst re = /\\/\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nes_fn()\n"
+    let tpl_quote_src = "export function tq_fn() {}\nconst s = `\"` + (\n  import.meta.env.DEV\n)\ntq_fn()\n"
+    let tpl_nested_src = "export function tn_fn() {}\nconst s = `pre $${ (\n  import.meta.env.DEV\n) } post`\ntn_fn()\n"
+    let dyn_imp_src = "export function dyn_fn() {}\nconst m = (\n  import(\"./x\")\n)\ndyn_fn()\n"
+    let decl_mod_src = "export function dm_fn() {}\ndeclare module \"m\" {\n  export { dm_fn }\n}\ndm_fn()\n"
+    let div_real_src = "const ratio = a / b;\nconst s = \"(\nimport realFoo from 'bar'\n)\";\nrealFoo()\n"
+    let regex_exp_src = "export function re_exp() {}\nconst x = /\"/.test(\"ok\") && (\n  export { re_exp }\n)\nre_exp()\n"
+    let extras_src = "export function ex_fn() {}\nconst q = (\n  import?.meta?.env\n)\nconst obj = {\n  import: 1,\n  export: 2,\n}\nclass C1 { a < b }\nclass C2 { f = (x): T }\nconst m1 = ([\n  import z\n)\nconst m2 = (\n  import w\n  [ )\nconst g = (\n  import.meta.glob(\"./*.ts\")\n)\nex_fn()\n"
+    let vue_src = "<template><div /></template>\n<script setup lang=\"ts\">\nexport function vue_fn() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nvue_fn()\n</script>\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("repro.ts", astra_src.clone()),
+        ("charclass.ts", charclass_src),
+        ("esc_slash.ts", esc_slash_src),
+        ("tpl_quote.ts", tpl_quote_src),
+        ("tpl_nested.ts", tpl_nested_src),
+        ("dyn_imp.ts", dyn_imp_src.clone()),
+        ("decl_mod.ts", decl_mod_src),
+        ("div_real.ts", div_real_src.clone()),
+        ("regex_exp.ts", regex_exp_src),
+        ("extras.ts", extras_src),
+        ("App.vue", vue_src),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_v0701_js_san" }
+
+    // 1. Exact Astra repro via CLI `--json` and MCP `code_callers`: def line 1, caller line 5, fast.
+    let t0 = std.perf.now_ns()
+    let cli_foo = json_of(p, ["callers", "foo", "-C", "0", "-g", "*.ts", "--json"])?
+    let cli_ms = (std.perf.now_ns() - t0) / 1000000
+    if cli_ms >= 500 || count_of(cli_foo, "total") != 1 || count_of(cli_foo, "returned") != 1 { return false }
+    if field(item(cli_foo, "definitions", 0), "path") != "repro.ts" || count_of(item(cli_foo, "definitions", 0), "start_line") != 1 { return false }
+    if field(item(cli_foo, "callers", 0), "path") != "repro.ts" || count_of(item(cli_foo, "callers", 0), "line") != 5 { return false }
+
+    let t1 = std.perf.now_ns()
+    let mcp_foo = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"foo","context_lines":0,"glob":"*.ts"}"#))
+    let mcp_ms = (std.perf.now_ns() - t1) / 1000000
+    if mcp_ms >= 500 || count_of(mcp_foo, "total") != 1 || count_of(mcp_foo, "returned") != 1 { return false }
+    if field(item(mcp_foo, "definitions", 0), "path") != "repro.ts" || count_of(item(mcp_foo, "definitions", 0), "start_line") != 1 { return false }
+    if field(item(mcp_foo, "callers", 0), "path") != "repro.ts" || count_of(item(mcp_foo, "callers", 0), "line") != 5 { return false }
+
+    // 2. Every adversarial TS/Vue variant resolves exact definition and caller line numbers.
+    let cases: Vec<(str, str, u64, u64)> = [
+        ("cc_fn", "charclass.ts", 1, 5),
+        ("es_fn", "esc_slash.ts", 1, 5),
+        ("tq_fn", "tpl_quote.ts", 1, 5),
+        ("tn_fn", "tpl_nested.ts", 1, 5),
+        ("dyn_fn", "dyn_imp.ts", 1, 5),
+        ("dm_fn", "decl_mod.ts", 1, 5),
+        ("re_exp", "regex_exp.ts", 1, 5),
+        ("ex_fn", "extras.ts", 1, 20),
+        ("vue_fn", "App.vue", 3, 7),
+    ]
+    for c in cases {
+        let v = json_of(p, ["callers", c.0.clone(), "-C", "0", "--json"])?
+        if count_of(v, "total") != 1 { return false }
+        if field(item(v, "definitions", 0), "path") != c.1 || count_of(item(v, "definitions", 0), "start_line") != c.2 { return false }
+        if field(item(v, "callers", 0), "path") != c.1 || count_of(item(v, "callers", 0), "line") != c.3 { return false }
+    }
+
+    // 3. `import.meta.glob` call edge is preserved intact with exact callee name and line.
+    let glob_v = json_of(p, ["callers", "glob", "-C", "0", "-g", "extras.ts", "--json"])?
+    if count_of(glob_v, "total") != 1 || field(item(glob_v, "callers", 0), "callee") != "import.meta.glob" ||
+        count_of(item(glob_v, "callers", 0), "line") != 18 { return false }
+
+    // 4. Division `/` + real string does NOT eat `import realFoo from 'bar'`, and dynamic `import("./x")` is preserved.
+    let div_raw: [u8] = div_real_src
+    let .Some(div_ff) = extract_file_facts_safe("div_real.ts", div_raw) else { return false }
+    let saw_bar = false
+    for imp in div_ff.imports {
+        if imp.target == "bar" && imp.alias == "realFoo" && imp.line == 3 { saw_bar = true }
+    }
+    if !saw_bar || div_ff.file.size_bytes != div_raw.len() || div_ff.file.content_hash != live_content_hash(div_raw) { return false }
+    let div_callers = json_of(p, ["callers", "realFoo", "-C", "0", "-g", "div_real.ts", "--json"])?
+    if count_of(div_callers, "total") != 1 || count_of(item(div_callers, "callers", 0), "line") != 5 { return false }
+
+    let dyn_raw: [u8] = dyn_imp_src
+    let .Some(dyn_ff) = extract_file_facts_safe("dyn_imp.ts", dyn_raw) else { return false }
+    let saw_dyn = false
+    for imp in dyn_ff.imports {
+        if imp.target == "x" && imp.line == 3 && imp.is_relative { saw_dyn = true }
+    }
+    if !saw_dyn { return false }
+
+    // 5. `extract_file_facts_safe` preserves exact `size_bytes`, `line_count`, and `content_hash` on sanitized files.
+    let astra_raw: [u8] = astra_src
+    let .Some(astra_ff) = extract_file_facts_safe("repro.ts", astra_raw) else { return false }
+    astra_ff.file.size_bytes == astra_raw.len() && astra_ff.file.line_count == 5 &&
+        astra_ff.file.content_hash == live_content_hash(astra_raw)
+}
+
+/// All v2.8.0 torture checks (#62-#69), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -758,7 +858,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("cold/warm latency budget and MCP tools/list schema parity", v280_latency_schema_check("$at/perf")?),
      ("v2.8.0 QA blockers: stale cursors, pack reserves/routes, dep options/manifests, page_empty and MCP validation", v280_qa_regressions_check("$at/qa_reg")?),
      ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?),
-     ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?)]
+     ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?),
+     ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -896,5 +997,23 @@ test "v0701 scoped callers prefilter and actionable JSON bad_args messages" {
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-callers-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_callers_scope_and_json_err_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E checks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-js-san-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_js_sanitizer_check(canonical(dir.path())?)?
+        // Pure division followed by a real string & real ES static import needs zero edits.
+        let clean_div: [u8] = "const ratio = a / b;\nconst s = \"(\nimport foo from 'bar'\n)\";\nfoo()\n"
+        assert sanitize_js_slice(clean_div).is_none()
+        // Normal object literal and balanced generic/JSX inside `{}` need zero edits.
+        let clean_obj: [u8] = "const o = { a: 1, b: 2 };\nclass Box { id<T extends (x: number) => string>(v: T) { return v } }\n"
+        assert sanitize_js_slice(clean_obj).is_none()
+        // Astra regex + import.meta.env.DEV keeps exact line count.
+        let astra: [u8] = "export function foo() {}\nconst dev = /\"/.test(\"ok\") && (\n  import.meta.env.DEV\n)\nfoo()\n"
+        let .Some(san) = sanitize_js_slice(astra) else { assert false; return }
+        assert std.bytes.count_byte(san, '\n') == std.bytes.count_byte(astra, '\n')
     }
 }
