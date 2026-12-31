@@ -14,14 +14,28 @@ priv struct DepTarget {
     only: str = ""
 }
 
-priv struct DepHit {
+priv struct DepFile {
+    dep_idx: u64
     dep_name: str
-    ecosystem: str
-    version: str
     source: str
     path: str
-    line: u64
-    text: str
+}
+
+priv struct DepLooked {
+    file_idx: u64
+    searched: bool = false
+    total: u64 = 0
+    hits: Vec<Hit> = []
+    data: str = ""
+}
+
+priv struct DepPage {
+    rows: Vec<str> = []
+    used: u64 = 0
+    total: u64 = 0
+    files_searched: u64 = 0
+    more: bool = false
+    next_idx: u64 = 0
 }
 
 /// Extract quoted value after `key:` inside a `Dep { ... }` snippet from `package.blood`.
@@ -317,67 +331,122 @@ priv fn dep_matches_filter(name: str, filter: Vec<str>) -> bool {
     false
 }
 
-/// Search inside one resolved dependency package with its own isolated `Policy` and `bsafe.fence`.
-priv fn search_one_dep(p: Policy, q: Query, finder: Finder, glob: Filters, dep: DepTarget, spent: std.sync.Atomic<u64>, mut files_searched: u64, mut hits: Vec<DepHit>)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
-{
-    let own = Policy { root: dep.root.clone(), deny: p.deny.clone(), cache: p.cache.clone() }
-    let raw_paths: Vec<str> = if dep.only != "" {
-        [dep.only.clone()]
-    } else {
-        [f.path.clone() for f in checkout_files(own, glob, Walk { stat: false, ignore: false, nested: false })?]
-    }
-    let files = [path.clone() for path in raw_paths if !path.ends_with(".min.js") && glob.matches(path)]
-    let want_lang = if q.lang != "" { normalize_lang(q.lang) } else { "" }
-    let chunk_cap: u64 = if q.all_pages { 1000000 } else { 512 }
-    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
-    let rounds = std.tasks.par_map(make_chunks(files.len(), workers)) { span =>
-        let part: Vec<DepHit> = []
-        let scanned: u64 = 0
-        for idx in span.0..span.1 {
-            let path = files[idx]
-            if want_lang != "" {
-                let ext_lang = if is_markdown(path) { "markdown" } else { language(path) }
-                if ext_lang != "text" && ext_lang != want_lang { continue }
-            }
-            let data = try { working(own, path)? } catch { bgit.GitError { .. } => continue }
-            if want_lang != "" {
-                let actual = if is_markdown(path) { "markdown" } else { language_of(path, data) }
-                if actual != want_lang { continue }
-            }
-            scanned += 1
-            let found = find_lines(q, finder, data, 0, REGEX_FUEL, spent)
-            if found.total == 0 { continue }
-            let lines = std.text.lines_views(data)
-            for h in found.hits {
-                if h.line == 0 || h.line > lines.len() { continue }
-                let text = clip(lines[h.line - 1].to_owned(), 400)
-                part.push(DepHit {
-                    dep_name: dep.dep_name.clone(), ecosystem: dep.ecosystem.clone(), version: dep.version.clone(),
-                    source: dep.source.clone(), path: path.clone(), line: h.line, text,
-                })
-                if part.len() >= chunk_cap { break }
-            }
+/// Collect all eligible candidate files across resolved dependencies in deterministic `(dep_name, path, source)` order.
+priv fn collect_dep_files(p: Policy, filtered: Vec<DepTarget>, glob: Filters) -> Vec<DepFile> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let out: Vec<DepFile> = []
+    for dep_idx in 0..filtered.len() {
+        let dep = filtered[dep_idx]
+        let own = Policy { root: dep.root.clone(), deny: p.deny.clone(), cache: p.cache.clone() }
+        let raw_paths: Vec<str> = if dep.only != "" {
+            [dep.only.clone()]
+        } else {
+            [f.path.clone() for f in checkout_files(own, glob, Walk { stat: false, ignore: false, nested: false })?]
         }
-        (move part, scanned)
+        for path in raw_paths {
+            if path.ends_with(".min.js") || !glob.matches(path) { continue }
+            out.push(DepFile { dep_idx, dep_name: dep.dep_name.clone(), source: dep.source.clone(), path: path.clone() })
+        }
     }
-    let total_spent = spent.load(.Relaxed)
-    if total_spent > REGEX_FUEL {
-        fail bgit.bad_args("$REGEX_LIMIT_MESSAGE (spent $total_spent/$REGEX_FUEL work units in dependencies)")
+    out.sort_by { a, b =>
+        let c = a.dep_name.cmp(b.dep_name)
+        if c != .Equal { return c }
+        let c = a.path.cmp(b.path)
+        if c != .Equal { return c }
+        a.source.cmp(b.source)
     }
-    for pair in move rounds {
-        let (part, scanned) = move pair
-        files_searched += scanned
-        hits.append_move(move part)
+    move out
+}
+
+/// Format one dependency match row in JSON or plain text.
+priv fn format_dep_row(dep: DepTarget, path: str, line: u64, text: str, json: bool) -> str {
+    if json {
+        "{\"dep_name\":${quoted(dep.dep_name)},\"ecosystem\":${quoted(dep.ecosystem)},\"version\":${quoted(dep.version)},\"source\":${quoted(dep.source)},\"path\":${quoted(path)},\"line\":$line,\"text\":${quoted(text)}}"
+    } else {
+        "[${dep.dep_name} (${dep.source})] $path:$line:$text"
     }
 }
 
-priv fn order_dep_hits(a: DepHit, b: DepHit) -> std.Ordering {
-    let c = a.dep_name.cmp(b.dep_name)
-    if c != .Equal { return c }
-    let c = a.path.cmp(b.path)
-    if c != .Equal { return c }
-    a.line.cmp(b.line)
+/// Scan all dependency files in parallel rounds with exact total counting, zero per-file or per-chunk match drops,
+/// and exact index-offset pagination across arbitrary page boundaries.
+priv fn scan_dep_files(
+    p: Policy,
+    search_q: Query,
+    finder: Finder,
+    filtered: Vec<DepTarget>,
+    dep_files: Vec<DepFile>,
+    offset: u64,
+    lim: u64,
+    effective_cap: u64,
+) -> DepPage needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    let want_lang = if search_q.lang != "" { normalize_lang(search_q.lang) } else { "" }
+    let spent = std.sync.Atomic.new(0u64)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let page = DepPage {}
+    let base: u64 = 0
+    while base < dep_files.len() {
+        let n = std.num.min(dep_files.len() - base, ROUND)
+        let need_hits = !page.more
+        let scan_q = search_q.clone()
+        scan_q.limit = if need_hits { std.u64.MAX } else { 0u64 }
+        let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+            let part: Vec<DepLooked> = []
+            for fi in base + span.0..base + span.1 {
+                let df = dep_files[fi]
+                let dep = filtered[df.dep_idx]
+                let path = df.path
+                if want_lang != "" {
+                    let ext_lang = if is_markdown(path) { "markdown" } else { language(path) }
+                    if ext_lang != "text" && ext_lang != want_lang { continue }
+                }
+                let own = Policy { root: dep.root.clone(), deny: p.deny.clone(), cache: p.cache.clone() }
+                let data = try { working(own, path)? } catch { bgit.GitError { .. } => continue }
+                if want_lang != "" {
+                    let actual = if is_markdown(path) { "markdown" } else { language_of(path, data) }
+                    if actual != want_lang { continue }
+                }
+                let found = find_lines(scan_q, finder, data, 0, REGEX_FUEL, spent)
+                let keep_data = if need_hits && !found.hits.is_empty() { move data } else { "" }
+                part.push(DepLooked { file_idx: fi, searched: true, total: found.total, hits: found.hits, data: move keep_data })
+            }
+            move part
+        }
+        let total_spent = spent.load(.Relaxed)
+        if total_spent > REGEX_FUEL {
+            fail bgit.bad_args("$REGEX_LIMIT_MESSAGE (spent $total_spent/$REGEX_FUEL work units in dependencies)")
+        }
+        for part in move rounds {
+            for item in move part {
+                if item.searched { page.files_searched += 1 }
+                if item.total == 0 { continue }
+                let file_start = page.total
+                let file_end = page.total + item.total
+                page.total = file_end
+                if page.more || file_end <= offset { continue }
+                let local_start = if offset > file_start { offset - file_start } else { 0u64 }
+                let lines = std.text.lines_views(item.data)
+                let df = dep_files[item.file_idx]
+                let dep = filtered[df.dep_idx]
+                for li in local_start..item.hits.len() {
+                    let global_idx = file_start + li
+                    let h = item.hits[li]
+                    if h.line == 0 || h.line > lines.len() { continue }
+                    if page.rows.len() >= lim { page.more = true; page.next_idx = global_idx; break }
+                    let text = clip(lines[h.line - 1].to_owned(), 400)
+                    let row = format_dep_row(dep, df.path, h.line, text, search_q.json)
+                    let extra: u64 = if !page.rows.is_empty() { 1 } else { 0 }
+                    if page.used + row.len() + extra > effective_cap {
+                        page.more = true
+                        page.next_idx = global_idx
+                        break
+                    }
+                    page.used += row.len() + extra
+                    page.rows.push(move row)
+                }
+            }
+        }
+        base += n
+    }
+    move page
 }
 
 /// Package dependency search (`bcode deps-search` / `bcode search --deps` / MCP `code_deps_search`).
@@ -416,48 +485,27 @@ fn deps_search_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, 
     )
     let pc = decode_page_cursor(search_q.cursor, req)?
 
-    let spent = std.sync.Atomic.new(0u64)
-    let files_searched: u64 = 0
-    let hits: Vec<DepHit> = []
     let deps_searched: Vec<str> = []
     for dep in filtered {
         if !deps_searched.contains(dep.dep_name) { deps_searched.push(dep.dep_name.clone()) }
-        search_one_dep(p, search_q, finder, glob, dep, spent, mut files_searched, mut hits)?
     }
-    hits.sort_by(order_dep_hits)
-
-    let total = hits.len()
-    let rows: Vec<str> = []
-    let used: u64 = 0
-    let more = false
-    let next_idx: u64 = 0
+    let dep_files = collect_dep_files(p, filtered, glob)?
     let effective_cap = if search_q.all_pages { all_pages_cap(p) } else { cap }
-    let lim = if search_q.all_pages { 1000000u64 } else if search_q.limit == 0 { 100u64 } else { search_q.limit }
-    for idx in pc.offset..hits.len() {
-        if rows.len() >= lim { more = true; next_idx = idx; break }
-        let h = hits[idx]
-        let row = if search_q.json {
-            "{\"dep_name\":${quoted(h.dep_name)},\"ecosystem\":${quoted(h.ecosystem)},\"version\":${quoted(h.version)},\"source\":${quoted(h.source)},\"path\":${quoted(h.path)},\"line\":${h.line},\"text\":${quoted(h.text)}}"
-        } else {
-            "[${h.dep_name} (${h.source})] ${h.path}:${h.line}:${h.text}"
-        }
-        let extra: u64 = if !rows.is_empty() { 1 } else { 0 }
-        if used + row.len() + extra > effective_cap { more = true; next_idx = idx; break }
-        used += row.len() + extra
-        rows.push(move row)
-    }
-    if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
-    let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
+    let lim = if search_q.all_pages { std.num.max(search_q.limit, 1000000u64) } else if search_q.limit == 0 { 100u64 } else { search_q.limit }
+    let page = scan_dep_files(p, search_q, finder, filtered, dep_files, pc.offset, lim, effective_cap)?
+
+    if page.more && page.rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
+    let next_tok = if page.more && page.next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: page.next_idx }) } else { "" }
     let mode = if search_q.regex { "regex" } else { "literal" }
     if !search_q.json {
-        if rows.is_empty() { return "0 matches across ${deps_searched.len()} dependencies ($files_searched files)" }
-        let body = std.text.join(rows, "\n")
-        if more && next_tok != "" {
-            return "$body\n[truncated: ${rows.len()} of $total matches shown. Next page: --cursor $next_tok]"
+        if page.rows.is_empty() { return "0 matches across ${deps_searched.len()} dependencies (${page.files_searched} files)" }
+        let body = std.text.join(page.rows, "\n")
+        if page.more && next_tok != "" {
+            return "$body\n[truncated: ${page.rows.len()} of ${page.total} matches shown. Next page: --cursor $next_tok]"
         }
         return body
     }
-    let capped_kv = if search_q.all_pages && more { "\"all_pages_capped\":true," } else { "" }
+    let capped_kv = if search_q.all_pages && page.more { "\"all_pages_capped\":true," } else { "" }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"matches\":[${std.text.join(rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"mode\":${quoted(mode)},\"deps_searched\":${std.json.encode(deps_searched)},\"deps_unresolved\":${std.json.encode(unres_filtered)},\"files_searched\":$files_searched,$capped_kv\"tokens\":$used,\"truncated\":$more$next_cur}"
+    "{\"matches\":[${std.text.join(page.rows, ",")}],\"count\":${page.rows.len()},\"returned\":${page.rows.len()},\"total\":${page.total},\"mode\":${quoted(mode)},\"deps_searched\":${std.json.encode(deps_searched)},\"deps_unresolved\":${std.json.encode(unres_filtered)},\"files_searched\":${page.files_searched},$capped_kv\"tokens\":${page.used},\"truncated\":${page.more}$next_cur}"
 }

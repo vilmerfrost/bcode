@@ -267,7 +267,7 @@ priv fn read_next_cursor(req: str, file_sha: str, base_slice: u64, part: Page) -
 /// Which text of a failure may be shown: usage errors, and the fixed notices that name no path.
 fn failure_text(code: bgit.Code, message: str) -> str { if code is .BadArgs || code is .Refused && read_notice(message) { message.clone() } else { "" } }
 
-struct Piece { path: str, real: str = "", extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, size: u64 = 0, error: str = "", why: str = "", req: str = "" }
+struct Piece { path: str, real: str = "", extra: str = "", want: Vec<(u64, u64)> = [], file: u64 = 0, full: u64 = 0, size: u64 = 0, error: str = "", why: str = "", req: str = "" }
 
 /// Shares of `cap`: small wants are met in full, and the large ones split the rest evenly.
 fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
@@ -281,6 +281,19 @@ fn shares(wants: Vec<u64>, cap: u64) -> Vec<u64> {
         left -= give
     }
     move out
+}
+
+/// Exact minimum total `--max-tokens` budget under which `shares` allocates at least `needed[i]` bytes
+/// to every `page_empty` target `i` in a batch read.
+fn batch_retry_budget(full_sizes: Vec<u64>, needed: Vec<u64>) -> u64 {
+    let req: u64 = 0
+    for i in 0..needed.len() {
+        if needed[i] == 0 { continue }
+        let sum: u64 = 0
+        for sz in full_sizes { sum += std.num.min(sz, needed[i]) }
+        if sum > req { req = sum }
+    }
+    req
 }
 
 /// Several targets in one answer, in the order they were asked for. One that fails says so in its place and the others
@@ -314,8 +327,9 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             one.file = at
             one.extra = "\"sha256\":${quoted(digests[at])},\"bytes\":${texts[at].len()},${resolved_key(p, t.path, path)}$extra"
             one.req = read_cursor_req(p, path, ask)
-            let whole = page(one.want, texts[at], cap)
-            one.size = if whole.cut { cap } else { whole.body.len() }
+            let full = wanted_bytes(one.want, texts[at])
+            one.full = full
+            one.size = std.num.min(full, cap)
         } catch { bgit.GitError { code, message } => {
             one.error = code.slug()
             one.why = failure_text(code, message)
@@ -324,6 +338,22 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
         pieces.push(move one)
     }
     let budget = shares([one.size for one in pieces], cap)
+    let parts: Vec<Page> = []
+    let needed: Vec<u64> = []
+    for i in 0..pieces.len() {
+        let one = pieces[i]
+        if one.error != "" {
+            parts.push(Page {})
+            needed.push(0)
+            continue
+        }
+        let part = page(one.want, texts[one.file], budget[i])
+        let need = if part.cut && part.spans.is_empty() { part.needed_bytes } else { 0u64 }
+        parts.push(move part)
+        needed.push(need)
+    }
+    let batch_needed = batch_retry_budget([one.full for one in pieces], needed)
+    let cap_limit = max_budget(p)
     let rows: Vec<str> = []
     let used: u64 = 0
     let cut = false
@@ -334,11 +364,11 @@ fn batch_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
             rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":${quoted(one.error)},\"message\":${quoted(why)}}" } else { "==> ${one.path} <==\n[error: $why]\n" })
             continue
         }
-        let part = page(one.want, texts[one.file], budget[i])
+        let part = parts[i]
         if part.cut && part.spans.is_empty() {
             cut = true
             failed += 1
-            let msg = page_empty_message(part, max_budget(p))
+            let msg = batch_page_empty_message(part, batch_needed, cap_limit)
             rows.push(if q.json { "{\"path\":${quoted(one.path)},\"error\":\"bad_args\",\"code\":\"page_empty\",\"message\":${quoted(msg)}}" } else { "==> ${one.path} <==\n[error: $msg]\n" })
             continue
         }
@@ -416,4 +446,21 @@ test "symbols by full, parent, Vitest describe and last name" {
 test "a batch budget meets small wants first" {
     assert shares([10, 100, 1000], 300) == [10, 100, 190] && shares([500, 500], 300) == [150, 150]
     assert shares([], 5) == [] && shares([7, 0], 5) == [5, 0]
+    // Verify batch_retry_budget gives the exact minimum budget so every page_empty target succeeds.
+    assert batch_retry_budget([100000, 100000], [100000, 100000]) == 200000
+    assert shares([100000, 100000], 200000) == [100000, 100000]
+    assert batch_retry_budget([50, 100000], [0, 100000]) == 100050
+    assert shares([50, 100000], 100050) == [50, 100000]
+    assert batch_retry_budget([50, 200000, 100000], [0, 0, 100000]) == 200050
+    assert shares([50, 200000, 100000], 200050)[2] == 100000
+    assert batch_retry_budget([100000, 150000], [100000, 150000]) == 250000
+    assert shares([100000, 150000], 250000) == [100000, 150000]
+    assert batch_retry_budget([0, 100000], [0, 100000]) == 100000
+    let p_empty = Page { cut: true, needed_bytes: 100000, needed_line: 1 }
+    let ok_msg = batch_page_empty_message(p_empty, 200000, 4194304)
+    assert ok_msg.contains("--max-tokens 200000") && cursor_error_code(ok_msg) == "page_empty"
+    let cap_msg = batch_page_empty_message(p_empty, 200000, 100000)
+    assert !cap_msg.contains("--max-tokens") && cap_msg.contains("100000 bytes") && cap_msg.contains("read one file at a time") && cursor_error_code(cap_msg) == "page_empty"
+    let hard_msg = batch_page_empty_message(p_empty, 200000, 50000)
+    assert !hard_msg.contains("--max-tokens") && !hard_msg.contains("one file at a time") && hard_msg.contains("50000 bytes")
 }

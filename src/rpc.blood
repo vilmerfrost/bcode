@@ -17,7 +17,7 @@ fn tool_fields(i: u64) -> Vec<str> {
         "package symbol cursor",
         "scope base paths cursor",
         "symbol path paths glob exclude_glob context context_lines limit ref cursor",
-        "pattern patterns dep glob exclude_glob regex ignore_case max_matches limit cursor",
+        "pattern patterns dep glob exclude_glob lang regex ignore_case max_matches limit all_pages cursor",
     ]
     "${fields[i]} root max_tokens".split(" ")
 }
@@ -284,6 +284,8 @@ priv fn configure_deps_search_rpc(v: std.json.Value, mut q: Query) fails { bgit.
     } else if q.arg != "" { q.patterns.push(q.arg.clone()) }
     if q.arg == "" { fail bgit.bad_args("missing required argument pattern") }
     q.dep_filter = str_or_array(v, "dep")?
+    q.lang = field(v, "lang")
+    q.all_pages = flag(v, "all_pages")
 }
 
 fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {

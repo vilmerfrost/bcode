@@ -191,7 +191,7 @@ Send one JSON-RPC 2.0 object per line on stdin, up to 1 MiB. Responses go to std
 - `code_search`: `pattern`, `patterns`, `path`, `paths`, `glob`, `exclude_glob`, `regex`, `mode` (`literal`|`regex`; `ast` is explicitly rejected), `ref`, `max_matches`, `files_only`, `ignore_case`, `case_sensitive`, `lang`, `context`, `context_lines`, `before_context`, `after_context`, `group_by_file`, `include_symbols`, `changed_only`, `base`, `deps`, `dep`, `no_total`, `all_pages`, `cursor`, `root`, `max_tokens`.
 - `code_pack`: `task`, `route`, `symbol`, `symbols`, `must_include`, `reserve_tests_pct`, `reserve_docs_pct`, `glob`, `paths`, `ref`, `budget`, `cursor`, `root`, `max_tokens`.
 - `code_callers`: `symbol`, `path`, `paths`, `glob`, `exclude_glob`, `context`, `context_lines`, `limit`, `ref`, `cursor`, `root`, `max_tokens`.
-- `code_deps_search`: `pattern`, `patterns`, `dep`, `glob`, `exclude_glob`, `regex`, `ignore_case`, `max_matches`, `limit`, `cursor`, `root`, `max_tokens`.
+- `code_deps_search`: `pattern`, `patterns`, `dep`, `glob`, `exclude_glob`, `lang`, `regex`, `ignore_case`, `max_matches`, `limit`, `all_pages`, `cursor`, `root`, `max_tokens`.
 - `code_outline`: `path`, `paths`, `ref`, `start_line`, `kind`, `min_lines`, `cursor`, `root`, `max_tokens`.
 - `code_check`: `scope` (`all`|`changed`|`staged`|`dirty`), `base`, `paths`, `cursor`, `root`, `max_tokens`.
 - `git_inspect`: 13 actions including `summary`, `show-stat`, `diff-check` and filtered/snapshot-paginated `worktrees` (`branch`, `path_filter`, `locked`, `prunable`, `cursor`).

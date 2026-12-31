@@ -242,7 +242,7 @@ priv fn match_sub(sf: SubFinder, line_bytes: [u8], line_str: view str, is_regex:
 priv fn find_lines_multi(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.sync.Atomic<u64>) -> Found {
     let n_pats = f.multi.len()
     let out = Found { per_pattern: Vec.filled(n_pats, 0u64) }
-    let keep = if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
+    let keep = if q.limit == std.u64.MAX { std.u64.MAX } else if q.limit == 0 { 0u64 } else if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
     // Quick whole-file prefilter: mark which patterns can possibly appear in this file.
     let active = Vec.filled(n_pats, false)
     let any_active = false
@@ -303,7 +303,7 @@ fn find_lines(q: Query, f: Finder, data: str, done: u64, limit: u64, spent: std.
     if !f.multi.is_empty() { return find_lines_multi(q, f, data, done, limit, spent) }
     let out = Found {}
     // A few more than the limit, for rows that turn out too long to show.
-    let keep = if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
+    let keep = if q.limit == std.u64.MAX { std.u64.MAX } else if q.limit == 0 { 0u64 } else if q.limit > 1000000 { 1000064u64 } else { q.limit + 64 }
     let jump = f.needle != "" || !q.regex
     let bytes: [u8] = data
     let n: u64 = 1

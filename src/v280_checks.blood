@@ -432,8 +432,159 @@ fn v280_qa_regressions_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Ta
         bad_request(p4, "code_read", r#"{"path":"src/main.blood","lines":"   "}"#)
 }
 
-/// #67: Long-line Unicode `read` with explicit `--max-tokens`, honest `page_empty` advice, and >25k-match `--all-pages` search.
-fn v280_long_line_all_pages_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+/// Torture #67 sub-check: two 100 KB single-line batch `read` advice & ceiling honesty (CLI & MCP).
+priv fn v0701_batch_read_advice_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let dir = "$base/batch_read"
+    std.sys.Fs.make_dir_all(dir)?
+    let a_bytes = std.bytes.Bytes.with_capacity(100000)
+    let b_bytes = std.bytes.Bytes.with_capacity(100000)
+    for _ in 0u64..100000 { a_bytes.push_byte('a'); b_bytes.push_byte('b') }
+    let a_txt = bcode.util.text(a_bytes)
+    let b_txt = bcode.util.text(b_bytes)
+    let a_sha = sha256_hex(a_txt)
+    let b_sha = sha256_hex(b_txt)
+    std.sys.write_text("$dir/long.txt", a_txt)?
+    std.sys.write_text("$dir/other.txt", b_txt)?
+    let p = Policy { root: dir.clone() }
+
+    // Default budget and `--max-tokens 100000` both fail `page_empty` and recommend `--max-tokens 200000`.
+    let fail_cases: Vec<Vec<str>> = [
+        ["read", "long.txt", "other.txt", "--json"],
+        ["read", "long.txt", "other.txt", "--max-tokens", "100000", "--json"],
+    ]
+    for args in fail_cases {
+        let failed: u64 = 0
+        let notice: str = ""
+        let raw = execute_counted(p, options(args)?.q, mut notice, mut failed)?
+        let v = std.json.Value.parse_bytes(raw) ?? return false
+        if failed != 2 || count_of(v, "errors") != 2 { return false }
+        for idx in 0u64..2 {
+            let f = item(v, "files", idx)
+            let msg = field(f, "message")
+            if field(f, "code") != "page_empty" || !msg.contains("--max-tokens 200000") || msg.contains("--max-tokens 100000") {
+                return false
+            }
+        }
+    }
+    // Executing the exact recommended `--max-tokens 200000` succeeds with zero errors and exact bytes.
+    let ok_failed: u64 = 0
+    let ok_notice: str = ""
+    let ok_raw = execute_counted(p, options(["read", "long.txt", "other.txt", "--max-tokens", "200000", "--json"])?.q, mut ok_notice, mut ok_failed)?
+    let ok_v = std.json.Value.parse_bytes(ok_raw) ?? return false
+    if ok_failed != 0 || count_of(ok_v, "errors") != 0 || count_of(ok_v, "tokens") != 200000 || flag(ok_v, "truncated") { return false }
+    if field(item(ok_v, "files", 0), "sha256") != a_sha || field(item(ok_v, "files", 1), "sha256") != b_sha { return false }
+
+    // MCP batch `code_read` parity (default fails recommending 200000; 200000 succeeds).
+    let mcp_fail = tool_json(rpc_tool(p, "code_read", r#"{"slices":[{"path":"long.txt"},{"path":"other.txt"}]}"#))
+    if count_of(mcp_fail, "errors") != 2 || !field(item(mcp_fail, "files", 0), "message").contains("--max-tokens 200000") { return false }
+    let mcp_ok = tool_json(rpc_tool(p, "code_read", r#"{"slices":[{"path":"long.txt"},{"path":"other.txt"}],"max_tokens":200000}"#))
+    if count_of(mcp_ok, "errors") != 0 || count_of(mcp_ok, "tokens") != 200000 || flag(mcp_ok, "truncated") { return false }
+
+    // With `bcode.toml` `max_tokens = 100000`, batch read NEVER suggests an impossible `--max-tokens` retry,
+    // reports the ceiling honestly, suggests reading one file at a time, and single-file read succeeds!
+    std.sys.write_text("$dir/bcode.toml", "max_tokens = 100000\n")?
+    let capped_p = policy(dir, "")?
+    let cap_failed: u64 = 0
+    let cap_notice: str = ""
+    let cap_raw = execute_counted(capped_p, options(["read", "long.txt", "other.txt", "--json"])?.q, mut cap_notice, mut cap_failed)?
+    let cap_v = std.json.Value.parse_bytes(cap_raw) ?? return false
+    if cap_failed != 2 || count_of(cap_v, "errors") != 2 { return false }
+    let cap_msg = field(item(cap_v, "files", 0), "message")
+    if field(item(cap_v, "files", 0), "code") != "page_empty" || cap_msg.contains("--max-tokens") ||
+        !cap_msg.contains("100000 bytes") || !cap_msg.contains("read one file at a time") {
+        return false
+    }
+    let mcp_cap = tool_json(rpc_tool(capped_p, "code_read", r#"{"slices":[{"path":"long.txt"},{"path":"other.txt"}]}"#))
+    if field(item(mcp_cap, "files", 0), "message").contains("--max-tokens") || !field(item(mcp_cap, "files", 0), "message").contains("read one file at a time") {
+        return false
+    }
+    let solo = json_of(capped_p, ["read", "long.txt", "--json"])?
+    field(solo, "sha256") == a_sha && count_of(solo, "tokens") == 100000 && !flag(solo, "truncated")
+}
+
+/// Torture #67 sub-check: `deps-search` on 1,000-line Node dep (`--all-pages` + bounded `max_tokens = 400` cursor walk, CLI & MCP).
+priv fn v0701_deps_search_pagination_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let dir = "$base/deps_1k"
+    let dep_dir = "$dir/node_modules/bigdep"
+    std.sys.Fs.make_dir_all(dep_dir)?
+    std.sys.write_text("$dir/package.json", r#"{"name":"demo","dependencies":{"bigdep":"1.0.0"}}"#)?
+    std.sys.write_text("$dep_dir/package.json", r#"{"name":"bigdep","version":"1.0.0"}"#)?
+    let body = std.bytes.Bytes.with_capacity(13000)
+    for _ in 0u64..1000 { body.push_str("let foo = 1\n") }
+    std.sys.write_text("$dep_dir/index.js", bcode.util.text(body))?
+    let p = Policy { root: dir.clone() }
+
+    // 1. Uncapped `--all-pages` returns all 1,000/1,000 (`truncated: false`, `next_cursor: null`) across CLI & MCP.
+    let cli_all = json_of(p, ["deps-search", "let ", "--all-pages", "--json"])?
+    if count_of(cli_all, "count") != 1000 || count_of(cli_all, "returned") != 1000 || count_of(cli_all, "total") != 1000 ||
+        flag(cli_all, "truncated") || field(cli_all, "next_cursor") != "" {
+        return false
+    }
+    let mcp_all = tool_json(rpc_tool(p, "code_deps_search", r#"{"pattern":"let ","all_pages":true}"#))
+    if count_of(mcp_all, "returned") != 1000 || count_of(mcp_all, "total") != 1000 || flag(mcp_all, "truncated") || field(mcp_all, "next_cursor") != "" {
+        return false
+    }
+    let mcp_search_all = tool_json(rpc_tool(p, "code_search", r#"{"pattern":"let ","deps":true,"all_pages":true}"#))
+    if count_of(mcp_search_all, "returned") != 1000 || count_of(mcp_search_all, "total") != 1000 || flag(mcp_search_all, "truncated") {
+        return false
+    }
+
+    // 2. Bounded `bcode.toml` `max_tokens = 400` + `--all-pages -m 1000`, then resume cursor cleanly to 1,000/1,000.
+    std.sys.write_text("$dir/bcode.toml", "max_tokens = 400\n")?
+    let capped_p = policy(dir, "")?
+    let p1 = json_of(capped_p, ["deps-search", "let ", "--all-pages", "-m", "1000", "--json"])?
+    if count_of(p1, "total") != 1000 || !flag(p1, "truncated") || !flag(p1, "all_pages_capped") || count_of(p1, "returned") <= 512 {
+        return false
+    }
+    let expect_line: u64 = 1
+    let p1_matches = p1.get("matches") ?? return false
+    for idx in 0..p1_matches.len() {
+        let row = p1_matches.at(idx) ?? return false
+        if count_of(row, "line") != expect_line { return false }
+        expect_line += 1
+    }
+    let cur = field(p1, "next_cursor")
+    if !cur.starts_with("bcur_v1_") { return false }
+    let steps: u64 = 0
+    while cur != "" {
+        steps += 1
+        if steps > 600 { return false }
+        let nxt = json_of(capped_p, ["deps-search", "let ", "-m", "1000", "--cursor", cur.clone(), "--json"])?
+        if count_of(nxt, "total") != 1000 || count_of(nxt, "returned") == 0 { return false }
+        let ms = nxt.get("matches") ?? return false
+        for idx in 0..ms.len() {
+            let row = ms.at(idx) ?? return false
+            if count_of(row, "line") != expect_line { return false }
+            expect_line += 1
+        }
+        cur = field(nxt, "next_cursor")
+    }
+    if expect_line != 1001 { return false }
+
+    // 3. Full bounded MCP `code_deps_search` cursor walk (`max_tokens = 400`, `max_matches = 1000`) from page 1 to 1,000/1,000.
+    let mcp_line: u64 = 1
+    let mcp_cur: str = ""
+    let mcp_steps: u64 = 0
+    loop {
+        mcp_steps += 1
+        if mcp_steps > 700 { return false }
+        let arg = if mcp_cur == "" { r#"{"pattern":"let ","max_matches":1000}"# } else { "{\"pattern\":\"let \",\"max_matches\":1000,\"cursor\":${quoted(mcp_cur)}}" }
+        let page = tool_json(rpc_tool(capped_p, "code_deps_search", arg))
+        if count_of(page, "total") != 1000 || count_of(page, "returned") == 0 { return false }
+        let ms = page.get("matches") ?? return false
+        for idx in 0..ms.len() {
+            let row = ms.at(idx) ?? return false
+            if count_of(row, "line") != mcp_line { return false }
+            mcp_line += 1
+        }
+        mcp_cur = field(page, "next_cursor")
+        if mcp_cur == "" { break }
+    }
+    mcp_line == 1001
+}
+
+/// #67: Long-line Unicode `read` (single & batch advice), honest `page_empty`, >25k-match `--all-pages`, and 1k-match `deps-search` pagination.
+fn v280_long_line_all_pages_check(base: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let root = "$base/v0701_polish"
     std.sys.Fs.make_dir_all(root)?
 
@@ -520,12 +671,15 @@ fn v280_long_line_all_pages_check(base: str) -> bool needs { std.sys.Fs, std.tas
     }
     // MCP `code_search` with `all_pages: true` also returns all 30,000 matches cleanly.
     let mcp_all = tool_json(rpc_tool(p, "code_search", r#"{"pattern":"let ","glob":"*.blood","all_pages":true}"#))
-    count_of(mcp_all, "returned") == 30000 && count_of(mcp_all, "total") == 30000 &&
-        !flag(mcp_all, "truncated") && field(mcp_all, "next_cursor") == ""
+    if count_of(mcp_all, "returned") != 30000 || count_of(mcp_all, "total") != 30000 ||
+        flag(mcp_all, "truncated") || field(mcp_all, "next_cursor") != "" {
+        return false
+    }
+    v0701_batch_read_advice_check(root)? && v0701_deps_search_pagination_check(root)?
 }
 
 /// All v2.8.0 torture checks (#62-#67), each in its own isolated folder.
-fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+fn v280_torture(base: str) -> Vec<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
     let at = "$base/v280"
     [("F33 seeded pack (--route/--symbol/--must-include/reserves) and deps-search", v280_pack_deps_check("$at/pack_deps")?),
      ("L08 repo-relative --glob and --lines START..END alias", v280_l08_glob_lines_check("$at/l08")?),
@@ -634,6 +788,33 @@ test "v0701 100 KB Unicode long-line read and 30k-match --all-pages CLI and MCP"
             assert run_counted(["read", "long.txt", "--lines", "1..1", "--max-tokens", "200000", "--repo", r.clone(), "--json"], bytes) == 0
             let ok_out = std.sys.Stdio.Capture.stdout_text()?
             assert ok_out.contains("\"truncated\":false") && ok_out.contains("\"returned\":1")
+            // Batch read exit-code & ceiling verification via CLI.
+            let batch_r = "$r/batch_read"
+            std.sys.Fs.remove("$batch_r/bcode.toml")?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["read", "long.txt", "other.txt", "--repo", batch_r.clone(), "--json"], bytes) == 2
+            let batch_err = std.sys.Stdio.Capture.stdout_text()?
+            assert batch_err.contains("\"code\":\"page_empty\"") && batch_err.contains("--max-tokens 200000")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["read", "long.txt", "other.txt", "--max-tokens", "200000", "--repo", batch_r.clone(), "--json"], bytes) == 0
+            let batch_ok = std.sys.Stdio.Capture.stdout_text()?
+            assert batch_ok.contains("\"errors\":0") && batch_ok.contains("\"truncated\":false")
+            std.sys.write_text("$batch_r/bcode.toml", "max_tokens = 100000\n")?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["read", "long.txt", "other.txt", "--repo", batch_r.clone(), "--json"], bytes) == 2
+            let batch_cap = std.sys.Stdio.Capture.stdout_text()?
+            assert batch_cap.contains("\"code\":\"page_empty\"") && !batch_cap.contains("--max-tokens") && batch_cap.contains("read one file at a time")
+            // `deps-search --all-pages` returns all 1,000/1,000 via CLI.
+            let dep_r = "$r/deps_1k"
+            std.sys.Fs.remove("$dep_r/bcode.toml")?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_counted(["deps-search", "let ", "--all-pages", "--repo", dep_r.clone(), "--json"], bytes) == 0
+            let dep_ok = std.sys.Stdio.Capture.stdout_text()?
+            assert dep_ok.contains("\"returned\":1000,\"total\":1000") && dep_ok.contains("\"truncated\":false")
         }
     }
 }

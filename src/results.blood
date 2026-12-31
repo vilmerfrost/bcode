@@ -77,6 +77,26 @@ fn page(want: Vec<(u64, u64)>, data: str, cap: u64) -> Page {
     move out
 }
 
+/// Exact byte length that `page(want, data, ...)` emits when uncapped.
+fn wanted_bytes(want: Vec<(u64, u64)>, data: str) -> u64 {
+    let lines = std.text.split_views(data, "\n")
+    let total: u64 = if data.is_empty() || data.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+    let bytes: u64 = 0
+    let ends_nl = false
+    for span in want {
+        let start = span.0
+        let end = std.num.min(total, span.1)
+        if start > end { continue }
+        for i in start - 1..end {
+            let separator = bytes > 0 && !ends_nl
+            let newline = i + 1 < lines.len()
+            bytes += lines[i].len() + (if separator { 1 } else { 0 }) + (if newline { 1 } else { 0 })
+            ends_nl = newline
+        }
+    }
+    bytes
+}
+
 /// Actionable, path-free `page_empty` message: suggests an exact working `--max-tokens` value ONLY when it fits within `max_cap`,
 /// and otherwise honestly reports the active ceiling without sending the caller into a futile retry loop.
 fn page_empty_message(part: Page, max_cap: u64) -> str {
@@ -85,6 +105,24 @@ fn page_empty_message(part: Page, max_cap: u64) -> str {
         return "$PAGE_EMPTY (line ${part.needed_line} needs ${part.needed_bytes} bytes; retry with --max-tokens ${part.needed_bytes})"
     }
     "$PAGE_EMPTY_PREFIX: line ${part.needed_line} needs ${part.needed_bytes} bytes, exceeding the maximum allowed budget of $max_cap bytes"
+}
+
+/// Actionable, path-free `page_empty` message for a multi-target batch `read`, accounting for per-target budget sharing.
+/// Suggests `--max-tokens <batch_needed>` ONLY when retrying the batch with that exact budget fits within `max_cap`.
+/// When the batch exceeds `max_cap`, reports the active ceiling honestly and suggests reading one file at a time if single-file fits.
+fn batch_page_empty_message(part: Page, batch_needed: u64, max_cap: u64) -> str {
+    if part.needed_bytes == 0 { return PAGE_EMPTY }
+    let need = std.num.max(part.needed_bytes, batch_needed)
+    if need <= max_cap {
+        if need == part.needed_bytes {
+            return "$PAGE_EMPTY (line ${part.needed_line} needs ${part.needed_bytes} bytes; retry with --max-tokens $need)"
+        }
+        return "$PAGE_EMPTY (line ${part.needed_line} needs ${part.needed_bytes} bytes; batch needs $need bytes; retry with --max-tokens $need)"
+    }
+    if part.needed_bytes <= max_cap {
+        return "$PAGE_EMPTY_PREFIX: line ${part.needed_line} needs ${part.needed_bytes} bytes (batch needs $need bytes, exceeding the maximum allowed budget of $max_cap bytes; read one file at a time)"
+    }
+    "$PAGE_EMPTY_PREFIX: line ${part.needed_line} needs ${part.needed_bytes} bytes (batch needs $need bytes), exceeding the maximum allowed budget of $max_cap bytes"
 }
 
 /// Count lines returned in `page.spans`.
