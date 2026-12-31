@@ -55,6 +55,7 @@ priv fn split_git_scope(p: Policy, q: Query) -> ScopeSplit needs { std.sys.Fs } 
 priv enum ScopedRead {
     Text { data: str }
     InvalidUtf8
+    EncodingError { line: u64, message: str }
     NonUtf8Encoding
     Binary
     Oversized
@@ -66,6 +67,7 @@ priv struct CheckReadStats {
     scanned: u64 = 0
     oversized: u64 = 0
     invalid_utf8: u64 = 0
+    invalid_encoding: u64 = 0
     non_utf8_encoding: u64 = 0
     binary: u64 = 0
     unreadable: u64 = 0
@@ -80,21 +82,91 @@ priv fn is_pep263_enc_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
 }
 
-/// True when the normalized PEP 263 encoding name denotes UTF-8 (`utf-8`, `utf8`, `utf_8`, `u8`, `utf-8-sig`).
-priv fn is_utf8_encoding_name(raw: [u8]) -> bool {
-    let norm: Vec<u8> = []
-    for b in raw {
-        if b == '-' || b == '_' { continue }
-        norm.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    std.bytes.eq(norm, "utf8") || std.bytes.eq(norm, "u8") || std.bytes.eq(norm, "utf8sig")
+priv fn has_utf8_bom(data: [u8]) -> bool {
+    data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
 }
 
-/// Inspect the first 2 raw lines of a Python file for a PEP 263 non-UTF-8 coding comment (`coding[:=]\s*[-\w.]+`).
-/// Files with a UTF-8 BOM or an explicit UTF-8 declaration return `false` so invalid UTF-8 still reports an error.
-priv fn pep263_non_utf8_declared(data: [u8]) -> bool {
-    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return false }
-    let pos: u64 = 0
+priv fn has_non_ascii(data: [u8], from: u64) -> bool {
+    for i in from..data.len() {
+        if data[i] >= 0x80 { return true }
+    }
+    false
+}
+
+/// Normalize a PEP 263 encoding name: lowercase ASCII and collapse runs of `-`/`_`/`.` to `_`.
+priv fn normalize_pep263_name(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_us = false
+    for b in raw {
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    bcode.util.text(out)
+}
+
+@derive(Copy, Eq)
+priv enum Pep263Kind { Utf8, Ascii, KnownNonUtf8, Unknown }
+
+priv fn is_known_iso8859(norm: str) -> bool {
+    let tail = if norm.starts_with("iso_8859_") { norm[9..] }
+        else if norm.starts_with("iso8859_") { norm[8..] }
+        else { return false }
+    let n = std.text.parse_u64(tail) ?? 0
+    n >= 1 && n <= 16
+}
+
+priv fn is_known_win_cp(norm: str) -> bool {
+    let tail = if norm.starts_with("windows_125") { norm[11..] }
+        else if norm.starts_with("windows125") { norm[10..] }
+        else if norm.starts_with("cp125") { norm[5..] }
+        else { return false }
+    tail.len() == 1 && tail.byte(0) >= '0' && tail.byte(0) <= '8'
+}
+
+/// Classify a normalized PEP 263 Python encoding name into UTF-8, ASCII, known standard non-UTF-8, or unknown.
+priv fn classify_pep263_name(norm: str) -> Pep263Kind {
+    match norm {
+        "utf_8" | "utf8" | "u8" | "utf" | "utf_8_sig" | "utf8_sig" | "cp65001" | "csutf8" | "utf8_ucs2" | "utf8_ucs4" => return .Utf8,
+        "ascii" | "us_ascii" | "ansi_x3_4_1968" | "646" | "csascii" | "ibm367" | "iso646_us" | "iso_ir_6" | "us" | "cp367" => return .Ascii,
+        _ => {}
+    }
+    if is_known_iso8859(norm) || is_known_win_cp(norm) { return .KnownNonUtf8 }
+    match norm {
+        "latin" | "latin_1" | "latin1" | "l1" | "latin_2" | "latin2" | "l2" | "latin_3" | "latin3" | "l3" |
+        "latin_4" | "latin4" | "l4" | "latin_5" | "latin5" | "l5" | "latin_6" | "latin6" | "l6" |
+        "latin_7" | "latin7" | "l7" | "latin_8" | "latin8" | "l8" | "latin_9" | "latin9" | "l9" |
+        "latin_10" | "latin10" | "l10" | "8859" | "iso_ir_100" | "csisolatin1" | "ibm819" | "cp819" |
+        "cp037" | "cp273" | "cp424" | "cp437" | "cp500" | "cp720" | "cp737" | "cp775" | "cp850" | "cp852" |
+        "cp855" | "cp856" | "cp857" | "cp858" | "cp860" | "cp861" | "cp862" | "cp863" | "cp864" | "cp865" |
+        "cp866" | "cp869" | "cp874" | "cp875" | "cp932" | "cp949" | "cp950" | "cp1006" | "cp1026" | "cp1125" |
+        "cp1140" | "ibm037" | "ibm437" | "ibm500" | "ibm775" | "ibm850" | "ibm852" | "ibm855" | "ibm857" |
+        "ibm858" | "ibm860" | "ibm861" | "ibm862" | "ibm863" | "ibm864" | "ibm865" | "ibm866" | "ibm869" |
+        "ibm1026" | "ibm1140" | "mbcs" | "oem" | "ansi" |
+        "mac_roman" | "macroman" | "macintosh" | "mac_cyrillic" | "maccyrillic" | "mac_greek" | "macgreek" |
+        "mac_iceland" | "maciceland" | "mac_latin2" | "maclatin2" | "mac_turkish" | "macturkish" |
+        "mac_centeuro" | "mac_croatian" | "mac_farsi" | "mac_romanian" |
+        "shift_jis" | "shiftjis" | "sjis" | "s_jis" | "shift_jis_2004" | "shift_jisx0213" | "ms932" | "mskanji" |
+        "euc_jp" | "eucjp" | "ujis" | "u_jis" | "euc_jis_2004" | "euc_jisx0213" |
+        "euc_kr" | "euckr" | "korean" | "ks_c_5601" | "ksc5601" | "ksx1001" | "uhc" | "johab" |
+        "gbk" | "gb2312" | "gb18030" | "gb_2312" | "gb_18030" | "gb2312_80" | "euc_cn" | "euccn" | "chinese" | "hz" | "hz_gb_2312" |
+        "big5" | "big5_tw" | "big5hkscs" | "big5_hkscs" | "hkscs" |
+        "iso2022_jp" | "iso_2022_jp" | "iso2022_jp_1" | "iso2022_jp_2" | "iso2022_jp_2004" | "iso2022_jp_3" | "iso2022_jp_ext" |
+        "iso2022_kr" | "iso_2022_kr" |
+        "koi8_r" | "koi8r" | "koi8_u" | "koi8u" | "koi8_t" | "kz1048" | "ptcp154" | "tis_620" | "tis620" | "hp_roman8" | "roman8" |
+        "utf_7" | "utf7" | "utf_16" | "utf16" | "utf_16_be" | "utf_16_le" | "utf16be" | "utf16le" |
+        "utf_32" | "utf32" | "utf_32_be" | "utf_32_le" | "utf32be" | "utf32le" => .KnownNonUtf8,
+        _ => .Unknown,
+    }
+}
+
+/// Extract the first PEP 263 coding declaration (`coding[:=]\s*[-\w.]+`) on lines 1–2 (skipping a leading UTF-8 BOM).
+priv fn pep263_declared(data: [u8]) -> Option<(str, u64)> {
+    let pos: u64 = if has_utf8_bom(data) { 3 } else { 0 }
     for line_idx in 0u64..2 {
         if pos >= data.len() { break }
         let nl = std.bytes.find_byte(data, pos, data.len(), '\n')
@@ -104,7 +176,7 @@ priv fn pep263_non_utf8_declared(data: [u8]) -> bool {
         if i < end {
             if data[i] != '#' {
                 // Non-blank, non-comment line 1 starts Python tokens; line 2 cannot declare a PEP 263 encoding.
-                if line_idx == 0 { return false }
+                if line_idx == 0 { return .None }
                 break
             }
             let scan = i + 1
@@ -118,7 +190,7 @@ priv fn pep263_non_utf8_declared(data: [u8]) -> bool {
                 let name_start = k
                 while k < end && is_pep263_enc_byte(data[k]) { k += 1 }
                 if k > name_start {
-                    return !is_utf8_encoding_name(data[name_start..k])
+                    return .Some((std.text.from_utf8_lossy(data[name_start..k]), line_idx + 1))
                 }
                 scan = hit + 6
             }
@@ -126,15 +198,40 @@ priv fn pep263_non_utf8_declared(data: [u8]) -> bool {
         if nl >= data.len() { break }
         pos = nl + 1
     }
-    false
+    .None
 }
 
 priv fn classify_check_bytes(path: str, data: [u8], max: u64) -> ScopedRead {
     if data.len() > max { return .Oversized }
     if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return .Binary }
+    if is_python_ext(path) {
+        let bom = has_utf8_bom(data)
+        if pep263_declared(data) is .Some(decl) {
+            let raw_name = decl.0
+            let decl_line = decl.1
+            let kind = classify_pep263_name(normalize_pep263_name(raw_name))
+            if bom && kind != .Utf8 {
+                return .EncodingError { line: decl_line, message: "UTF-8 BOM conflicts with declared encoding '$raw_name'" }
+            }
+            match kind {
+                .Utf8 => {}
+                .Ascii => {
+                    if has_non_ascii(data, 0) {
+                        return .EncodingError { line: decl_line, message: "declared encoding '$raw_name' rejects non-ASCII bytes" }
+                    }
+                }
+                .KnownNonUtf8 => {
+                    if has_non_ascii(data, 0) { return .NonUtf8Encoding }
+                }
+                .Unknown => {
+                    return .EncodingError { line: decl_line, message: "unknown encoding '$raw_name'" }
+                }
+            }
+        }
+    }
     match (try std.bytes.to_str(data)) {
         .Ok(s) => .Text { data: move s },
-        .Err(_) => if is_python_ext(path) && pep263_non_utf8_declared(data) { .NonUtf8Encoding } else { .InvalidUtf8 },
+        .Err(_) => .InvalidUtf8,
     }
 }
 
@@ -249,6 +346,10 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
             } else if ext == ".py" || ext == ".pyi" {
                 out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/encoding", message: "invalid UTF-8" })
             }
+        },
+        .EncodingError { line, message } => {
+            stats.invalid_encoding += 1
+            out.push(CheckFinding { file: path.clone(), line, severity: "error", scope: scope.clone(), rule: "python/encoding", message })
         },
         .NonUtf8Encoding => {
             stats.non_utf8_encoding += 1
@@ -389,12 +490,13 @@ fn check_answer(p: Policy, q: Query, cap: u64, mut failed: u64) -> str needs { s
     }
     if more && rows.is_empty() { fail bgit.bad_args(PAGE_EMPTY) }
     let next_tok = if more && next_idx > pc.offset { encode_page_cursor(req, PageCursor { offset: next_idx }) } else { "" }
-    let skipped_read = read_stats.oversized + read_stats.invalid_utf8 + read_stats.non_utf8_encoding + read_stats.binary + read_stats.unreadable
+    let skipped_read = read_stats.oversized + read_stats.invalid_utf8 + read_stats.invalid_encoding + read_stats.non_utf8_encoding + read_stats.binary + read_stats.unreadable
     let total_omitted = split.withheld + skipped_read
     let reasons: Vec<str> = []
     if split.withheld > 0 { reasons.push("fenced paths withheld") }
     if read_stats.oversized > 0 { reasons.push("oversized_file") }
     if read_stats.invalid_utf8 > 0 { reasons.push("invalid_utf8") }
+    if read_stats.invalid_encoding > 0 { reasons.push("invalid_encoding") }
     if read_stats.non_utf8_encoding > 0 { reasons.push("non_utf8_encoding") }
     if read_stats.binary > 0 { reasons.push("binary_file") }
     if read_stats.unreadable > 0 { reasons.push("unreadable_file") }
@@ -424,7 +526,7 @@ test "PEP 263 declared non-UTF-8 Python encodings are distinguished from undecor
     latin1.push_str("# coding: latin-1\nname = \"caf")
     latin1.push_byte(0xe9u8)
     latin1.push_str("\"\n")
-    assert pep263_non_utf8_declared(latin1)
+    assert pep263_declared(latin1).is_some()
     assert classify_check_bytes("a.py", latin1, MAX_FILE) is .NonUtf8Encoding
     assert classify_check_bytes("a.json", latin1, MAX_FILE) is .InvalidUtf8
 
@@ -432,28 +534,57 @@ test "PEP 263 declared non-UTF-8 Python encodings are distinguished from undecor
     line2.push_str("#!/usr/bin/env python3\n# -*- coding: iso-8859-1 -*-\nname = \"caf")
     line2.push_byte(0xe9u8)
     line2.push_str("\"\n")
-    assert pep263_non_utf8_declared(line2)
     assert classify_check_bytes("a.py", line2, MAX_FILE) is .NonUtf8Encoding
 
     let decl_utf8 = std.bytes.Bytes.new()
     decl_utf8.push_str("# coding: utf-8\nname = \"caf")
     decl_utf8.push_byte(0xe9u8)
     decl_utf8.push_str("\"\n")
-    assert !pep263_non_utf8_declared(decl_utf8)
     assert classify_check_bytes("a.py", decl_utf8, MAX_FILE) is .InvalidUtf8
+
+    let decl_cp65001 = std.bytes.Bytes.new()
+    decl_cp65001.push_str("# coding: cp65001\nname = \"caf")
+    decl_cp65001.push_byte(0xe9u8)
+    decl_cp65001.push_str("\"\n")
+    assert classify_check_bytes("a.py", decl_cp65001, MAX_FILE) is .InvalidUtf8
+
+    let decl_ascii_bad = std.bytes.Bytes.new()
+    decl_ascii_bad.push_str("# coding: ascii\nx = 'é'\n")
+    assert classify_check_bytes("a.py", decl_ascii_bad, MAX_FILE) is .EncodingError { .. }
+
+    let decl_ascii_ok = std.bytes.Bytes.new()
+    decl_ascii_ok.push_str("# coding: ascii\nx = 1\n")
+    assert classify_check_bytes("a.py", decl_ascii_ok, MAX_FILE) is .Text { .. }
+
+    let bom_latin1 = std.bytes.Bytes.new()
+    bom_latin1.push_byte(0xefu8); bom_latin1.push_byte(0xbbu8); bom_latin1.push_byte(0xbfu8)
+    bom_latin1.push_str("# coding: latin-1\nx = 1\n")
+    assert classify_check_bytes("a.py", bom_latin1, MAX_FILE) is .EncodingError { .. }
+
+    let bom_utf8 = std.bytes.Bytes.new()
+    bom_utf8.push_byte(0xefu8); bom_utf8.push_byte(0xbbu8); bom_utf8.push_byte(0xbfu8)
+    bom_utf8.push_str("# coding: utf-8\nx = 'é'\n")
+    assert classify_check_bytes("a.py", bom_utf8, MAX_FILE) is .Text { .. }
+
+    let missing_codec = std.bytes.Bytes.new()
+    missing_codec.push_str("# coding: missing-codec\nx = 1\n")
+    assert classify_check_bytes("a.py", missing_codec, MAX_FILE) is .EncodingError { .. }
+
+    let latin1_ascii = std.bytes.Bytes.new()
+    latin1_ascii.push_str("# coding: latin-1\nx = 1\n")
+    assert classify_check_bytes("a.py", latin1_ascii, MAX_FILE) is .Text { .. }
 
     let undec = std.bytes.Bytes.new()
     undec.push_str("name = \"caf")
     undec.push_byte(0xe9u8)
     undec.push_str("\"\n")
-    assert !pep263_non_utf8_declared(undec)
     assert classify_check_bytes("a.py", undec, MAX_FILE) is .InvalidUtf8
 
     let after_code = std.bytes.Bytes.new()
     after_code.push_str("x = 1\n# coding: latin-1\nname = \"caf")
     after_code.push_byte(0xe9u8)
     after_code.push_str("\"\n")
-    assert !pep263_non_utf8_declared(after_code)
+    assert pep263_declared(after_code).is_none()
 
     let with_nul = std.bytes.Bytes.new()
     with_nul.push_str("# coding: latin-1\n")

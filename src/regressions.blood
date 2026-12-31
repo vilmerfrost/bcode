@@ -183,9 +183,10 @@ fn arguments_check(p: Policy) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     }
     for args in [r#"{"path":"x","slices":[{"start_line":1,"end_line":2,"extra":3}]}"#,
                  r#"{"path":"x","slices":[{"start_line":1}]}"#, r#"{"path":"x","slices":[false]}"#,
-                 r#"{"path":"x","ref":7,"ref":"HEAD"}"#, r#"{"path":"x","regex":true}"#, "[]"] {
+                 r#"{"path":"x","ref":7,"ref":"HEAD"}"#, r#"{"path":"x","regex":true}"#] {
         if !bad_request(p, "code_read", args) { return false }
     }
+    if !rpc_tool(p, "code_read", "[]").contains("\"code\":-32602") { return false }
     bad_request(p, "git_inspect", r#"{"action":"status","paths":[7]}"#) &&
         bad_request(p, "git_inspect", r#"{"action":"status","args":false}"#)
 }

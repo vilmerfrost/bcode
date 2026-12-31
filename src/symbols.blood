@@ -35,6 +35,32 @@ fn word(s: str) -> str {
     s[..end].clone()
 }
 
+priv fn is_sql_ident_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == '_' || c >= 128
+}
+
+priv fn is_sql_ident_cont(c: u8) -> bool {
+    bcode.util.is_word(c) || c == '$'
+}
+
+/// Extract a SQL identifier (optionally schema-qualified with `.`), allowing `$` in identifier continuations
+/// while refusing leading `$` so `$fn$` / `$$` dollar-quote delimiters are never treated as identifiers.
+priv fn sql_word(s: str) -> str {
+    let n = s.len()
+    if n == 0 || !is_sql_ident_start(s.byte(0)) { return "" }
+    let end: u64 = 1
+    while end < n {
+        let c = s.byte(end)
+        if is_sql_ident_cont(c) { end += 1; continue }
+        if c == '.' && end + 1 < n && is_sql_ident_start(s.byte(end + 1)) {
+            end += 2
+            continue
+        }
+        break
+    }
+    s[..end].clone()
+}
+
 /// Extract the quoted test title from `test "some title" { ... }`.
 priv fn blood_test_name(s: str) -> str {
     let rest = s[5..].trim()
@@ -61,7 +87,7 @@ fn declaration(lang: str, raw: str) -> (str, str) {
         let kind = word(s)
         s = s[kind.len()..].trim().clone()
         if bcode.util.lower(s).starts_with("if not exists ") { s = s[14..].trim().clone() }
-        return (bcode.util.lower(kind), word(s.replace("\"", "").replace("[", "").replace("]", "")))
+        return (bcode.util.lower(kind), sql_word(s.replace("\"", "").replace("[", "").replace("]", "")))
     }
     if lang == "blood" && s.starts_with("test ") {
         let title = blood_test_name(s)
@@ -93,6 +119,10 @@ test "native declarations, blood tests and shebang language detection" {
     assert blood_outline("pub fn A.x() {\n}\n")[0].end == 2
     assert simple("c", "int hello(void) { return 0; }")[0].name == "hello"
     assert simple("sql", "CREATE OR REPLACE VIEW foo AS\nSELECT 1;")[0].end == 2
+    assert declaration("sql", r#"CREATE FUNCTION pay$tax() RETURNS int AS $fn$"#) == ("function", r#"pay$tax"#)
+    assert declaration("sql", r#"CREATE OR REPLACE PROCEDURE public.do$work() LANGUAGE SQL AS $$"#) == ("procedure", r#"public.do$work"#)
+    assert declaration("sql", r#"CREATE FUNCTION $fn$() RETURNS int AS $$"#) == ("function", "")
+    assert sql_word(r#"$fn$"#) == "" && sql_word(r#"$$"#) == "" && sql_word(r#"pay$tax()"#) == r#"pay$tax"#
     assert simple("shell", "deploy() { echo hi; }")[0].name == "deploy"
     assert simple("bicep", "resource app 'service' = {}")[0].name == "app"
     assert language_of("config/bin/why", "#!/usr/bin/env python3\ndef main(): pass\n") == "python"

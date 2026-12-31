@@ -284,7 +284,7 @@ fn cached_symbols(raw: [u8]) -> Option<Vec<bcode.code.Sym>> {
 
 fn symbols(p: Policy, lang: str, data: str) -> Vec<bcode.code.Sym> needs { std.sys.Fs } {
     if p.cache == "" || lang == "text" { return parse_symbols(lang, data) }
-    let key = "v8-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
+    let key = "v9-$lang-${std.enc.hex_32(std.hash.blake3(data))}"
     let cached = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, p.cache, key, MAX_FILE) ?? return cache_miss(p, key, lang, data)
     if cached_symbols(cached.bytes) is .Some(entries) { return entries.clone() }
     cache_miss(p, key, lang, data)
@@ -366,6 +366,13 @@ CREATE TABLE u (id int);
 CREATE TABLE v (id int);
 "#
     assert [(s.name.clone(), s.start, s.end) for s in simple("sql", esc_fn)] == [("f", 1, 1), ("v", 2, 2)]
+
+    let fn_dollar = r#"CREATE FUNCTION pay$tax() RETURNS int AS $fn$
+ SELECT 1;
+$fn$ LANGUAGE SQL;
+SELECT pay$tax();
+"#
+    assert [(s.name.clone(), s.start, s.end) for s in simple("sql", fn_dollar)] == [(r#"pay$tax"#, 1, 3)]
 }
 
 test "a cache entry with lost content is a miss" {

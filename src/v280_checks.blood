@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: stale `bcode-idx-v1`..`v4` snapshots must be ignored
-/// and rebuilt into `bcode-idx-v5` by both CLI `bcode callers` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1`..`v5` snapshots must be ignored
+/// and rebuilt into `bcode-idx-v6` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1364,21 +1364,23 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     let stale_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
     let stale_v3_dir = "$xdg/bcode-idx-v3/repo-$wt_hash"
     let stale_v4_dir = "$xdg/bcode-idx-v4/repo-$wt_hash"
-    let fresh_v5_dir = "$xdg/bcode-idx-v5/repo-$wt_hash"
+    let stale_v5_dir = "$xdg/bcode-idx-v5/repo-$wt_hash"
+    let fresh_v6_dir = "$xdg/bcode-idx-v6/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v3_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v4_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v5_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v5_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v6_dir)).is_ok() { return false }
 
     let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql", "j.ts"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v5" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v6" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v5_dir { return false }
+        if cache_index_dir(p) != fresh_v6_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1..v4 snapshots on disk must ignore all four and build v5.
+        // 1. Cold CLI `bcode callers charge` with stale v1..v5 snapshots on disk must ignore all five and build v6.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1388,13 +1390,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v5_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v6_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v5 snapshot so ONLY stale v1..v4 remain; cold native MCP `code_callers` must also ignore them & rebuild v5.
-        std.sys.Fs.remove("$fresh_v5_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v5_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v4_dir)).is_err() { return false }
+        // 2. Remove v6 snapshot so ONLY stale v1..v5 remain; cold native MCP `code_callers` must also ignore them & rebuild v6.
+        std.sys.Fs.remove("$fresh_v6_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v6_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v5_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1406,10 +1408,10 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v5_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v6_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v5 snapshot and keeps exact 8 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v6 snapshot and keeps exact 8 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
@@ -1978,7 +1980,178 @@ CREATE TABLE t (id int);
         }
     }
     let unk = respond(p_ts, r#"{"jsonrpc":"2.0","id":11,"method":"bogus/method","params":false}"#, false)
-    unk.contains("\"code\":-32601")
+    if !unk.contains("\"code\":-32601") { return false }
+    v0701_stress7_regressions_check("$base/s7")?
+}
+
+/// Stress #7 surgical finisher regressions (part of Torture #73):
+/// 1. SQL identifiers containing `$` (`pay$tax`, `do$work`, `pay$ledger`) survive end-to-end across
+///    `outline`, `read --symbol`, `callers` (definitions + calls), and `pack --symbol` (CLI + live stdio MCP),
+///    while `$fn$` dollar-quote delimiters are NOT parsed as identifiers.
+/// 2. `check` PEP 263 declared encoding enforcement (contradictory `ascii`+non-ASCII, UTF-8 BOM + `latin-1`,
+///    unknown codec `missing-codec`, UTF-8 alias `cp65001` with invalid UTF-8, pure-ASCII `latin-1`, valid UTF-8).
+/// 3. Tight MCP RPC parameter type validation (`initialize.protocolVersion`, `tools/list.cursor`,
+///    `tools/call.name`, `tools/call.arguments`) via live stdio MCP returning `-32602`.
+fn v0701_stress7_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. SQL identifiers containing `$` end-to-end across outline, read --symbol, callers, pack --symbol (CLI & live MCP).
+    let sql_dir = "$base/sql_dollar"
+    std.sys.Fs.make_dir_all(sql_dir)?
+    bsafe.fixture.write_fixture_tree(sql_dir, [
+        ("x.sql", r#"CREATE FUNCTION pay$tax() RETURNS int AS $fn$
+ SELECT 1;
+$fn$ LANGUAGE SQL;
+SELECT pay$tax();
+"#),
+        ("more.sql", r#"CREATE OR REPLACE PROCEDURE public.do$work() LANGUAGE SQL AS $$
+ SELECT pay$tax();
+$$;
+CREATE TABLE pay$ledger (id int);
+SELECT * FROM pay$ledger;
+"#),
+    ])?
+    let p_sql = Policy { root: sql_dir.clone(), index_cache: "$base/idx_s7_sql" }
+    let ol = json_of(p_sql, ["outline", "x.sql", "--json"])?
+    if count_of(ol, "returned") != 1 || field(item(ol, "symbols", 0), "name") != r#"pay$tax"# ||
+        count_of(item(ol, "symbols", 0), "start_line") != 1 || count_of(item(ol, "symbols", 0), "end_line") != 3
+    {
+        return false
+    }
+    let rd = json_of(p_sql, ["read", "x.sql", "--symbol", r#"pay$tax"#, "--json"])?
+    if !field(rd, "content").contains(r#"CREATE FUNCTION pay$tax()"#) ||
+        !field(rd, "content").contains(r#"$fn$ LANGUAGE SQL;"#) ||
+        count_of(item(rd, "slices", 0), "end_line") != 3
+    {
+        return false
+    }
+    let cal = json_of(p_sql, ["callers", r#"pay$tax"#, "-C", "0", "--json"])?
+    if count_of(cal, "total") != 2 || field(item(cal, "definitions", 0), "name") != r#"pay$tax"# ||
+        count_of(item(cal, "definitions", 0), "start_line") != 1 || count_of(item(cal, "definitions", 0), "end_line") != 3
+    {
+        return false
+    }
+    // `callers pay` must NOT see a truncated definition of `pay$tax` or `pay$ledger`.
+    let cal_trunc = json_of(p_sql, ["callers", "pay", "-C", "0", "--json"])?
+    let trunc_s = std.json.encode(cal_trunc)
+    if count_of(cal_trunc, "total") != 0 || !trunc_s.contains("\"definitions\":[]") { return false }
+    // `pack --symbol pay$tax` must include the definition lines 1..3.
+    let pk = std.json.encode(json_of(p_sql, ["pack", "--symbol", r#"pay$tax"#, "--json"])?)
+    if !pk.contains(r#"CREATE FUNCTION pay$tax()"#) || !pk.contains(r#"$fn$ LANGUAGE SQL;"#) { return false }
+    // `callers pay$ledger` sees both definition and `FROM pay$ledger`.
+    let cal_tbl = json_of(p_sql, ["callers", r#"pay$ledger"#, "-C", "0", "--json"])?
+    if count_of(cal_tbl, "total") != 1 || field(item(cal_tbl, "definitions", 0), "name") != r#"pay$ledger"# { return false }
+
+    // 2. `check` PEP 263 declared encodings (CLI exit codes, findings, coverage + MCP).
+    let d_ascii_bad = "$base/pep_ascii_bad"
+    let d_bom_bad = "$base/pep_bom_bad"
+    let d_unk = "$base/pep_unk"
+    let d_cp65001 = "$base/pep_cp65001"
+    let d_lat_ascii = "$base/pep_lat_ascii"
+    let d_bom_utf8 = "$base/pep_bom_utf8"
+    for d in [d_ascii_bad.clone(), d_bom_bad.clone(), d_unk.clone(), d_cp65001.clone(), d_lat_ascii.clone(), d_bom_utf8.clone()] {
+        std.sys.Fs.make_dir_all(d)?
+    }
+    std.sys.write_text("$d_ascii_bad/a.py", "# coding: ascii\nx = 'é'\n")?
+    let bom_lat = std.bytes.Bytes.new()
+    bom_lat.push_byte(0xefu8); bom_lat.push_byte(0xbbu8); bom_lat.push_byte(0xbfu8)
+    bom_lat.push_str("# coding: latin-1\nx = 1\n")
+    std.sys.Fs.write("$d_bom_bad/a.py", bom_lat.view_of().to_vec())?
+    std.sys.write_text("$d_unk/a.py", "# coding: missing-codec\nx = 1\n")?
+    let cp_bad = std.bytes.Bytes.new()
+    cp_bad.push_str("# coding: cp65001\nname = \"caf")
+    cp_bad.push_byte(0xe9u8)
+    cp_bad.push_str("\"\n")
+    std.sys.Fs.write("$d_cp65001/a.py", cp_bad.view_of().to_vec())?
+    std.sys.write_text("$d_lat_ascii/a.py", "# coding: latin-1\nx = 1\n")?
+    let bom_u8 = std.bytes.Bytes.new()
+    bom_u8.push_byte(0xefu8); bom_u8.push_byte(0xbbu8); bom_u8.push_byte(0xbfu8)
+    bom_u8.push_str("# coding: utf-8\nx = 'é'\n")
+    std.sys.Fs.write("$d_bom_utf8/a.py", bom_u8.view_of().to_vec())?
+
+    let pep_ok = provide { std.sys.Stdio.Capture } {
+        for bad_dir in [d_ascii_bad.clone(), d_bom_bad.clone(), d_unk.clone()] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(["check", "--repo", bad_dir.clone(), "--json"], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 1 || !out.contains("\"rule\":\"python/encoding\"") ||
+                !out.contains("\"scanned\":0") || !out.contains("\"omitted\":1") ||
+                !out.contains("\"partial_reason\":\"invalid_encoding\"")
+            {
+                return false
+            }
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cp_code = run_counted(["check", "--repo", d_cp65001.clone(), "--json"], bytes)
+        let cp_out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if cp_code != 1 || !cp_out.contains("\"rule\":\"python/encoding\"") ||
+            !cp_out.contains("\"scanned\":0") || !cp_out.contains("\"omitted\":1") ||
+            !cp_out.contains("\"partial_reason\":\"invalid_utf8\"")
+        {
+            return false
+        }
+        for good_dir in [d_lat_ascii.clone(), d_bom_utf8.clone()] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(["check", "--repo", good_dir.clone(), "--json"], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 0 || !out.contains("\"total\":0") ||
+                !out.contains("\"scanned\":1") || !out.contains("\"omitted\":0") ||
+                !out.contains("\"partial_reason\":null")
+            {
+                return false
+            }
+        }
+        true
+    }
+    if !pep_ok { return false }
+
+    // 3. Live stdio MCP verification of SQL `$` tools, `code_check`, and tight `-32602` RPC param validation.
+    let mcp_lines = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":7}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":12}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":123,"arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_read","arguments":123}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/list","params":{"cursor":null}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"code_outline","arguments":{"path":"x.sql"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"code_read","arguments":{"path":"x.sql","symbol":"pay$tax"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"pay$tax","context_lines":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"pay$tax"}}}"#,
+    ], "\n")
+    let mcp_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_lines\n")
+        let code = run_counted(["mcp", "--repo", sql_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 10 { return false }
+        for idx in 0..5u64 {
+            if !replies[idx].contains("\"code\":-32602") { return false }
+        }
+        if !replies[5].contains("\"tools\":[") || replies[5].contains("\"error\":") { return false }
+        let r_ol = tool_json(replies[6])
+        let r_rd = tool_json(replies[7])
+        let r_cal = tool_json(replies[8])
+        let r_pk = std.json.encode(tool_json(replies[9]))
+        field(item(r_ol, "symbols", 0), "name") == r#"pay$tax"# &&
+            field(r_rd, "content").contains(r#"CREATE FUNCTION pay$tax()"#) &&
+            field(item(r_cal, "definitions", 0), "name") == r#"pay$tax"# &&
+            count_of(r_cal, "total") == 2 &&
+            r_pk.contains(r#"CREATE FUNCTION pay$tax()"#)
+    }
+    if !mcp_ok { return false }
+    let mcp_chk = tool_json(rpc_tool(Policy { root: d_ascii_bad.clone() }, "code_check", "{}"))
+    let mcp_chk_s = std.json.encode(mcp_chk)
+    count_of(mcp_chk, "total") == 1 && mcp_chk_s.contains("python/encoding") &&
+        mcp_chk_s.contains("\"scanned\":0") && mcp_chk_s.contains("\"omitted\":1")
 }
 
 /// All v2.8.0 torture checks (#62-#73), each in its own isolated folder.
@@ -2245,7 +2418,7 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
     }
 }
 
-test "v0701 stale bcode-idx-v1..v4 snapshots are ignored and rebuilt into v5 for CLI and MCP callers" {
+test "v0701 stale bcode-idx-v1..v5 snapshots are ignored and rebuilt into v6 for CLI and MCP callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v5-up-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -2282,6 +2455,14 @@ test "v0701 Stress #6: check read-error honesty, SQL dollar-quote outline, TS as
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s6-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress6_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #7: SQL $ identifiers, PEP 263 check encodings and tight MCP -32602 validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s7-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress7_regressions_check(canonical(dir.path())?)?
     }
 }
 

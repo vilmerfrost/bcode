@@ -402,15 +402,36 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
     }
     let result: str = ""
     if method == "initialize" {
-        let requested = field(params, "protocolVersion")
+        let requested: str = ""
+        if params.get_view("protocolVersion") is .Some(pv) {
+            let .Some(ver) = pv.as_str() else { return rpc_error(id, -32602, "invalid params: protocolVersion must be a string") }
+            requested = ver.clone()
+        }
         let version: str = "2025-06-18"
         for supported in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] { if requested == supported { version = supported.clone() } }
         result = "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcode\",\"version\":\"$VERSION\",\"schemaVersion\":\"$SCHEMA_VERSION\"}}"
     } else if method == "ping" { result = "{}" }
-    else if method == "tools/list" { result = if off { "{\"tools\":[]}" } else { tool_list() } }
-    else if method == "tools/call" {
+    else if method == "tools/list" {
+        if params.get_view("cursor") is .Some(cur) {
+            if !cur.is_null() && cur.as_str().is_none() {
+                return rpc_error(id, -32602, "invalid params: cursor must be a string")
+            }
+        }
+        result = if off { "{\"tools\":[]}" } else { tool_list() }
+    } else if method == "tools/call" {
         if !(params is .Object { .. }) { return rpc_error(id, -32602, "invalid params: expected object") }
-        let tool_name = field(params, "name")
+        let tool_name = match params.get_view("name") {
+            .Some(nv) => match nv.as_str() {
+                .Some(tn) => if tn.is_empty() { return rpc_error(id, -32602, "invalid params: name must be a non-empty string") } else { tn.clone() },
+                .None => return rpc_error(id, -32602, "invalid params: name must be a non-empty string"),
+            },
+            .None => return rpc_error(id, -32602, "invalid params: name must be a non-empty string"),
+        }
+        if params.get_view("arguments") is .Some(av) {
+            if !av.is_null() && !(av is .Object { .. }) {
+                return rpc_error(id, -32602, "invalid params: arguments must be an object")
+            }
+        }
         info.cmd = match tool_name {
             "code_search" => "rpc-search",
             "code_read" => "rpc-read",
