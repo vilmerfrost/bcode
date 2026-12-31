@@ -252,7 +252,7 @@ fn package_store() -> str needs { std.sys.Env } {
 
 fn default_index_cache() -> str needs { std.sys.Env } {
     let base = std.os.env("XDG_CACHE_HOME") ?? (std.os.env("TMPDIR") ?? "/tmp")
-    if base.starts_with("/") { "$base/bcode-idx-v1" } else { "" }
+    if base.starts_with("/") { "$base/bcode-idx-v2" } else { "" }
 }
 
 fn policy(repo: str, config: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { bgit.GitError } {

@@ -1283,12 +1283,135 @@ fn v0701_callers_classification_check(base: str) -> bool
     count_of(vue_v, "total") == 8
 }
 
-/// #70: Astra Stress #3 regressions (non-Git `check`, `outline`/`tree` `page_empty`, and 4 caller gaps).
+priv layer XdgCacheEnv(xdg: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "XDG_CACHE_HOME" || name == "TMPDIR" { return .Some(xdg.clone()) }
+        if name == "BLOODTOOLS_NO_TELEMETRY" { return .Some("1") }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        let .Some(s) = (if name == "XDG_CACHE_HOME" || name == "TMPDIR" { .Some(xdg.clone()) }
+            else if name == "BLOODTOOLS_NO_TELEMETRY" { .Some("1") }
+            else { .None }) else { return .None }
+        let b = std.bytes.Bytes.new()
+        b.push_str(s)
+        .Some(move b)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_: u64) -> Option<str> { .None }
+    fn arg_bytes(_: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv fn caller_paths_eq(v: std.json.Value, want: [str]) -> bool {
+    if count_of(v, "total") != want.len() { return false }
+    for idx in 0..want.len() {
+        if field(item(v, "callers", idx), "path") != want[idx] { return false }
+    }
+    true
+}
+
+priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> bool {
+    let got: Vec<str> = []
+    for e in snap.calls {
+        if e.callee_name == "charge" { got.push(e.file_path.clone()) }
+    }
+    if got.len() != want.len() { return false }
+    for idx in 0..want.len() {
+        if got[idx] != want[idx] { return false }
+    }
+    true
+}
+
+/// Upgrade regression: a stale `bcode-idx-v1` snapshot (seeded with legacy `bcode 2.8.0` edges `a.ts` & `e.js`)
+/// must be ignored and rebuilt into `bcode-idx-v2` by both CLI `bcode callers charge` and native MCP `code_callers`.
+fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/v1_upgrade"
+    let xdg = "$base/xdg_upgrade"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all(xdg)?
+    let files: Vec<(str, str)> = [
+        ("a.ts", "type Service = { charge(x: number): number }\n"),
+        ("b.js", "export function pay(charge) { return charge?.(1) }\n"),
+        ("c.py", "def pay(charge): return f\"{charge(1)}\"\n"),
+        ("d.vue", "<template><button @click=\"charge(1)\">pay</button></template><script setup>import { charge } from \"./api\"</script>\n"),
+        ("e.js", "export function pay(charge) { return charge(1) }\n"),
+    ]
+    bsafe.fixture.write_fixture_tree(root, files)?
+
+    // Build an authentic stale v1 snapshot using raw unsanitized `bsafe.index.extract_file_facts`.
+    let stale_facts: Vec<bsafe.index.FileFacts> = []
+    for pair in files {
+        let raw: [u8] = pair.1
+        if bsafe.index.extract_file_facts(pair.0, raw, raw.len(), 0) is .Some(ff) {
+            stale_facts.push(move ff)
+        }
+    }
+    let stale_snap = bsafe.index.CodeSnapshot.from_facts("worktree", "", 0, move stale_facts)
+    if !snap_charge_paths_eq(stale_snap, ["a.ts", "e.js"]) { return false }
+
+    let wt_hash = bsafe.index.worktree_hash(root)
+    let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"
+    let fresh_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
+    if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v2_dir)).is_ok() { return false }
+
+    let want = ["b.js", "c.py", "d.vue", "e.js"]
+    let bytes = std.sync.Atomic.new(0u64)
+    provide { XdgCacheEnv(xdg) } {
+        if default_index_cache() != "$xdg/bcode-idx-v2" { return false }
+        let p = policy(root, "")?
+        if cache_index_dir(p) != fresh_v2_dir { return false }
+
+        // 1. Cold CLI `bcode callers charge` with stale v1 snapshot on disk must ignore v1 and build v2.
+        let cli_v = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_counted(["callers", "charge", "-C", "0", "--repo", root.clone(), "--json"], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 0 { return false }
+            std.json.Value.parse_bytes(out) ?? return false
+        }
+        if !caller_paths_eq(cli_v, want) { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v2_dir)) else { return false }
+        if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
+
+        // 2. Remove v2 snapshot so ONLY stale v1 remains; cold native MCP `code_callers` must also ignore v1 & rebuild v2.
+        std.sys.Fs.remove("$fresh_v2_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v2_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v1_dir)).is_err() { return false }
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
+        let mcp_v = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed_text("$req\n")
+            let code = run_counted(["mcp", "--repo", root.clone()], bytes)
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if code != 0 { return false }
+            tool_json(out.trim())
+        }
+        if !caller_paths_eq(mcp_v, want) { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v2_dir)) else { return false }
+        if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
+
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v2 snapshot and keeps exact 4 callers.
+        let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
+        let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
+        caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
+    }
+}
+
+/// #70: Astra Stress #3 regressions (non-Git `check`, `outline`/`tree` `page_empty`, 4 caller gaps, and v1→v2 snapshot upgrade).
 fn v0701_stress3_regressions_check(base: str) -> bool
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
 {
-    v0701_non_git_check_and_page_empty(base)? && v0701_callers_classification_check(base)?
+    v0701_non_git_check_and_page_empty(base)? &&
+        v0701_callers_classification_check(base)? &&
+        v0701_stale_v1_snapshot_upgrade_check(base)?
 }
 
 /// All v2.8.0 torture checks (#62-#70), each in its own isolated folder.
@@ -1549,5 +1672,13 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s3-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress3_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 stale bcode-idx-v1 snapshot is ignored and rebuilt for CLI and MCP callers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v1-up-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stale_v1_snapshot_upgrade_check(canonical(dir.path())?)?
     }
 }
