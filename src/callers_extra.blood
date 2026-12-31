@@ -198,20 +198,57 @@ priv fn is_js_non_callee_kw(w: [u8]) -> bool {
 }
 
 /// True when `t[from..hi]` consists solely of TypeScript postfix assertions: `!`, `as <type>`, `satisfies <type>`.
+/// Rejects top-level ternary (`?` / `:`) and binary expression operators (`&&`, `||`, `??`, `,`, binary `-`) inside `as <type>`.
 priv fn js_ts_assert_suffix_ok(clean: [u8], t: [bcode.code.Tok], from: u64, hi: u64) -> bool {
     let j = from
     while j < hi {
         if t[j].is_op('!') { j += 1; continue }
         if t[j].kind == bcode.code.NAME && t[j].c == 0 && (t[j].is(clean, "as") || t[j].is(clean, "satisfies")) {
             if j + 1 >= hi { return false }
-            let next_j = bcode.js.past_type(clean, t, j + 1, false)
+            let next_j = bcode.js.past_type(clean, t, j + 1, true)
             if next_j <= j + 1 || next_j > hi { return false }
+            let k = j + 1
+            while k < next_j {
+                if t[k].is_op('(') || t[k].is_op('[') || t[k].is_op('{') { k = bcode.js.after_mate(t, k); continue }
+                if t[k].is_op('<') || t[k].op_is(clean, "<<") {
+                    let to = bcode.js.past_angles(clean, t, k)
+                    k = if to > k { to } else { k + 1 }
+                    continue
+                }
+                if t[k].is_op('-') {
+                    let at_atom_start = k == j + 1 || t[k - 1].is_op('|') || t[k - 1].is_op('&') ||
+                        t[k - 1].op_is(clean, "=>") || t[k - 1].is_op('?') || t[k - 1].is_op(':')
+                    if !at_atom_start || k + 1 >= next_j || t[k + 1].kind != bcode.code.NUM { return false }
+                }
+                k += 1
+            }
             j = next_j
             continue
         }
         return false
     }
     true
+}
+
+/// True when `close_idx` is the closing `)` of a JS/TS control-statement header
+/// (`if (...)`, `while (...)`, `for (...)`, `for await (...)`, `with (...)`).
+priv fn is_js_ctrl_cond_close(clean: [u8], t: [bcode.code.Tok], close_idx: u64) -> bool {
+    let prev = t[close_idx]
+    if !prev.is_op(')') || prev.mate == bcode.code.NONE { return false }
+    let mate = prev.mate.to_u64()
+    if mate == 0 { return false }
+    let head_idx = mate - 1
+    let h = t[head_idx]
+    if h.kind != bcode.code.NAME || h.c != 0 { return false }
+    let is_ctrl = h.is(clean, "if") || h.is(clean, "while") || h.is(clean, "for") || h.is(clean, "with")
+    if !is_ctrl && h.is(clean, "await") && head_idx > 0 &&
+        t[head_idx - 1].kind == bcode.code.NAME && t[head_idx - 1].c == 0 && t[head_idx - 1].is(clean, "for")
+    {
+        head_idx -= 1
+        is_ctrl = true
+    }
+    if !is_ctrl { return false }
+    !(head_idx > 0 && (t[head_idx - 1].is_op('.') || t[head_idx - 1].op_is(clean, "?.")))
 }
 
 /// Extract parenthesized JS/TS calls such as `(ping!)()`, `(api.ping!)()`, `(ping!)?.()`,
@@ -235,7 +272,7 @@ priv fn extract_js_paren_calls(
         if close <= open + 1 || close >= n { continue }
         if open > 0 {
             let prev = t[open - 1]
-            if prev.is_op(')') || prev.is_op(']') { continue }
+            if prev.is_op(']') || (prev.is_op(')') && !is_js_ctrl_cond_close(clean, t, open - 1)) { continue }
             if prev.is_op('>') && !prev.op_is(clean, "=>") { continue }
             if prev.kind == bcode.code.NAME && !is_js_value_prefix_kw(prev.view(clean)) { continue }
         }
@@ -349,12 +386,23 @@ priv fn lex_sql_for_calls(src: [u8], base_line: u64) -> Vec<SqlTok> {
             }
             continue
         }
-        if b == '\'' {
+        if b == '\'' || ((b == 'E' || b == 'e') && i + 1 < src.len() && src[i + 1] == '\'') {
+            let esc = b != '\''
             let start_line = line
+            if esc { i += 1 }
             let from = i + 1
             i += 1
             while i < src.len() {
                 if src[i] == '\n' { line += 1; i += 1; continue }
+                if esc && src[i] == '\\' {
+                    if i + 1 < src.len() {
+                        if src[i + 1] == '\n' { line += 1 }
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
                 if src[i] == '\'' {
                     if i + 1 < src.len() && src[i + 1] == '\'' { i += 2; continue }
                     break
@@ -385,16 +433,18 @@ priv fn lex_sql_for_calls(src: [u8], base_line: u64) -> Vec<SqlTok> {
             continue
         }
         if b == '$' {
-            let k = i + 1
-            if k < src.len() && (src[k] == '$' || std.text.is_ascii_alpha(src[k]) || src[k] == '_') {
-                if src[k] != '$' {
-                    k += 1
-                    while k < src.len() && is_sql_word_byte(src[k]) { k += 1 }
-                }
-                if k < src.len() && src[k] == '$' {
-                    toks.push(SqlTok { kind: .DollarTag, ch: 0, from: i, to: k + 1, line })
-                    i = k + 1
-                    continue
+            if !(i > 0 && is_sql_word_byte(src[i - 1])) {
+                let k = i + 1
+                if k < src.len() && (src[k] == '$' || std.text.is_ascii_alpha(src[k]) || src[k] == '_') {
+                    if src[k] != '$' {
+                        k += 1
+                        while k < src.len() && is_sql_word_byte(src[k]) { k += 1 }
+                    }
+                    if k < src.len() && src[k] == '$' {
+                        toks.push(SqlTok { kind: .DollarTag, ch: 0, from: i, to: k + 1, line })
+                        i = k + 1
+                        continue
+                    }
                 }
             }
             i += 1
@@ -404,7 +454,7 @@ priv fn lex_sql_for_calls(src: [u8], base_line: u64) -> Vec<SqlTok> {
             let from = i
             let is_num = std.text.is_ascii_digit(b)
             i += 1
-            while i < src.len() && is_sql_word_byte(src[i]) { i += 1 }
+            while i < src.len() && (is_sql_word_byte(src[i]) || (!is_num && src[i] == '$')) { i += 1 }
             if !is_num {
                 toks.push(SqlTok { kind: .Word, ch: 0, from, to: i, line })
             }

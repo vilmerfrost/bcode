@@ -1834,6 +1834,57 @@ fn v0701_stress6_regressions_check(base: str) -> bool
     let m3 = rpc_tool(p_utf8, "code_check", r#"{"scope":"changed"}"#)
     if !m3.contains("\"isError\":true") || !m3.contains("requires a Git repository") { return false }
 
+    // 1b. PEP 263 declared non-UTF-8 Python source exits 0 with scanned=0, omitted=1, partial_reason="non_utf8_encoding",
+    //     while undecorated invalid UTF-8 Python and `# coding: utf-8` invalid UTF-8 still fail exit 1 (`python/encoding`).
+    let pep_ok_dir = "$base/s6_pep263_ok"
+    let pep_bad_dir = "$base/s6_pep263_bad"
+    let pep_u8_dir = "$base/s6_pep263_u8"
+    std.sys.Fs.make_dir_all(pep_ok_dir)?
+    std.sys.Fs.make_dir_all(pep_bad_dir)?
+    std.sys.Fs.make_dir_all(pep_u8_dir)?
+    let py_latin1 = std.bytes.Bytes.new()
+    py_latin1.push_str("# coding: latin-1\nname = \"caf")
+    py_latin1.push_byte(0xe9u8)
+    py_latin1.push_str("\"\n")
+    std.sys.Fs.write("$pep_ok_dir/a.py", py_latin1.view_of().to_vec())?
+    let py_undec = std.bytes.Bytes.new()
+    py_undec.push_str("name = \"caf")
+    py_undec.push_byte(0xe9u8)
+    py_undec.push_str("\"\n")
+    std.sys.Fs.write("$pep_bad_dir/a.py", py_undec.view_of().to_vec())?
+    let py_u8 = std.bytes.Bytes.new()
+    py_u8.push_str("# coding: utf-8\nname = \"caf")
+    py_u8.push_byte(0xe9u8)
+    py_u8.push_str("\"\n")
+    std.sys.Fs.write("$pep_u8_dir/a.py", py_u8.view_of().to_vec())?
+    let pep_cli_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cp1 = run_counted(["check", "--repo", pep_ok_dir.clone(), "--json"], bytes)
+        let op1 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cp2 = run_counted(["check", "--repo", pep_bad_dir.clone(), "--json"], bytes)
+        let op2 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let cp3 = run_counted(["check", "--repo", pep_u8_dir.clone(), "--json"], bytes)
+        let op3 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        cp1 == 0 && op1.contains("\"total\":0") && op1.contains("\"scanned\":0") && op1.contains("\"omitted\":1") &&
+            op1.contains("\"partial_reason\":\"non_utf8_encoding\"") &&
+            cp2 == 1 && op2.contains("\"rule\":\"python/encoding\"") && op2.contains("\"scanned\":0") &&
+            op2.contains("\"omitted\":1") && op2.contains("\"partial_reason\":\"invalid_utf8\"") &&
+            cp3 == 1 && op3.contains("\"rule\":\"python/encoding\"") && op3.contains("\"scanned\":0") &&
+            op3.contains("\"omitted\":1") && op3.contains("\"partial_reason\":\"invalid_utf8\"")
+    }
+    if !pep_cli_ok { return false }
+    let mp1 = tool_json(rpc_tool(Policy { root: pep_ok_dir.clone() }, "code_check", "{}"))
+    let mp1s = std.json.encode(mp1)
+    if count_of(mp1, "total") != 0 || !mp1s.contains("\"scanned\":0") || !mp1s.contains("\"omitted\":1") || !mp1s.contains("non_utf8_encoding") { return false }
+    let mp2 = tool_json(rpc_tool(Policy { root: pep_bad_dir.clone() }, "code_check", "{}"))
+    let mp2s = std.json.encode(mp2)
+    if count_of(mp2, "total") != 1 || !mp2s.contains("python/encoding") || !mp2s.contains("invalid_utf8") { return false }
+
     // 2. SQL dollar-quoted & multi-statement `CREATE FUNCTION` outline + `read --symbol` (CLI & MCP).
     let sql_dir = "$base/s6_sql"
     std.sys.Fs.make_dir_all(sql_dir)?
@@ -1849,6 +1900,12 @@ BEGIN
 END;
 $body$ LANGUAGE plpgsql;
 "#),
+        ("ident_dollar.sql", r#"SELECT 1 AS a$tag$b;
+CREATE TABLE t (id int);
+"#),
+        ("esc_str.sql", r#"SELECT E'it\'s fine';
+CREATE TABLE t (id int);
+"#),
     ])?
     let p_sql = Policy { root: sql_dir.clone() }
     let ol_x = json_of(p_sql, ["outline", "x.sql", "--json"])?
@@ -1857,22 +1914,30 @@ $body$ LANGUAGE plpgsql;
     if !field(rd_x, "content").contains(r#"$$ LANGUAGE SQL;"#) || count_of(item(rd_x, "slices", 0), "end_line") != 3 { return false }
     let ol_pl = json_of(p_sql, ["outline", "pl.sql", "--json"])?
     if count_of(item(ol_pl, "symbols", 0), "start_line") != 1 || count_of(item(ol_pl, "symbols", 0), "end_line") != 6 { return false }
+    let ol_id = json_of(p_sql, ["outline", "ident_dollar.sql", "--json"])?
+    if count_of(ol_id, "returned") != 1 || field(item(ol_id, "symbols", 0), "name") != "t" || count_of(item(ol_id, "symbols", 0), "start_line") != 2 { return false }
+    let ol_es = json_of(p_sql, ["outline", "esc_str.sql", "--json"])?
+    if count_of(ol_es, "returned") != 1 || field(item(ol_es, "symbols", 0), "name") != "t" || count_of(item(ol_es, "symbols", 0), "start_line") != 2 { return false }
     let mcp_ol_x = tool_json(rpc_tool(p_sql, "code_outline", r#"{"path":"x.sql"}"#))
     let mcp_rd_x = tool_json(rpc_tool(p_sql, "code_read", r#"{"path":"x.sql","symbol":"run"}"#))
+    let mcp_ol_id = tool_json(rpc_tool(p_sql, "code_outline", r#"{"path":"ident_dollar.sql"}"#))
+    let mcp_ol_es = tool_json(rpc_tool(p_sql, "code_outline", r#"{"path":"esc_str.sql"}"#))
     if count_of(item(mcp_ol_x, "symbols", 0), "end_line") != 3 || !field(mcp_rd_x, "content").contains(r#"$$ LANGUAGE SQL;"#) { return false }
+    if count_of(mcp_ol_id, "returned") != 1 || field(item(mcp_ol_id, "symbols", 0), "name") != "t" { return false }
+    if count_of(mcp_ol_es, "returned") != 1 || field(item(mcp_ol_es, "symbols", 0), "name") != "t" { return false }
 
-    // 3. TypeScript type-assertion & `satisfies` calls with zero false positives (CLI & MCP).
+    // 3. TypeScript type-assertion & `satisfies` calls (including braceless control statements) with zero false positives (CLI & MCP).
     let ts_dir = "$base/s6_ts"
     std.sys.Fs.make_dir_all(ts_dir)?
     bsafe.fixture.write_fixture_tree(ts_dir, [
         ("x.ts",
-            "export function run(obj: { ping: unknown }, ping: unknown) {\n  const a = (ping as any)()\n  const b = (obj.ping as Foo<T>)()\n  const c = (ping satisfies Fn)()\n  const d = (<any>ping)()\n  const e = (<Foo<T>>obj.ping)()\n  const f = (ping as unknown as () => number)()\n  const g = ((ping as unknown) as Fn)()\n  const h = (ping as any)?.()\n  const k = (obj.ping as any)<string>()\n  const no1 = ping as any\n  const no2 = (ping as any)\n  const no3 = (ping as any + 1)()\n  const no4 = (ping as any).other()\n  const no5 = foo(ping as any)()\n  return [a, b, c, d, e, f, g, h, k, no1, no2, no3, no4, no5]\n}\n"),
+            "export async function run(obj: { ping: unknown; if: any }, ping: unknown, ok: boolean, xs: AsyncIterable<number>) {\n  const a = (ping as any)()\n  const b = (obj.ping as Foo<T>)()\n  const c = (ping satisfies Fn)()\n  const d = (<any>ping)()\n  const e = (<Foo<T>>obj.ping)()\n  const f = (ping as unknown as () => number)()\n  const g = ((ping as unknown) as Fn)()\n  const h = (ping as any)?.()\n  const k = (obj.ping as any)<string>()\n  if (ok) (ping as any)()\n  while (ok) (ping as any)()\n  for (; ok; ) (ping as any)()\n  for await (const _x of xs) (ping as any)()\n  const no1 = ping as any\n  const no2 = (ping as any)\n  const no3 = (ping as any + 1)()\n  const no4 = (ping as any).other()\n  const no5 = foo(ping as any)()\n  const no6 = (ping as any ? a : b)()\n  const no7 = (ping as any && b)()\n  const no8 = (ping as any || b)()\n  const no9 = (ping as any ?? b)()\n  const no10 = (ping as any, b)()\n  const no11 = (ping as any - b)()\n  const no12 = foo(ok)(ping as any)()\n  const no13 = obj.if(ok)(ping as any)()\n  return [a, b, c, d, e, f, g, h, k, no1, no2, no3, no4, no5, no6, no7, no8, no9, no10, no11, no12, no13]\n}\n"),
     ])?
     let p_ts = Policy { root: ts_dir.clone(), index_cache: "$base/idx_s6_ts" }
     let ts_cli = json_of(p_ts, ["callers", "ping", "-C", "0", "--json"])?
     let ts_mcp = tool_json(rpc_tool(p_ts, "code_callers", r#"{"symbol":"ping","context_lines":0}"#))
-    if count_of(ts_cli, "total") != 9 || count_of(ts_mcp, "total") != 9 { return false }
-    for idx in 0..9u64 {
+    if count_of(ts_cli, "total") != 13 || count_of(ts_mcp, "total") != 13 { return false }
+    for idx in 0..13u64 {
         let hit = item(ts_cli, "callers", idx)
         if field(hit, "caller") != "run" || count_of(hit, "line") != idx + 2 { return false }
     }
@@ -2218,4 +2283,19 @@ test "v0701 Stress #6: check read-error honesty, SQL dollar-quote outline, TS as
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress6_regressions_check(canonical(dir.path())?)?
     }
+}
+
+test "v0701 QA polish: SQL $ identifiers / E-strings and TS ternary vs braceless control calls" {
+    let sql: [u8] = r#"SELECT 1 AS a$tag$b;
+SELECT E'it\'s fine';
+SELECT ping(1);
+"#
+    let .Some(sff) = extract_file_facts_safe("q.sql", sql) else { assert false; return }
+    let sql_hits: Vec<u64> = [e.line for e in sff.calls if e.callee_name == "ping"]
+    assert sql_hits == [3]
+
+    let ts: [u8] = "export function f(ping: any, ok: boolean, a: any, b: any) {\n  const x = (ping as any ? a : b)()\n  const y = (ping as any && b)()\n  const z = (ping as any || b)()\n  const w = (ping as any ?? b)()\n  const c = (ping as any, b)()\n  const m = (ping as any - b)()\n  if (ok) (ping as any)()\n  while (ok) (ping as any)()\n  for (; ok; ) (ping as any)()\n}\n"
+    let .Some(tff) = extract_file_facts_safe("q.ts", ts) else { assert false; return }
+    let ts_hits: Vec<u64> = [e.line for e in tff.calls if e.callee_name == "ping"]
+    assert ts_hits == [8, 9, 10]
 }

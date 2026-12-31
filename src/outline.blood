@@ -2,28 +2,35 @@ namespace bcode
 
 // Declarations by line: the parsers behind outline, pack and symbol reads, and their cache.
 
+priv fn is_sql_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
 /// Parse a SQL dollar-quote delimiter (`$$` or `$tag$` where `tag` matches `[A-Za-z_][A-Za-z0-9_]*`) starting at `at`.
+/// Per PostgreSQL lexical rules, a `$` immediately preceded by an identifier character is part of an identifier, not a dollar-quote.
 priv fn sql_dollar_tag(line: str, at: u64) -> Option<(str, u64)> {
     let n = line.len()
     if at >= n || line.byte(at) != '$' { return .None }
+    if at > 0 && is_sql_ident_byte(line.byte(at - 1)) { return .None }
     let k = at + 1
     if k >= n { return .None }
     if line.byte(k) == '$' { return .Some((r#"$$"#, k + 1)) }
     let first = line.byte(k)
     if !(std.text.is_ascii_alpha(first) || first == '_' || first >= 128) { return .None }
     k += 1
-    while k < n && (std.text.is_ascii_alnum(line.byte(k)) || line.byte(k) == '_' || line.byte(k) >= 128) { k += 1 }
+    while k < n && is_sql_ident_byte(line.byte(k)) { k += 1 }
     if k < n && line.byte(k) == '$' { return .Some((line[at..k + 1].clone(), k + 1)) }
     .None
 }
 
 /// SQL declaration outline tracking dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), single/double quoted literals
-/// (with `''` / `""` escapes across lines), `--` line comments, and nested `/* ... */` block comments so internal
-/// semicolons never truncate `CREATE FUNCTION` / `CREATE PROCEDURE` / `CREATE TRIGGER` bodies.
+/// (including PostgreSQL `E'...'` backslash escapes and `''` / `""` escapes across lines), `--` line comments, and nested
+/// `/* ... */` block comments so internal semicolons never truncate `CREATE FUNCTION` / `CREATE PROCEDURE` / `CREATE TRIGGER` bodies.
 priv fn sql_outline(text: str) -> Vec<bcode.code.Sym> {
     let syms: Vec<bcode.code.Sym> = []
     let block_depth: u64 = 0
     let quote: u8 = 0
+    let escape_quote = false
     let dollar_tag: str = ""
     let pending = false
     let n: u64 = 0
@@ -55,16 +62,33 @@ priv fn sql_outline(text: str) -> Vec<bcode.code.Sym> {
                 continue
             }
             if quote != 0 {
+                if escape_quote && c == '\\' {
+                    i += if i + 1 < len { 2 } else { 1 }
+                    continue
+                }
                 if c == quote {
                     if i + 1 < len && raw[i + 1] == quote { i += 2; continue }
                     quote = 0
+                    escape_quote = false
                 }
                 i += 1
                 continue
             }
             if c == '-' && i + 1 < len && raw[i + 1] == '-' { break }
             if c == '/' && i + 1 < len && raw[i + 1] == '*' { block_depth = 1; i += 2; continue }
-            if c == '\'' || c == '"' { quote = c; i += 1; continue }
+            if c == '\'' {
+                quote = '\''
+                escape_quote = i > 0 && (raw[i - 1] == 'E' || raw[i - 1] == 'e') &&
+                    !(i >= 2 && (is_sql_ident_byte(raw[i - 2]) || raw[i - 2] == '$'))
+                i += 1
+                continue
+            }
+            if c == '"' { quote = '"'; escape_quote = false; i += 1; continue }
+            if std.text.is_ascii_alpha(c) || c == '_' || c >= 128 {
+                i += 1
+                while i < len && (is_sql_ident_byte(raw[i]) || raw[i] == '$') { i += 1 }
+                continue
+            }
             if c == '$' {
                 if sql_dollar_tag(line, i) is .Some(tag) {
                     dollar_tag = tag.0
@@ -325,6 +349,23 @@ SELECT ''a;b'';
 "#
     let syms = simple("sql", sql)
     assert [(s.name.clone(), s.start, s.end) for s in syms] == [("run", 1, 3), ("calc", 4, 12), ("q", 13, 15)]
+}
+
+test "SQL identifiers with $ and PostgreSQL E'...' escape strings do not swallow declarations" {
+    let dollar_ident = r#"SELECT 1 AS a$tag$b, 2 AS a$$tag$b, 3 AS v$session;
+CREATE TABLE t (id int);
+"#
+    assert [(s.name.clone(), s.start, s.end) for s in simple("sql", dollar_ident)] == [("t", 2, 2)]
+
+    let esc_str = r#"SELECT E'it\'s fine', e'back\\', E'doubled''quote';
+CREATE TABLE u (id int);
+"#
+    assert [(s.name.clone(), s.start, s.end) for s in simple("sql", esc_str)] == [("u", 2, 2)]
+
+    let esc_fn = r#"CREATE FUNCTION f() RETURNS text AS E'it\'s;ok' LANGUAGE sql;
+CREATE TABLE v (id int);
+"#
+    assert [(s.name.clone(), s.start, s.end) for s in simple("sql", esc_fn)] == [("f", 1, 1), ("v", 2, 2)]
 }
 
 test "a cache entry with lost content is a miss" {
