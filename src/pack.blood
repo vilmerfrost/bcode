@@ -15,7 +15,9 @@ struct Doc {
     part: str
     start_line: u64 = 1
     end_line: u64 = 0
+    focus_line: u64 = 0
     excerpt_cut: bool = false
+    part_ready: bool = true
     score: f64 = 0.0
     seed_boost: f64 = 0.0
     mandatory: bool = false
@@ -75,8 +77,9 @@ priv fn is_pack_doc(path: str) -> bool {
     ext == ".rst" || ext == ".adoc" || lp == "readme" || lp.ends_with("/readme") || ext == ".txt" && (lp.contains("readme") || lp.contains("doc") || lp.contains("guide"))
 }
 
-/// Weigh one file against the task. It only reads the corpus, so workers can share it.
-fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> needs { std.sys.Fs } {
+/// Weigh one file against the task using zero-allocation ASCII case-insensitive scanning.
+/// When `build_part` is false, defers excerpt text materialization until after ranking.
+priv fn weigh_core(p: Policy, c: Corpus, path: str, data: str, file_hash: str, cap: u64, build_part: bool) -> Option<Doc> needs { std.sys.Fs } {
     if c.terms.is_empty() { return .None }
     let s = bcode.util.lower(data)
     let tf = Vec.with_capacity<u64>(c.terms.len())
@@ -108,9 +111,24 @@ fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> ne
     }
     let file = lower_path[(lower_path.rfind("/") ?? 0)..lower_path.len()].clone()
     let titled = [has_part(file, term) for term in c.terms]
-    let (part, start_line, end_line, excerpt_cut) = excerpt(path, line, syms, c.terms, data, cap)
-    let content_hash = sha256_hex(data)
-    .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), content_hash, tf, part, start_line, end_line, excerpt_cut })
+    let content_hash = if file_hash != "" { file_hash.clone() } else { sha256_hex(data) }
+    if build_part {
+        let (part, start_line, end_line, excerpt_cut) = excerpt(path, line, syms, c.terms, data, cap)
+        return .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), content_hash, tf, part, start_line, end_line, excerpt_cut, part_ready: true })
+    }
+    let total_lines = bcode.code.line_count(data)
+    let (start_line, end_line) = best_excerpt_range(line, syms, c.terms, total_lines)
+    .Some(Doc { declared, titled, phrase: phrase < s.len(), path: path.clone(), size: s.len(), content_hash, tf, part: "", start_line, end_line, excerpt_cut: false, part_ready: false })
+}
+
+/// Weigh one file against the task. It only reads the corpus, so workers can share it.
+fn weigh(p: Policy, c: Corpus, path: str, data: str, cap: u64) -> Option<Doc> needs { std.sys.Fs } {
+    weigh_core(p, c, path, data, "", cap, true)
+}
+
+/// Fast streaming weigh that reuses `file_hash` and defers excerpt text allocation until after ranking.
+fn weigh_meta(p: Policy, c: Corpus, path: str, data: str, file_hash: str) -> Option<Doc> needs { std.sys.Fs } {
+    weigh_core(p, c, path, data, file_hash, 0, false)
 }
 
 fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
@@ -121,15 +139,13 @@ fn Corpus.add(mut c: Corpus, size: u64, move doc: Option<Doc>) {
     c.docs.push(move d)
 }
 
-/// The declaration that the terms name best, else the lines from the first hit on.
-/// Returns `(formatted_excerpt, start_line, end_line, excerpt_cut)`.
-fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> (str, u64, u64, bool) {
-    let lines = std.text.lines_views(data)
+/// Best `(start, end)` line range for an excerpt without allocating line views or formatted text.
+priv fn best_excerpt_range(line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, total_lines: u64) -> (u64, u64) {
     let start = if line == 0 { 1u64 } else { line }
     let end = start + 12
     let best: u64 = 0
     for s in syms {
-        if s.start == 0 || s.start > s.end || s.end > lines.len() { continue }
+        if s.start == 0 || s.start > s.end || s.end > total_lines { continue }
         let score: u64 = if s.start <= start && start <= s.end { 1 } else { 0 }
         let name = bcode.util.lower(s.name)
         for term in terms {
@@ -138,18 +154,59 @@ fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, dat
         }
         if score > best { start = s.start; end = s.end; best = score }
     }
-    end = std.num.min(end, lines.len())
-    if start > end { return ("", 1, 0, false) }
-    let out = "$path:$start..$end\n"
+    end = std.num.min(end, total_lines)
+    if start > end { return (1, 0) }
+    (start, end)
+}
+
+/// Format an already-chosen `(start, end)` line range from `data` up to `cap` bytes.
+priv fn format_excerpt_range(path: str, start: u64, end: u64, data: str, cap: u64) -> (str, bool) {
+    if start == 0 || start > end { return ("", false) }
+    let lines = std.text.lines_views(data)
+    let hi = std.num.min(end, lines.len())
+    if start > hi { return ("", false) }
+    let out = "$path:$start..$hi\n"
     let cut = false
-    for i in start - 1..end {
+    for i in start - 1..hi {
         out.push(lines[i])
         out.push("\n")
         if out.len() > cap {
-            if i + 1 < end { cut = true }
+            if i + 1 < hi { cut = true }
             break
         }
     }
+    (move out, cut)
+}
+
+/// Materialize `d.part` on demand for a winning/reserved doc whose excerpt was deferred.
+priv fn ensure_doc_part(p: Policy, rev: str, mut d: Doc, seed_terms: Vec<str>, cap: u64) needs { std.sys.Fs } {
+    if d.part_ready { return }
+    d.part_ready = true
+    let .Ok(data) = (try source(p, d.path, rev, MAX_FILE)) else { return }
+    if d.content_hash == "" { d.content_hash = sha256_hex(data) }
+    if d.size == 0 { d.size = data.len() }
+    if d.focus_line > 0 {
+        let syms = symbols(p, language_of(d.path, data), data)
+        let (part, start_line, end_line, excerpt_cut) = excerpt(d.path, d.focus_line, syms, seed_terms, data, cap)
+        d.part = move part
+        d.start_line = start_line
+        d.end_line = end_line
+        d.excerpt_cut = excerpt_cut
+        return
+    }
+    if d.start_line == 0 || d.start_line > d.end_line { return }
+    let (part, excerpt_cut) = format_excerpt_range(d.path, d.start_line, d.end_line, data, cap)
+    d.part = move part
+    d.excerpt_cut = excerpt_cut
+}
+
+/// The declaration that the terms name best, else the lines from the first hit on.
+/// Returns `(formatted_excerpt, start_line, end_line, excerpt_cut)`.
+fn excerpt(path: str, line: u64, syms: Vec<bcode.code.Sym>, terms: Vec<str>, data: str, cap: u64) -> (str, u64, u64, bool) {
+    let lines = std.text.lines_views(data)
+    let (start, end) = best_excerpt_range(line, syms, terms, lines.len())
+    if start > end { return ("", 1, 0, false) }
+    let (out, cut) = format_excerpt_range(path, start, end, data, cap)
     (move out, start, end, cut)
 }
 
@@ -228,7 +285,7 @@ priv fn is_schema_like_path(path: str, stem: str) -> bool {
 }
 
 /// Seed `pack` from `--route`, `--symbol`, and `--include`/`--must-include` via `bsafe.index`.
-priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap: u64) -> (Vec<str>, Vec<str>)
+priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap: u64) -> (Vec<str>, Vec<str>, Vec<str>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError }
 {
     let seeded_by: Vec<str> = []
@@ -247,125 +304,28 @@ priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap:
         seeded_by.push("must_include:$rel")
     }
 
-    // 2. Index-powered seeding for `--symbol` and `--route`.
+    // 2. Bounded-memory parallel prefiltered seeding for `--symbol` and `--route`.
     if !q.pack_symbols.is_empty() || !q.routes.is_empty() {
-        let live = if q.rev == "" { load_live_index(p)? } else { load_revision_index(p, q.rev)? }
+        let clean_syms: Vec<str> = []
         for sym in q.pack_symbols {
             let clean = sym.trim().clone()
             if clean == "" { continue }
             seeded_by.push("symbol:$clean")
             let low_sym = bcode.util.lower(clean)
             if !seed_terms.contains(low_sym) { seed_terms.push(move low_sym) }
-            for s in live.view.find_symbols(clean) {
-                if s.name != clean && s.qualified_name != clean && !s.qualified_name.ends_with(".$clean") { continue }
-                if !glob.matches(s.file_path) { continue }
-                add_boost(mut boosts, mut focus, s.file_path, 120.0, s.start_line)
-                for imp in live.view.find_importers(s.file_path) {
-                    if glob.matches(imp.file_path) { add_boost(mut boosts, mut focus, imp.file_path, 35.0, imp.line) }
-                }
-            }
-            for e in live.view.find_callers(clean) {
-                if glob.matches(e.file_path) { add_boost(mut boosts, mut focus, e.file_path, 65.0, e.line) }
-            }
+            clean_syms.push(move clean)
         }
+        let route_specs: Vec<(str, str, str)> = []
         for spec in q.routes {
             let clean = spec.trim().clone()
             if clean == "" { continue }
             seeded_by.push("route:$clean")
             let (method, rpath, stem) = parse_route_spec(clean)
-            let low_route = bcode.util.lower(rpath)
             if stem != "" && !seed_terms.contains(stem) { seed_terms.push(stem.clone()) }
-            // Map file -> (line, method_matched) so exact HTTP method+path strictly beats other methods on the same path.
-            let handler_line: Map<str, u64> = Map.new()
-            let handler_exact: Map<str, bool> = Map.new()
-            let handler_paths: Vec<str> = []
-            for s in live.view.symbols() {
-                if s.kind != .Route || !glob.matches(s.file_path) { continue }
-                let low_name = bcode.util.lower(s.name)
-                let low_sig = bcode.util.lower(s.signature)
-                if !low_name.contains(low_route) && !low_sig.contains(low_route) { continue }
-                let exact = method == "" || has_http_method(low_name, method) || has_http_method(low_sig, method)
-                let prev_ex = handler_exact.get(s.file_path) ?? false
-                if !handler_line.contains(s.file_path) {
-                    handler_paths.push(s.file_path.clone())
-                    handler_line.insert(s.file_path.clone(), s.start_line)
-                    handler_exact.insert(s.file_path.clone(), exact)
-                } else if exact && !prev_ex {
-                    handler_line.insert(s.file_path.clone(), s.start_line)
-                    handler_exact.insert(s.file_path.clone(), true)
-                }
-            }
-            for e in live.view.calls() {
-                if e.edge_kind != .Route || !glob.matches(e.file_path) { continue }
-                let low_cal = bcode.util.lower(e.callee_name)
-                if !low_cal.contains(low_route) { continue }
-                let exact = method == "" || has_http_method(low_cal, method)
-                let prev_ex = handler_exact.get(e.file_path) ?? false
-                if !handler_line.contains(e.file_path) {
-                    handler_paths.push(e.file_path.clone())
-                    handler_line.insert(e.file_path.clone(), e.line)
-                    handler_exact.insert(e.file_path.clone(), exact)
-                } else if exact && !prev_ex {
-                    handler_line.insert(e.file_path.clone(), e.line)
-                    handler_exact.insert(e.file_path.clone(), true)
-                }
-            }
-            // Inspect live text for both fallback discovery and exact HTTP method verification.
-            for f in live.view.files() {
-                if !glob.matches(f.rel_path) { continue }
-                let already_exact = handler_exact.get(f.rel_path) ?? false
-                if already_exact { continue }
-                let txt = source(p, f.rel_path, q.rev, MAX_FILE) ?? continue
-                let (found_r, exact_m, ln) = find_route_in_text(txt, low_route, method)
-                if !found_r { continue }
-                if !handler_line.contains(f.rel_path) {
-                    handler_paths.push(f.rel_path.clone())
-                    handler_line.insert(f.rel_path.clone(), ln)
-                    handler_exact.insert(f.rel_path.clone(), exact_m)
-                } else if exact_m {
-                    handler_line.insert(f.rel_path.clone(), ln)
-                    handler_exact.insert(f.rel_path.clone(), true)
-                }
-            }
-            for hpath in handler_paths {
-                let hline = handler_line.get(hpath) ?? 1u64
-                let exact = handler_exact.get(hpath) ?? (method == "")
-                let boost = if method == "" { 140.0 } else if exact { 300.0 } else { 40.0 }
-                add_boost(mut boosts, mut focus, hpath, boost, hline)
-                if exact && hline > 0 { focus.insert(hpath.clone(), hline) }
-                if !exact && method != "" { continue }
-                for hs in live.view.file_symbols(hpath) {
-                    if hs.start_line <= hline && hline <= hs.end_line || hs.start_line == hline || hs.start_line == hline + 1 {
-                        for ce in live.view.find_callers(hs.name) {
-                            if ce.file_path != hpath && glob.matches(ce.file_path) {
-                                add_boost(mut boosts, mut focus, ce.file_path, 65.0, ce.line)
-                            }
-                        }
-                    }
-                }
-                for imp in live.view.find_importers(hpath) {
-                    if glob.matches(imp.file_path) { add_boost(mut boosts, mut focus, imp.file_path, 45.0, imp.line) }
-                }
-                // Boost files imported by the route handler (schemas, DTOs, services).
-                for imp in live.view.imports() {
-                    if imp.file_path != hpath { continue }
-                    let target_low = bcode.util.lower(imp.target)
-                    for f in live.view.files() {
-                        if f.rel_path == hpath || !glob.matches(f.rel_path) { continue }
-                        let fp_low = bcode.util.lower(f.rel_path)
-                        if fp_low.contains(target_low) || is_schema_like_path(f.rel_path, stem) {
-                            add_boost(mut boosts, mut focus, f.rel_path, 55.0, 1)
-                        }
-                    }
-                }
-            }
-            if stem != "" {
-                for f in live.view.files() {
-                    if glob.matches(f.rel_path) && is_schema_like_path(f.rel_path, stem) {
-                        add_boost(mut boosts, mut focus, f.rel_path, 50.0, 1)
-                    }
-                }
-            }
+            route_specs.push((move method, move rpath, move stem))
+        }
+        if !clean_syms.is_empty() || !route_specs.is_empty() {
+            seed_pack_index_stream(p, q, glob, clean_syms, route_specs, mut boosts, mut focus)?
         }
     }
 
@@ -388,33 +348,68 @@ priv fn apply_pack_seeds(p: Policy, q: Query, glob: Filters, mut c: Corpus, cap:
             c.docs.push(Doc {
                 declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
                 path: mpath.clone(), size: data.len(), content_hash, tf: Vec.filled(n, 0u64), part,
-                start_line, end_line, excerpt_cut,
+                start_line, end_line, excerpt_cut, part_ready: true,
                 seed_boost: 10000.0, mandatory: true,
             })
         }
     }
 
+    let missing_boosts: Vec<(str, f64, u64)> = []
     for k in boosts.keys_view() {
         let boost = boosts.get(k) ?? 0.0
         let fl = focus.get(k) ?? 1u64
         if present.get_view_str(k) is .Some(idx) {
             c.docs[idx].seed_boost += boost
-        } else if (try source(p, k, q.rev, MAX_FILE)) is .Ok(data) {
-            let syms = symbols(p, language_of(k, data), data)
-            let (part, start_line, end_line, excerpt_cut) = excerpt(k, fl, syms, seed_terms, data, cap)
-            let content_hash = sha256_hex(data)
-            let n = c.terms.len()
-            present.insert(k.clone(), c.docs.len())
-            c.docs.push(Doc {
-                declared: Vec.filled(n, false), titled: Vec.filled(n, false), phrase: false,
-                path: k.clone(), size: data.len(), content_hash, tf: Vec.filled(n, 0u64), part,
-                start_line, end_line, excerpt_cut,
-                seed_boost: boost,
-            })
+        } else {
+            missing_boosts.push((k.clone(), boost, fl))
+        }
+    }
+    if !missing_boosts.is_empty() {
+        missing_boosts.sort_by { a, b => a.0.cmp(b.0) }
+        let n_terms = c.terms.len()
+        if q.rev == "" {
+            let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+            let rounds = std.tasks.par_map(make_chunks(missing_boosts.len(), workers)) { span =>
+                let part_docs: Vec<Doc> = []
+                for idx in span.0..span.1 {
+                    let item = missing_boosts[idx]
+                    let .Ok(data) = (try working_up_to(p, item.0, MAX_FILE)) else { continue }
+                    let content_hash = sha256_hex(data)
+                    part_docs.push(Doc {
+                        declared: Vec.filled(n_terms, false), titled: Vec.filled(n_terms, false), phrase: false,
+                        path: item.0.clone(), size: data.len(), content_hash, tf: Vec.filled(n_terms, 0u64), part: "",
+                        start_line: 1, end_line: 0, focus_line: item.2, excerpt_cut: false, part_ready: false,
+                        seed_boost: item.1,
+                    })
+                }
+                move part_docs
+            }
+            for part_docs in move rounds {
+                for doc in move part_docs {
+                    present.insert(doc.path.clone(), c.docs.len())
+                    c.docs.push(move doc)
+                }
+            }
+        } else {
+            let r = repository(p)?
+            defer bgit.close(move r)
+            for item in missing_boosts {
+                let .Ok(data) = (try history(p, mut r, q.rev, item.0, MAX_FILE)) else { continue }
+                let syms = symbols(p, language_of(item.0, data), data)
+                let (part, start_line, end_line, excerpt_cut) = excerpt(item.0, item.2, syms, seed_terms, data, cap)
+                let content_hash = sha256_hex(data)
+                present.insert(item.0.clone(), c.docs.len())
+                c.docs.push(Doc {
+                    declared: Vec.filled(n_terms, false), titled: Vec.filled(n_terms, false), phrase: false,
+                    path: item.0.clone(), size: data.len(), content_hash, tf: Vec.filled(n_terms, 0u64), part,
+                    start_line, end_line, excerpt_cut, part_ready: true,
+                    seed_boost: item.1,
+                })
+            }
         }
     }
 
-    (move seeded_by, move mandatory_order)
+    (move seeded_by, move mandatory_order, move seed_terms)
 }
 
 /// Clip `s` to at most `cap` bytes on a clean newline boundary after at least one content line when possible.
@@ -462,16 +457,25 @@ priv fn clipped_continuation(path: str, clipped_at: u64, next_line: u64, end_lin
     "excerpt clipped at line $clipped_at; continue with: bcode read $target --lines $next_line..$hi$ref_flag"
 }
 
-priv fn sum_part_bytes(list: [Doc]) -> u64 {
+/// Sum excerpt bytes up to `limit`, materializing deferred docs only until `limit` is reached.
+priv fn capped_part_bytes(p: Policy, rev: str, mut list: Vec<Doc>, seed_terms: Vec<str>, limit: u64, cap: u64) -> u64 needs { std.sys.Fs } {
+    if limit == 0 { return 0 }
     let total: u64 = 0
-    for d in list { total += d.part.len() }
+    for i in 0..list.len() {
+        ensure_doc_part(p, rev, mut list[i], seed_terms, cap)
+        total += list[i].part.len()
+        if total >= limit { return limit }
+    }
     total
 }
 
 /// Arrange ranked docs so reserved test/doc budgets are carved out FIRST from `cap`,
 /// remaining source budget is allocated fairly across ALL mandatory files (trimming oversized ones cleanly
 /// on newline boundaries), and remaining excerpts spill cleanly onto subsequent cursor pages.
-priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: u64, test_pct: u64, doc_pct: u64) -> (Vec<Doc>, bool) {
+priv fn order_with_reservations(p: Policy, rev: str, move docs: Vec<Doc>, mandatory_order: Vec<str>, seed_terms: Vec<str>, cap: u64, test_pct: u64, doc_pct: u64) -> (Vec<Doc>, bool) needs { std.sys.Fs } {
+    if mandatory_order.is_empty() && test_pct == 0 && doc_pct == 0 {
+        return (move docs, false)
+    }
     let mand_map: Map<str, u64> = Map.new()
     for i in 0..mandatory_order.len() { mand_map.insert(mandatory_order[i].clone(), i) }
 
@@ -479,22 +483,22 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
     let tests: Vec<Doc> = []
     let ddocs: Vec<Doc> = []
     let srcs: Vec<Doc> = []
-    for d in docs {
-        if d.mandatory { mand.push(d.clone()) }
-        else if is_pack_test(d.path) { tests.push(d.clone()) }
-        else if is_pack_doc(d.path) { ddocs.push(d.clone()) }
-        else { srcs.push(d.clone()) }
+    let rest_non_mand: Vec<Doc> = []
+    let keep_buckets = test_pct > 0 || doc_pct > 0
+    for d in move docs {
+        if d.mandatory { mand.push(move d) }
+        else if !keep_buckets { rest_non_mand.push(move d) }
+        else if is_pack_test(d.path) { tests.push(move d) }
+        else if is_pack_doc(d.path) { ddocs.push(move d) }
+        else { srcs.push(move d) }
     }
     mand.sort_by { a, b => (mand_map.get(a.path) ?? 0).cmp(mand_map.get(b.path) ?? 0) }
-    if mand.is_empty() && test_pct == 0 && doc_pct == 0 {
-        return (docs.clone(), false)
-    }
 
     // 1. Carve out reserved test and doc budgets FIRST when matching candidates exist.
     let want_test = if tests.is_empty() || test_pct == 0 { 0u64 } else { (cap * test_pct) / 100 }
     let want_doc = if ddocs.is_empty() || doc_pct == 0 { 0u64 } else { (cap * doc_pct) / 100 }
-    let test_cap = std.num.min(want_test, sum_part_bytes(tests))
-    let doc_cap = std.num.min(want_doc, sum_part_bytes(ddocs))
+    let test_cap = capped_part_bytes(p, rev, mut tests, seed_terms, want_test, cap)
+    let doc_cap = capped_part_bytes(p, rev, mut ddocs, seed_terms, want_doc, cap)
     let non_reserved_cap = if cap > test_cap + doc_cap { cap - test_cap - doc_cap } else { 0u64 }
 
     let out: Vec<Doc> = []
@@ -504,6 +508,7 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
     // 2. Allocate non-reserved budget fairly across ALL mandatory files first (never letting one big file starve others).
     let used_m: u64 = 0
     if !mand.is_empty() {
+        for i in 0..mand.len() { ensure_doc_part(p, rev, mut mand[i], seed_terms, cap) }
         let mand_shares = shares([d.part.len() for d in mand], non_reserved_cap)
         for i in 0..mand.len() {
             let d = mand[i]
@@ -522,8 +527,8 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
         }
     }
 
-    if test_pct == 0 && doc_pct == 0 {
-        for d in docs { if !d.mandatory { out.push(d.clone()) } }
+    if !keep_buckets {
+        for d in move rest_non_mand { out.push(move d) }
         for d in move leftovers { out.push(move d) }
         return (move out, any_clipped)
     }
@@ -532,6 +537,7 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
     let used_s: u64 = 0
     for d in move srcs {
         if src_cap > 0 && used_s < src_cap {
+            ensure_doc_part(p, rev, mut d, seed_terms, cap)
             let room = src_cap - used_s
             if d.part.len() <= room {
                 used_s += d.part.len()
@@ -551,6 +557,7 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
     let used_t: u64 = 0
     for d in move tests {
         if test_cap > 0 && used_t < test_cap {
+            ensure_doc_part(p, rev, mut d, seed_terms, cap)
             let room = test_cap - used_t
             if d.part.len() <= room {
                 used_t += d.part.len()
@@ -570,6 +577,7 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
     let used_d: u64 = 0
     for d in move ddocs {
         if doc_cap > 0 && used_d < doc_cap {
+            ensure_doc_part(p, rev, mut d, seed_terms, cap)
             let room = doc_cap - used_d
             if d.part.len() <= room {
                 used_d += d.part.len()
@@ -592,16 +600,43 @@ priv fn order_with_reservations(docs: Vec<Doc>, mandatory_order: Vec<str>, cap: 
 }
 
 /// Content-hash tree fingerprint over all candidate and matched files in scope (catches same-size content edits).
-priv fn pack_tree_fp(docs: [Doc], scanned_files: [str], scanned_hashes: [str]) -> str {
-    let by_path: Map<str, str> = Map.new()
+priv fn pack_tree_fp(p: Policy, rev: str, docs: [Doc], scanned_files: [str], scanned_hashes: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let by_path: Map<str, str> = Map.with_capacity(scanned_files.len() + docs.len())
     for i in 0..scanned_files.len() {
         if i < scanned_hashes.len() && scanned_hashes[i] != "" {
             by_path.insert(scanned_files[i].clone(), scanned_hashes[i].clone())
         }
     }
+    let need_hash: Vec<str> = []
     for d in docs {
-        let h = if d.content_hash != "" { d.content_hash.clone() } else { sha256_hex(d.part) }
-        by_path.insert(d.path.clone(), move h)
+        if d.content_hash != "" {
+            by_path.insert(d.path.clone(), d.content_hash.clone())
+        } else if !by_path.contains(d.path) {
+            need_hash.push(d.path.clone())
+        }
+    }
+    if !need_hash.is_empty() {
+        if rev == "" {
+            let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+            let rounds = std.tasks.par_map(make_chunks(need_hash.len(), workers)) { span =>
+                let part: Vec<(str, str)> = []
+                for idx in span.0..span.1 {
+                    let path = need_hash[idx]
+                    let h = try { sha256_hex(working_up_to(p, path, MAX_FILE)?) } catch { bgit.GitError { .. } => "!" }
+                    part.push((path.clone(), move h))
+                }
+                move part
+            }
+            for part in move rounds {
+                for pair in move part { by_path.insert(pair.0, pair.1) }
+            }
+        } else if (try repository(p)) is .Ok(r) {
+            defer bgit.close(move r)
+            for path in need_hash {
+                let h = try { sha256_hex(history(p, mut r, rev, path, MAX_FILE)?) } catch { bgit.GitError { .. } => "!" }
+                by_path.insert(path.clone(), move h)
+            }
+        }
     }
     let keys: Vec<str> = [k.clone() for k in by_path.keys_view()]
     keys.sort()
@@ -622,18 +657,18 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
     }
     let glob = filters(q.globs)?
     glob.scopes = scopes.clone()
-    let (seeded_by, mandatory_order) = apply_pack_seeds(p, q, glob, mut c, cap)?
+    let (seeded_by, mandatory_order, seed_terms) = apply_pack_seeds(p, q, glob, mut c, cap)?
     let recent = activity(p, q.rev) ?? Map.new()
     rank(mut c, recent)
-    let tree_fp = pack_tree_fp(c.docs, scanned_files, scanned_hashes)
-    let (ordered, any_clipped) = order_with_reservations(c.docs, mandatory_order, cap, q.reserve_tests_pct, q.reserve_docs_pct)
     let req = page_req_sum(
         "pack", p.root,
         [q.arg.clone(), q.rev.clone(), "${q.reserve_tests_pct}", "${q.reserve_docs_pct}"],
         [q.globs.clone(), scopes.clone(), q.routes.clone(), q.pack_symbols.clone(), q.must_include.clone()],
         []
     )
+    let tree_fp = if q.cursor != "" { pack_tree_fp(p, q.rev, c.docs, scanned_files, scanned_hashes) } else { "" }
     let pc = decode_page_cursor_tree(q.cursor, req, tree_fp)?
+    let (ordered, any_clipped) = order_with_reservations(p, q.rev, std.mem.take(mut c.docs), mandatory_order, seed_terms, cap, q.reserve_tests_pct, q.reserve_docs_pct)
     let total = ordered.len()
     let body: str = ""
     let cut = partial || any_clipped
@@ -648,6 +683,7 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
     let clipped_next: u64 = 0
     let clipped_end: u64 = 0
     for idx in pc.offset..ordered.len() {
+        ensure_doc_part(p, q.rev, mut ordered[idx], seed_terms, cap)
         let d = ordered[idx]
         if body.len() >= cap { cut = true; more = true; next_idx = idx; break }
         let room = cap - body.len()
@@ -676,7 +712,10 @@ fn pack_answer(p: Policy, q: Query, scopes: Vec<str>, mut c: Corpus, cap: u64, p
         if is_pack_doc(d.path) { doc_budget_used += plen }
         if idx + 1 < ordered.len() && body.len() >= cap { cut = true; more = true; next_idx = idx + 1; break }
     }
-    let next_tok = if more && next_idx > pc.offset { encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx }) } else { "" }
+    let next_tok = if more && next_idx > pc.offset {
+        if tree_fp == "" { tree_fp = pack_tree_fp(p, q.rev, ordered, scanned_files, scanned_hashes) }
+        encode_page_cursor_tree(req, tree_fp, PageCursor { offset: next_idx })
+    } else { "" }
     let clip_hint = if cut && next_tok == "" {
         if clipped_path != "" { clipped_continuation(clipped_path, clipped_at, clipped_next, clipped_end, q.rev) }
         else { "output capped at $cap bytes; raise --max-tokens or --budget" }

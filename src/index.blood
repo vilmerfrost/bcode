@@ -437,6 +437,17 @@ priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces:
     (src.len(), false)
 }
 
+/// True when a TS postfix `!` ending at `end` precedes a call (`(`), generic call (`<`),
+/// optional chain (`?.`), or member access (`.`).
+priv fn js_postfix_bang_before_call(src: [u8], end: u64) -> bool {
+    let next = skip_js_ws_and_comments(src, end)
+    if next >= src.len() { return false }
+    let nb = src[next]
+    if nb == '(' || nb == '.' { return true }
+    if nb == '<' { return !(next + 1 < src.len() && (src[next + 1] == '=' || src[next + 1] == '<')) }
+    nb == '?' && next + 1 < src.len() && src[next + 1] == '.'
+}
+
 /// Sanitize JS/TS/Vue slices for `bsafe.index` without changing line count, line numbers, or valid
 /// ES static `import`/`export` extraction:
 /// 1. Tracks accurate ECMAScript regex-vs-division disambiguation (postfix `++`/`--`/TS `!`,
@@ -448,7 +459,11 @@ priv fn scan_tpl_body(src: [u8], pos: u64, mut tpl_braces: Vec<u64>, mut braces:
 ///    prefix so `read_js_import` never hangs while preserving `import.meta.*` calls.
 /// 3. Inserts a same-line `;` before any matched closing `)`/`]`/`}` whose scope holds an
 ///    unterminated `import`/`export`/declaration keyword, unclosed `<`, or member `= ... :`.
-priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
+/// 4. In TypeScript mode, neutralizes postfix `!` non-null assertions before `(`, `<`, `?.`, or `.`
+///    (never `!=`/`!==` or prefix `!fn()`) so `api.ping!()`, `api.ping!<T>()`, and `fn!?.()` are indexed.
+priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> { sanitize_js_slice_mode(src, true) }
+
+priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
     let scopes: Vec<JsScope> = []
     let open: [u64; 3] = [0, 0, 0]
     let edits: Vec<JsEdit> = []
@@ -588,7 +603,11 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
         if b == '!' && !(i + 1 < src.len() && src[i + 1] == '=') && js_can_precede_postfix_bang(st) {
             let end = i + 1
             while end < src.len() && src[end] == '!' && !(end + 1 < src.len() && src[end + 1] == '=') { end += 1 }
-            st = js_scan_at(2, 0, true)
+            let stripped = is_ts && js_postfix_bang_before_call(src, end)
+            if stripped {
+                for k in i..end { edits.push(JsEdit { start: k, end: k + 1, kind: .Replace, ch: ' ' }) }
+            }
+            st = js_scan_at(2, 0, if stripped { st.bsafe_regex } else { true })
             st.postfix_bang = true
             i = end
             continue
@@ -712,18 +731,37 @@ priv fn sanitize_js_slice(src: [u8]) -> Option<Vec<u8>> {
     .Some(apply_js_edits(src, edits))
 }
 
-priv fn sanitize_js_unit(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
-    if is_ts {
-        if neutralize_ts_types(src) is .Some(no_types) {
-            if sanitize_js_slice(no_types) is .Some(clean) { return .Some(move clean) }
-            return .Some(move no_types)
-        }
+priv fn sanitize_js_unit(src: [u8], is_ts: bool, is_jsx: bool) -> Option<Vec<u8>> {
+    let owned: Option<Vec<u8>> = .None
+    if is_jsx {
+        if neutralize_jsx_text(src) is .Some(no_jsx) { owned = .Some(move no_jsx) }
     }
-    sanitize_js_slice(src)
+    if is_ts {
+        let next_amb = match owned {
+            .Some(buf) => terminate_ts_ambient_decls(buf, is_jsx),
+            .None => terminate_ts_ambient_decls(src, is_jsx),
+        }
+        if next_amb is .Some(amb) { owned = .Some(move amb) }
+        let next_types = match owned {
+            .Some(buf) => neutralize_ts_types(buf),
+            .None => neutralize_ts_types(src),
+        }
+        if next_types is .Some(no_types) { owned = .Some(move no_types) }
+    }
+    let next_slice = match owned {
+        .Some(buf) => sanitize_js_slice_mode(buf, is_ts),
+        .None => sanitize_js_slice_mode(src, is_ts),
+    }
+    if next_slice is .Some(clean) { return .Some(move clean) }
+    owned
 }
 
-priv fn sanitize_js_for_index(raw: [u8], lang: bsafe.index.IndexLang) -> Option<Vec<u8>> {
-    if lang != .Vue { return sanitize_js_unit(raw, lang == .TypeScript) }
+priv fn sanitize_js_for_index(rel: str, raw: [u8], lang: bsafe.index.IndexLang) -> Option<Vec<u8>> {
+    if lang != .Vue {
+        let ext = bcode.util.ext(rel)
+        let is_jsx = ext == ".tsx" || ext == ".jsx"
+        return sanitize_js_unit(raw, lang == .TypeScript, is_jsx)
+    }
     let out: Vec<u8> = []
     let changed = false
     let copied: u64 = 0
@@ -733,7 +771,7 @@ priv fn sanitize_js_for_index(raw: [u8], lang: bsafe.index.IndexLang) -> Option<
         if open == raw.len() { break }
         let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
         let to = std.bytes.find(raw, from, raw.len(), "</script")
-        if sanitize_js_unit(raw[from..to], true) is .Some(clean) {
+        if sanitize_js_unit(raw[from..to], true, false) is .Some(clean) {
             if !changed { out = Vec.with_capacity(raw.len() + 32); changed = true }
             for k in copied..from { out.push(raw[k]) }
             out.append_move(move clean)
@@ -747,17 +785,27 @@ priv fn sanitize_js_for_index(raw: [u8], lang: bsafe.index.IndexLang) -> Option<
 }
 
 /// Safe wrapper around `bsafe.index.extract_file_facts` that prevents JS/TS/Vue bracket-jump hangs,
-/// neutralizes TS `type`/`interface` method signatures, handles JS/TS `?.(` optional calls, and extracts
-/// Python f-string and Vue `<template>` calls while preserving exact original `content_hash`, `size_bytes`,
-/// and line numbers.
+/// neutralizes JSX/TSX element text and TS `type`/`interface` method signatures, terminates semicolonless
+/// TS ambient/overload declarations, handles JS/TS `?.(` optional calls and TS postfix `!` calls, and
+/// extracts Python f-string and Vue `<template>` calls while preserving exact original `content_hash`,
+/// `size_bytes`, and line numbers.
 priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileFacts> {
     let lang = bsafe.index.language_of(rel)
     if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
-        let ff_opt = match sanitize_js_for_index(raw, lang) {
+        let ext = bcode.util.ext(rel)
+        let is_jsx = ext == ".tsx" || ext == ".jsx"
+        let san = sanitize_js_for_index(rel, raw, lang)
+        let ff_opt = match san {
             .Some(clean) => bsafe.index.extract_file_facts(rel, clean, raw.len(), 0),
             .None => bsafe.index.extract_file_facts(rel, raw, raw.len(), 0),
         }
         let .Some(ff) = ff_opt else { return .None }
+        if lang == .TypeScript || lang == .JavaScript {
+            match san {
+                .Some(clean) => extract_js_fn_calls(rel, clean, is_jsx, ff.symbols, mut ff.calls),
+                .None => extract_js_fn_calls(rel, raw, is_jsx, ff.symbols, mut ff.calls),
+            }
+        }
         if lang == .Vue {
             extract_vue_template_calls(rel, raw, mut ff.calls)
         }
@@ -1197,44 +1245,4 @@ fn load_live_index(p: Policy) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks }
     let view = try { bsafe.index.merge_snapshot_and_overlay(move snap, move empty_ov)? } catch { _ => fail bgit.bad_args("failed to build index view") }
     let tree_fp = index_tree_fingerprint(view)
     LiveIndex { view, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
-}
-
-/// Build an in-memory `bsafe.index.MergedIndexView` for a historical revision (`--ref REV`).
-fn load_revision_index(p: Policy, rev: str) -> LiveIndex needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
-    let r = repository(p)?
-    defer bgit.close(move r)
-    let oid = r.resolve(rev)?
-    let (root, raw_files) = revision_files(p, mut r, oid, Filters {})?
-    let files = [f.clone() for f in raw_files if is_index_source(f)]
-    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
-    let all_facts: Vec<bsafe.index.FileFacts> = []
-    let base: u64 = 0
-    while base < files.len() {
-        let n = std.num.min(files.len() - base, INDEX_BATCH)
-        let texts: Vec<(str, str)> = []
-        for off in 0..n {
-            let path = files[base + off]
-            let data = tree_text(mut r, root, path) ?? continue
-            texts.push((path.clone(), move data))
-        }
-        let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
-            let part: Vec<bsafe.index.FileFacts> = []
-            for idx in span.0..span.1 {
-                let b: [u8] = texts[idx].1
-                if extract_file_facts_safe(texts[idx].0, b) is .Some(ff) {
-                    part.push(move ff)
-                }
-            }
-            move part
-        }
-        for part in move rounds { all_facts.append_move(move part) }
-        base += n
-    }
-    let checked = all_facts.len()
-    let sha = oid.hex()
-    let snap = bsafe.index.CodeSnapshot.from_facts(sha, "", 0, move all_facts)
-    let empty_ov = bsafe.index.WorktreeOverlay.empty(bsafe.index.worktree_hash(p.root), sha)
-    let view = try { bsafe.index.merge_snapshot_and_overlay(move snap, move empty_ov)? } catch { _ => fail bgit.bad_args("failed to build revision index") }
-    let tree_fp = index_tree_fingerprint(view)
-    LiveIndex { view, tree_fp, source: "revision", dirty_files: 0, files_checked: checked }
 }

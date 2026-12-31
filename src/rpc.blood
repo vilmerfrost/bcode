@@ -37,7 +37,7 @@ fn field_kind(key: str) -> str {
 
 fn needs_first(i: u64) -> bool {
     let t = TOOLS[i]
-    t != "code_tree" && t != "code_read" && t != "code_search" && t != "code_outline" && t != "code_check" && t != "code_pack" && t != "code_deps_search"
+    t != "code_tree" && t != "code_read" && t != "code_search" && t != "code_glob" && t != "code_outline" && t != "code_check" && t != "code_pack" && t != "code_deps_search"
 }
 
 const SLICE_FIELDS: str = "path symbol section sections around_line context start_line end_line"
@@ -53,6 +53,7 @@ fn tool_list() -> str {
                     let parts = ["\"$name\":{\"type\":${if field_kind(name) == "array" { "\"array\",\"items\":{\"type\":\"string\"}" } else { "\"${field_kind(name)}\"" }}}" for name in SLICE_FIELDS.split(" ")]
                     "{\"type\":[\"string\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{${std.text.join(parts, ",")}}}}"
                 }
+                else if TOOLS[i] == "code_glob" && key == "pattern" { r#"{"type":"string","default":"*"}"# }
                 else if key == "action" { "{\"enum\":${std.json.encode(git_actions())}}" }
                 else if key == "mode" { r#"{"enum":["literal","regex"]}"# }
                 else if key == "scope" { r#"{"enum":["all","changed","committed","staged","dirty"]}"# }
@@ -292,7 +293,7 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
     let name = field(params, "name")
     let ops = ["read", "search", "glob", "outline", "pack", "git", "tree", "dependency", "check", "callers", "deps-search"]
     let v = params.get("arguments") ?? std.json.Value.Null
-    if (name == "code_tree" || name == "code_check") && v.is_null() { v = std.json.Value.parse_bytes("{}") ?? fail bgit.bad_args("missing arguments") }
+    if (name == "code_tree" || name == "code_check" || name == "code_glob") && v.is_null() { v = std.json.Value.parse_bytes("{}") ?? fail bgit.bad_args("missing arguments") }
     for i in 0..TOOLS.len() {
         if name != TOOLS[i] { continue }
         let names = tool_fields(i)
@@ -326,6 +327,9 @@ fn call(p: Policy, params: std.json.Value) -> str needs { std.sys.Fs, std.tasks.
             if sp != "" { q.paths.push(sp) }
             if flag(v, "no_total") { q.total_mode = "never" }
             q.all_pages = flag(v, "all_pages")
+            if q.arg == "" {
+                q.arg = if !q.globs.is_empty() { q.globs.pop() ?? "*" } else { "*" }
+            }
         }
         if q.op == "outline" {
             if q.arg == "" && q.paths.is_empty() { fail bgit.bad_args("missing required argument path") }

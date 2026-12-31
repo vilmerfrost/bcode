@@ -50,13 +50,16 @@ fn normalize_lang(raw: str) -> str {
 
 /// The caller adds the text of a file with matches to show. When `skip_before` is false, files before the cursor are
 /// looked at for the total; when `skip_before` is true (`--no-total` or page 2+ of `--total first`), they are skipped.
-priv fn look_at(p: Policy, q: Query, scan: Scan, index: u64, path: str, data: str, cap: u64) -> Option<Looked> needs { std.sys.Fs } {
+priv fn look_at(p: Policy, q: Query, scan: Scan, index: u64, path: str, data: str, file_hash: str, cap: u64) -> Option<Looked> needs { std.sys.Fs } {
     if q.lang != "" {
         let want = normalize_lang(q.lang)
         let actual = if is_markdown(path) { "markdown" } else { language_of(path, data) }
         if actual != want { return .None }
     }
-    if q.op == "pack" { return .Some(Looked { index, searched: true, doc: weigh(p, scan.index, path, data, cap), size: data.len() }) }
+    if q.op == "pack" {
+        let doc = if q.rev == "" { weigh_meta(p, scan.index, path, data, file_hash) } else { weigh(p, scan.index, path, data, cap) }
+        return .Some(Looked { index, searched: true, doc, size: data.len() })
+    }
     let found = find_lines(q, scan.find, data, scan.from.done(path), REGEX_FUEL, scan.spent)
     if found.total == 0 { return .Some(Looked { index, searched: true }) }
     let syms: Vec<bcode.code.Sym> = if (q.include_symbols || q.group_by_file) && !found.hits.is_empty() {
@@ -145,7 +148,7 @@ fn scan_checkout(p: Policy, q: Query, files: Vec<str>, mut scan: Scan, cap: u64)
                     continue
                 } }
                 let file_hash = sha256_hex(data)
-                let .Some(item) = look_at(p, q, scan, index, files[index], data, cap) else {
+                let .Some(item) = look_at(p, q, scan, index, files[index], data, file_hash, cap) else {
                     part.push(Looked { index, hash: move file_hash })
                     continue
                 }
@@ -185,7 +188,7 @@ fn scan_revision(p: Policy, q: Query, mut r: bgit.Repo, root: bgit.util.Oid, fil
         let round = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
             let part: Vec<Looked> = []
             for i in span.0..span.1 {
-                let .Some(item) = look_at(p, q, scan, texts[i].0, files[texts[i].0], texts[i].1, cap) else { continue }
+                let .Some(item) = look_at(p, q, scan, texts[i].0, files[texts[i].0], texts[i].1, "", cap) else { continue }
                 if !item.found.hits.is_empty() { item.data = texts[i].1.clone() }
                 part.push(move item)
             }

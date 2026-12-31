@@ -1314,7 +1314,7 @@ priv fn caller_paths_eq(v: std.json.Value, want: [str]) -> bool {
 priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> bool {
     let got: Vec<str> = []
     for e in snap.calls {
-        if e.callee_name == "charge" { got.push(e.file_path.clone()) }
+        if e.callee_name == "charge" || e.callee_name.ends_with(".charge") { got.push(e.file_path.clone()) }
     }
     if got.len() != want.len() { return false }
     for idx in 0..want.len() {
@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: a stale `bcode-idx-v1` snapshot (seeded with legacy `bcode 2.8.0` edges `a.ts` & `e.js`)
-/// must be ignored and rebuilt into `bcode-idx-v2` by both CLI `bcode callers charge` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1` and `bcode-idx-v2` snapshots must be ignored and rebuilt
+/// into `bcode-idx-v3` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1339,10 +1339,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         ("c.py", "def pay(charge): return f\"{charge(1)}\"\n"),
         ("d.vue", "<template><button @click=\"charge(1)\">pay</button></template><script setup>import { charge } from \"./api\"</script>\n"),
         ("e.js", "export function pay(charge) { return charge(1) }\n"),
+        ("f.ts", "export function run(api: { charge?: () => void }) { api.charge!() }\n"),
+        ("g.tsx", "export const Page = () => <div>charge(no)</div>\n"),
     ]
     bsafe.fixture.write_fixture_tree(root, files)?
 
-    // Build an authentic stale v1 snapshot using raw unsanitized `bsafe.index.extract_file_facts`.
+    // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
+    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1351,22 +1354,24 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         }
     }
     let stale_snap = bsafe.index.CodeSnapshot.from_facts("worktree", "", 0, move stale_facts)
-    if !snap_charge_paths_eq(stale_snap, ["a.ts", "e.js"]) { return false }
+    if !snap_charge_paths_eq(stale_snap, ["a.ts", "e.js", "g.tsx"]) { return false }
 
     let wt_hash = bsafe.index.worktree_hash(root)
     let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"
-    let fresh_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
+    let stale_v2_dir = "$xdg/bcode-idx-v2/repo-$wt_hash"
+    let fresh_v3_dir = "$xdg/bcode-idx-v3/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v2_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v3_dir)).is_ok() { return false }
 
-    let want = ["b.js", "c.py", "d.vue", "e.js"]
+    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v2" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v3" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v2_dir { return false }
+        if cache_index_dir(p) != fresh_v3_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1 snapshot on disk must ignore v1 and build v2.
+        // 1. Cold CLI `bcode callers charge` with stale v1 & v2 snapshots on disk must ignore both and build v3.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1376,13 +1381,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v2_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v3_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v2 snapshot so ONLY stale v1 remains; cold native MCP `code_callers` must also ignore v1 & rebuild v2.
-        std.sys.Fs.remove("$fresh_v2_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v2_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v1_dir)).is_err() { return false }
+        // 2. Remove v3 snapshot so ONLY stale v1/v2 remain; cold native MCP `code_callers` must also ignore them & rebuild v3.
+        std.sys.Fs.remove("$fresh_v3_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v3_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v2_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1394,17 +1399,17 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v2_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v3_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v2 snapshot and keeps exact 4 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v3 snapshot and keeps exact 5 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
     }
 }
 
-/// #70: Astra Stress #3 regressions (non-Git `check`, `outline`/`tree` `page_empty`, 4 caller gaps, and v1→v2 snapshot upgrade).
+/// #70: Astra Stress #3 regressions (non-Git `check`, `outline`/`tree` `page_empty`, 4 caller gaps, and v1/v2→v3 snapshot upgrade).
 fn v0701_stress3_regressions_check(base: str) -> bool
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1414,7 +1419,134 @@ fn v0701_stress3_regressions_check(base: str) -> bool
         v0701_stale_v1_snapshot_upgrade_check(base)?
 }
 
-/// All v2.8.0 torture checks (#62-#70), each in its own isolated folder.
+/// #71: Astra Stress #4 TS/TSX intelligence (non-null `!` calls, JSX/TSX element text vs `{expr}`,
+/// malformed TSX fuzzing, semicolonless ambient/overload TS declarations) and MCP `code_glob` default `"*"`.
+fn v0701_stress4_ts_tsx_mcp_check(base: str) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let root = "$base/stress4"
+    std.sys.Fs.make_dir_all(root)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("nonnull.ts",
+            "function run(api: { ping?: () => void }, fn?: () => void, cb?: () => void) {\n  api.ping!()\n  ping!()\n  api.ping!<string>()\n  fn!?.()\n  cb!?.()\n  const cmp = a != (b) && a !== (c)\n  const neg = !ping()\n}\n"),
+        ("jsx_bad.tsx", "export const Page = () => <div>ping(no)</div>\n"),
+        ("jsx_good.tsx",
+            "export const Live = () => (\n  <div>\n    ping(no)\n    {ping(yes)}\n    <Btn onClick={() => ping(yes)} title=\"ping(no)\" />\n    <List<Item> items={items}>{render(x)}</List>\n    <>ping(no){ping(yes)}</>\n  </div>\n)\n"),
+        ("jsx_plain.jsx", "export const Plain = () => <span>ping(no){ping(yes)}</span>\n"),
+        ("ts_generics.ts", "export function gen(a: number, b: number, c: number) {\n  const cmp = a < b > c\n  return ping<number>(a)\n}\n"),
+        ("ambient.ts", "declare function ping(n: number): number\nexport function run() { return ping(1) }\n"),
+        ("ambient_more.ts",
+            "declare const API_TOKEN: string\ndeclare class Api {\n  ping(n: number): number\n  pong(): void\n}\nexport function go(a: Api) { return a.ping(1) }\n"),
+        ("abstract_ov.ts",
+            "abstract class Base {\n  abstract ping(n: number): number\n  run() { return this.ping(1) }\n}\nexport function ov(x: number): number\nexport function ov(x: string): string\nexport function ov(x: number | string) { return x }\nexport function callOv() { return ov(1) }\n"),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_s4" }
+
+    // 1. TS non-null assertions: api.ping!(), ping!(), api.ping!<T>(), fn!?.(), cb!?.(), !ping(); a != (b) is NOT a call.
+    let nn_ping = json_of(p, ["callers", "ping", "nonnull.ts", "-C", "0", "--json"])?
+    if count_of(nn_ping, "total") != 4 { return false }
+    for idx in 0..4u64 {
+        if field(item(nn_ping, "callers", idx), "caller") != "run" { return false }
+    }
+    let nn_fn = json_of(p, ["callers", "fn", "nonnull.ts", "-C", "0", "--json"])?
+    if count_of(nn_fn, "total") != 1 || field(item(nn_fn, "callers", 0), "caller") != "run" { return false }
+    let nn_cb = json_of(p, ["callers", "cb", "nonnull.ts", "-C", "0", "--json"])?
+    if count_of(nn_cb, "total") != 1 || field(item(nn_cb, "callers", 0), "caller") != "run" { return false }
+    let nn_a = json_of(p, ["callers", "a", "nonnull.ts", "-C", "0", "--json"])?
+    if count_of(nn_a, "total") != 0 { return false }
+
+    // 2. TSX/JSX element text vs `{expr}` containers; plain `.ts` generics/comparisons untouched.
+    let bad_jsx = json_of(p, ["callers", "ping", "jsx_bad.tsx", "-C", "0", "--json"])?
+    if count_of(bad_jsx, "total") != 0 { return false }
+    let good_jsx = json_of(p, ["callers", "ping", "jsx_good.tsx", "-C", "0", "--json"])?
+    if count_of(good_jsx, "total") != 3 { return false }
+    for idx in 0..3u64 {
+        if field(item(good_jsx, "callers", idx), "caller") != "Live" { return false }
+    }
+    let good_render = json_of(p, ["callers", "render", "jsx_good.tsx", "-C", "0", "--json"])?
+    if count_of(good_render, "total") != 1 || field(item(good_render, "callers", 0), "caller") != "Live" { return false }
+    let plain_jsx = json_of(p, ["callers", "ping", "jsx_plain.jsx", "-C", "0", "--json"])?
+    if count_of(plain_jsx, "total") != 1 || field(item(plain_jsx, "callers", 0), "caller") != "Plain" { return false }
+    let ts_gen = json_of(p, ["callers", "ping", "ts_generics.ts", "-C", "0", "--json"])?
+    if count_of(ts_gen, "total") != 1 || field(item(ts_gen, "callers", 0), "caller") != "gen" { return false }
+
+    // 3. Malformed TSX fuzzing: zero panics, zero underflows, zero hangs.
+    let fuzz_cases: Vec<str> = [
+        "export const A = () => <div><b>([))</b>{ping(yes)}</div>\n",
+        "export const B = () => <div>ping(no)\nexport function next() { ping(yes) }\n",
+        "export const C = () => <div>{([))</div>\n",
+        "export const D = () => <List<() => void> items={items}>{render(x)}</List>\n",
+        "export const E = () => <div>}</div>\n",
+        "export const F = () => <div>{a}}</div>\n",
+        "<><b><i>ping(no)\n",
+        "</></>\n",
+        "export const G = () => <div title=\"a > b\">ping(no)</div>\n",
+        "export const H = () => <div onClick={() => a > 0 ? ping(yes) : 0}>ping(no)</div>\n",
+    ]
+    for src in fuzz_cases {
+        let raw: [u8] = src
+        let _ = extract_file_facts_safe("fuzz.tsx", raw)
+        let _ = parse_symbols("tsx", src)
+    }
+
+    // 4. Semicolonless ambient `declare function` / `declare const` / `declare class` / `abstract` / overloads.
+    let amb_callers = json_of(p, ["callers", "ping", "ambient.ts", "-C", "0", "--json"])?
+    if count_of(amb_callers, "total") != 1 || field(item(amb_callers, "callers", 0), "caller") != "run" { return false }
+    if count_of(item(amb_callers, "definitions", 0), "start_line") != 1 ||
+        count_of(item(amb_callers, "definitions", 0), "end_line") != 1
+    {
+        return false
+    }
+    let amb_outline = json_of(p, ["outline", "ambient.ts", "--json"])?
+    if count_of(amb_outline, "total") != 2 { return false }
+    if field(item(amb_outline, "symbols", 0), "name") != "ping" ||
+        count_of(item(amb_outline, "symbols", 0), "start_line") != 1 ||
+        count_of(item(amb_outline, "symbols", 0), "end_line") != 1
+    {
+        return false
+    }
+    if field(item(amb_outline, "symbols", 1), "name") != "run" ||
+        count_of(item(amb_outline, "symbols", 1), "start_line") != 2
+    {
+        return false
+    }
+    let amb_read = json_of(p, ["read", "ambient.ts", "--symbol", "ping", "--json"])?
+    if !field(amb_read, "content").contains("declare function ping") || count_of(amb_read, "returned") != 1 { return false }
+
+    let more_read_const = json_of(p, ["read", "ambient_more.ts", "--symbol", "API_TOKEN", "--json"])?
+    if !field(more_read_const, "content").contains("API_TOKEN") || count_of(more_read_const, "returned") != 1 { return false }
+    let more_read_meth = json_of(p, ["read", "ambient_more.ts", "--symbol", "Api.ping", "--json"])?
+    if !field(more_read_meth, "content").contains("ping(n: number)") || count_of(more_read_meth, "returned") != 1 { return false }
+    let more_callers = json_of(p, ["callers", "ping", "ambient_more.ts", "-C", "0", "--json"])?
+    if count_of(more_callers, "total") != 1 || field(item(more_callers, "callers", 0), "caller") != "go" { return false }
+
+    let abs_callers = json_of(p, ["callers", "ping", "abstract_ov.ts", "-C", "0", "--json"])?
+    if count_of(abs_callers, "total") != 1 || field(item(abs_callers, "callers", 0), "caller") != "Base.run" { return false }
+    let ov_callers = json_of(p, ["callers", "ov", "abstract_ov.ts", "-C", "0", "--json"])?
+    if count_of(ov_callers, "total") != 1 || field(item(ov_callers, "callers", 0), "caller") != "callOv" { return false }
+
+    // 5. MCP `code_glob` defaults omitted/empty `pattern` to `"*"` while keeping explicit validation intact.
+    let list_raw = respond(p, LIST_REQUEST, false)
+    if list_raw.len() + 1 > DISCOVERY_LIMIT || !list_raw.contains(r#""name":"code_glob""#) || !list_raw.contains(r#""default":"*""#) {
+        return false
+    }
+    let g_stats = tool_json(rpc_tool(p, "code_glob", r#"{"stats":true}"#))
+    if count_of(g_stats, "files") != 8 { return false }
+    let g_empty_obj = tool_json(rpc_tool(p, "code_glob", "{}"))
+    if count_of(g_empty_obj, "total") != 8 { return false }
+    let g_empty_pat = tool_json(rpc_tool(p, "code_glob", r#"{"pattern":"","stats":true}"#))
+    if count_of(g_empty_pat, "files") != 8 { return false }
+    let g_null_pat = tool_json(rpc_tool(p, "code_glob", r#"{"pattern":null,"stats":true}"#))
+    if count_of(g_null_pat, "files") != 8 { return false }
+    let g_explicit_glob = tool_json(rpc_tool(p, "code_glob", r#"{"glob":"*.tsx"}"#))
+    if count_of(g_explicit_glob, "total") != 2 { return false }
+    if !rpc_tool(p, "code_glob", r#"{"pattern":"[bad"}"#).contains("\"isError\":true") { return false }
+    if !rpc_tool(p, "code_glob", r#"{"pattern":42}"#).contains("\"isError\":true") { return false }
+    true
+}
+
+/// All v2.8.0 torture checks (#62-#71), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1428,7 +1560,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("100 KB Unicode long-line read, honest page_empty advice and 30k-match --all-pages parity", v280_long_line_all_pages_check("$at/v0701")?),
      ("scoped/prefiltered callers and actionable JSON bad_args messages", v0701_callers_scope_and_json_err_check("$at/v0701_callers")?),
      ("bulletproof JS/TS/Vue regex/template/import/export callers sanitizer", v0701_js_sanitizer_check("$at/v0701_js_san")?),
-     ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?)]
+     ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?),
+     ("TS non-null calls, TSX element text vs exprs, ambient TS decls and MCP code_glob default", v0701_stress4_ts_tsx_mcp_check("$at/v0701_stress4")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -1675,10 +1808,18 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
     }
 }
 
-test "v0701 stale bcode-idx-v1 snapshot is ignored and rebuilt for CLI and MCP callers" {
+test "v0701 stale bcode-idx-v1/v2 snapshots are ignored and rebuilt into v3 for CLI and MCP callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v1-up-")?
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v3-up-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stale_v1_snapshot_upgrade_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #4: TS non-null calls, TSX text vs exprs, ambient TS decls and MCP code_glob default" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s4-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress4_ts_tsx_mcp_check(canonical(dir.path())?)?
     }
 }

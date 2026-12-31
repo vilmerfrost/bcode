@@ -1,11 +1,187 @@
 namespace bcode
 
 // Extra language-aware caller classification helpers layered around `bsafe.index.extract_file_facts`:
-// 1. Neutralizes `(` and `)` inside TypeScript `type X = ...` and `interface X { ... }` declarations
+// 1. Neutralizes JSX/TSX element text (`<div>ping(no)</div>`) while preserving `{expr}` containers and tag props.
+// 2. Terminates semicolonless TS ambient/overload/abstract function & method signatures on their own line.
+// 3. Neutralizes `(` and `)` inside TypeScript `type X = ...` and `interface X { ... }` declarations
 //    so type/method signatures are never indexed as runtime calls (preserving exact byte length and lines).
-// 2. Extracts runtime calls inside Python f-string `{...}` interpolations (`f"`, `f'`, `fr"`, `rf"`, `f"""`, `f'''`).
-// 3. Extracts runtime calls inside Vue `<template>` directives (`@event`, `v-on:`, `:prop`, `v-bind:`,
+// 4. Extracts runtime calls inside Python f-string `{...}` interpolations (`f"`, `f'`, `fr"`, `rf"`, `f"""`, `f'''`).
+// 5. Extracts runtime calls inside Vue `<template>` directives (`@event`, `v-on:`, `:prop`, `v-bind:`,
 //    `v-if`, `v-else-if`, `v-show`, `v-for`, `v-model`, `v-html`, `v-text`, `v-memo`) and `{{ ... }}` mustaches.
+
+// ---- 0. TSX/JSX element text neutralization & TS ambient signature termination
+
+/// Replace non-whitespace bytes inside JSX/TSX child text (`<div>ping(no)</div>`) with ASCII spaces,
+/// preserving exact byte length, line numbers, `{expr}` containers, and component attribute expressions.
+/// Only invoked on `.tsx` / `.jsx` files so `.ts` generics `<T>(...)` and comparisons are untouched.
+priv fn neutralize_jsx_text(src: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.find_byte(src, 0, src.len(), '<') == src.len() { return .None }
+    let toks = bcode.js.lex(src, true)
+    let out: Vec<u8> = []
+    let changed = false
+    for tok in toks {
+        if tok.kind != bcode.code.JSX || tok.c != 0 { continue }
+        let lo = tok.at.to_u64()
+        let hi = std.num.min(tok.to.to_u64(), src.len())
+        if lo >= hi { continue }
+        for k in lo..hi {
+            let b = src[k]
+            if b != '\n' && b != ' ' && b != '\t' && b != '\r' {
+                if !changed { out = src.to_vec(); changed = true }
+                out[k] = ' '
+            }
+        }
+    }
+    if !changed { .None } else { .Some(move out) }
+}
+
+/// True when token `p` may cleanly end the previous class member before a newline-separated signature.
+priv fn class_member_boundary(src: [u8], t: [bcode.code.Tok], i: u64) -> bool {
+    if i == 0 { return false }
+    let p = t[i - 1]
+    if bcode.js.decorated(t, i, true) || p.is_op('{') || p.is_op('}') || p.is_op(';') { return true }
+    if t[i].line <= p.last { return false }
+    if p.kind == bcode.code.OP {
+        return p.is_op(')') || p.is_op(']') || p.is_op('>') || p.is_op('!') || p.op_is(src, "++") || p.op_is(src, "--")
+    }
+    true
+}
+
+/// Check if a semicolonless bodyless class method signature begins at token `i`, returning the byte offset
+/// right after its last token where a same-line `;` should be inserted.
+priv fn bodyless_class_method_end(src: [u8], t: [bcode.code.Tok], i: u64) -> Option<u64> {
+    if !class_member_boundary(src, t, i) { return .None }
+    let n = t.len()
+    let k = i
+    while k + 1 < n {
+        if t[k].is_op('*') { k += 1; continue }
+        if t[k].kind != bcode.code.NAME { break }
+        let mod = false
+        for w in bcode.js.MODIFIERS { if t[k].is(src, w) { mod = true } }
+        let q = t[k + 1]
+        if !mod || q.is_op('(') || q.is_op('<') || q.is_op('?') || q.is_op(':') || q.is_op('=') || q.is_op(',') || q.is_op('}') || q.is_op(';') { break }
+        k += 1
+    }
+    if k >= n { return .None }
+    if t[k].is_op('[') {
+        let to = bcode.js.after_mate(t, k)
+        if to >= n { return .None }
+        k = to
+    } else if t[k].kind == bcode.code.NAME || t[k].kind == bcode.code.STR || t[k].kind == bcode.code.NUM {
+        k += 1
+    } else { return .None }
+    if k < n && t[k].is_op('?') { k += 1 }
+    k = bcode.js.past_angles(src, t, k)
+    if k >= n || !t[k].is_op('(') { return .None }
+    k = bcode.js.after_mate(t, k)
+    if k < n && t[k].is_op(':') { k = bcode.js.past_type(src, t, k + 1, true) }
+    if k > i && k < n && !t[k].is_op('{') && !t[k].is_op(';') && t[k].line > t[k - 1].last {
+        return .Some(std.num.min(t[k - 1].to.to_u64(), src.len()))
+    }
+    .None
+}
+
+/// Insert same-line `;` after semicolonless TS ambient/overload/abstract function and class method
+/// signatures (`declare function`, overloads, `declare class` / `abstract` methods) so `bsafe.index`
+/// terminates them on their own line instead of absorbing the following function's `{ ... }` body.
+priv fn terminate_ts_ambient_decls(src: [u8], is_jsx: bool) -> Option<Vec<u8>> {
+    if std.bytes.find_byte(src, 0, src.len(), '(') == src.len() { return .None }
+    let t = bcode.js.lex(src, is_jsx)
+    let n = t.len()
+    let in_class: Vec<bool> = Vec.filled(n + 1, false)
+    let around: Vec<u32> = []
+    let cuts: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        while around.len() > 0 && t[around[around.len() - 1].to_u64()].mate.to_u64() < i { around.truncate(around.len() - 1) }
+        let brace = if around.len() > 0 { around[around.len() - 1] } else { bcode.code.NONE }
+        if t[i].is_op('{') || t[i].is_op('(') || t[i].is_op('[') {
+            if t[i].mate != bcode.code.NONE { around.push(i.to_u32()) }
+        }
+        if t[i].kind == bcode.code.NAME && t[i].c == 0 && !(i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?."))) {
+            if t[i].is(src, "class") && i + 1 < n && !t[i + 1].is_op(':') && !t[i + 1].is_op('(') && !t[i + 1].is_op('=') {
+                let b = bcode.js.body_brace(src, t, i + 1)
+                if b < n { in_class[b] = true }
+            } else if t[i].is(src, "function") {
+                let k = i + 1
+                if k < n && t[k].is_op('*') { k += 1 }
+                if k + 1 < n && t[k].kind == bcode.code.NAME && bcode.js.statement_start(src, t, i) {
+                    let j = bcode.js.past_angles(src, t, k + 1)
+                    if j < n && t[j].is_op('(') {
+                        j = bcode.js.after_mate(t, j)
+                        if j < n && t[j].is_op(':') { j = bcode.js.past_type(src, t, j + 1, true) }
+                        if j > k && j < n && !t[j].is_op('{') && !t[j].is_op(';') && t[j].line > t[j - 1].last {
+                            let pos = std.num.min(t[j - 1].to.to_u64(), src.len())
+                            if cuts.is_empty() || cuts[cuts.len() - 1] < pos { cuts.push(pos) }
+                            i = j
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if brace != bcode.code.NONE && in_class[brace.to_u64()] &&
+            (t[i].kind == bcode.code.NAME && t[i].c == 0 || t[i].kind == bcode.code.STR || t[i].kind == bcode.code.NUM || t[i].is_op('[') || t[i].is_op('*'))
+        {
+            if bodyless_class_method_end(src, t, i) is .Some(pos) {
+                if cuts.is_empty() || cuts[cuts.len() - 1] < pos { cuts.push(pos) }
+                // Advance past tokens already covered by this signature so modifiers don't re-match.
+                while i + 1 < n && t[i + 1].at.to_u64() < pos { i += 1 }
+            }
+        }
+        i += 1
+    }
+    if cuts.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(src.len() + cuts.len())
+    let prev: u64 = 0
+    for pos in cuts {
+        for k in prev..pos { out.push(src[k]) }
+        out.push(';')
+        prev = pos
+    }
+    for k in prev..src.len() { out.push(src[k]) }
+    .Some(move out)
+}
+
+/// Recover direct JS/TS calls to `fn(...)` / `fn<T>(...)` that `bsafe.index` skips because `"fn"`
+/// is in its shared Blood/Python `NOT_CALLED` keyword table, while ignoring dotted calls, declarations,
+/// comments, strings, neutralized `type`/`interface` signatures, and neutralized JSX text.
+priv fn extract_js_fn_calls(
+    rel: str,
+    clean: [u8],
+    is_jsx: bool,
+    syms: [bsafe.index.SymbolEntry],
+    mut out_calls: Vec<bsafe.index.CallEdge>,
+) {
+    if std.bytes.find(clean, 0, clean.len(), "fn") == clean.len() { return }
+    let t = bcode.js.lex(clean, is_jsx)
+    let n = t.len()
+    for i in 0..n {
+        if t[i].kind != bcode.code.NAME || t[i].c != 0 || !t[i].is(clean, "fn") { continue }
+        if i > 0 {
+            let p = t[i - 1]
+            if p.is_op('.') || p.op_is(clean, "?.") || p.is(clean, "function") || p.is(clean, "class") ||
+                p.is(clean, "const") || p.is(clean, "let") || p.is(clean, "var")
+            {
+                continue
+            }
+        }
+        let k = bcode.js.past_angles(clean, t, i + 1)
+        if k >= n || !t[k].is_op('(') { continue }
+        let after = bcode.js.after_mate(t, k)
+        let after_ret = if after < n && t[after].is_op(':') { bcode.js.past_type(clean, t, after + 1, true) } else { after }
+        if after_ret < n && t[after_ret].is_op('{') { continue }
+        let line = t[i].line.to_u64()
+        let caller = enclosing_py_symbol(syms, line)
+        out_calls.push(bsafe.index.CallEdge {
+            file_path: rel.clone(),
+            caller_sym: caller,
+            callee_name: "fn",
+            line,
+            edge_kind: .Direct,
+        })
+    }
+}
 
 // ---- 1. TypeScript `type` / `interface` neutralization
 
