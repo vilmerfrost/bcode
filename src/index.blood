@@ -37,6 +37,7 @@ priv struct ScannedCallerFile {
     modified: bool = false
     defs: Vec<bsafe.index.SymbolEntry> = []
     calls: Vec<bsafe.index.CallEdge> = []
+    reexports: Vec<JsReexport> = []
 }
 
 const INDEX_BATCH: u64 = 256
@@ -828,10 +829,100 @@ priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileF
     let .Some(ff) = bsafe.index.extract_file_facts(rel, raw, raw.len(), 0) else { return .None }
     if lang == .Python {
         extract_python_fstring_calls(rel, raw, ff.symbols, mut ff.calls)
+        resolve_py_import_aliases(rel, raw, ff.symbols, mut ff.calls)
     } else if lang == .Sql {
         extract_sql_calls(rel, raw, mut ff.symbols, mut ff.calls)
     }
     .Some(move ff)
+}
+
+priv fn maybe_parse_js_reexports(rel: str, raw: [u8], mut out: Vec<JsReexport>) {
+    let lang = bsafe.index.language_of(rel)
+    if lang != .TypeScript && lang != .JavaScript { return }
+    let ext = bcode.util.ext(rel)
+    let is_jsx = ext == ".tsx" || ext == ".jsx"
+    parse_js_reexports(rel, raw, is_jsx, mut out)
+}
+
+priv fn resolve_reexport_callers_checkout(
+    p: Policy,
+    paths: [str],
+    is_scoped: bool,
+    mut reexports: Vec<JsReexport>,
+    sym: str,
+    sym_last: [u8],
+    whole: bool,
+    mut calls: Vec<bsafe.index.CallEdge>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let all_paths: Set<str> = Set.new()
+    for path in paths { let _ = all_paths.insert(path.clone()) }
+    if is_scoped { collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports) }
+    if reexports.is_empty() { return }
+    let sym_last_str = std.text.from_utf8_lossy(sym_last)
+    let barrel_exports = expand_js_reexports(reexports, all_paths, sym, sym_last_str, whole)
+    if barrel_exports.is_empty() { return }
+    let exported_names = collect_barrel_exported_names(barrel_exports)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let fp = fence(p)
+    let base: u64 = 0
+    while base < paths.len() {
+        let n = std.num.min(paths.len() - base, INDEX_BATCH)
+        let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
+            let part: Vec<bsafe.index.CallEdge> = []
+            for off in span.0..span.1 {
+                let rel = paths[base + off]
+                let lang = bsafe.index.language_of(rel)
+                if lang != .TypeScript && lang != .JavaScript && lang != .Vue { continue }
+                let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
+                extract_js_reexport_calls_for_file(rel, raw_bytes, all_paths, barrel_exports, exported_names, mut part)
+            }
+            move part
+        }
+        for part in move rounds { append_unique_call_edges(mut calls, move part) }
+        base += n
+    }
+}
+
+priv fn resolve_reexport_callers_revision(
+    mut r: bgit.Repo,
+    root: bgit.util.Oid,
+    files: [str],
+    reexports: [JsReexport],
+    sym: str,
+    sym_last: [u8],
+    whole: bool,
+    mut calls: Vec<bsafe.index.CallEdge>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    if reexports.is_empty() { return }
+    let all_paths: Set<str> = Set.new()
+    for f in files { let _ = all_paths.insert(f.clone()) }
+    let sym_last_str = std.text.from_utf8_lossy(sym_last)
+    let barrel_exports = expand_js_reexports(reexports, all_paths, sym, sym_last_str, whole)
+    if barrel_exports.is_empty() { return }
+    let exported_names = collect_barrel_exported_names(barrel_exports)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
+    let base: u64 = 0
+    while base < files.len() {
+        let n = std.num.min(files.len() - base, INDEX_BATCH)
+        let texts: Vec<(str, str)> = []
+        for off in 0..n {
+            let rel = files[base + off]
+            let lang = bsafe.index.language_of(rel)
+            if lang != .TypeScript && lang != .JavaScript && lang != .Vue { continue }
+            let data = tree_text(mut r, root, rel) ?? continue
+            texts.push((rel.clone(), move data))
+        }
+        let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
+            let part: Vec<bsafe.index.CallEdge> = []
+            for idx in span.0..span.1 {
+                let raw: [u8] = texts[idx].1
+                extract_js_reexport_calls_for_file(texts[idx].0, raw, all_paths, barrel_exports, exported_names, mut part)
+            }
+            move part
+        }
+        for part in move rounds { append_unique_call_edges(mut calls, move part) }
+        base += n
+    }
 }
 
 /// Literal byte substring that MUST appear in a file (or a `.vue` filename) for `bsafe.index`
@@ -905,6 +996,7 @@ priv fn collect_matching_from_facts(
 priv fn scan_callers_batched(
     p: Policy,
     paths: Vec<str>,
+    is_scoped: bool,
     sym: str,
     needle: str,
     sym_last: [u8],
@@ -916,6 +1008,7 @@ priv fn scan_callers_batched(
     let hash_pairs: Vec<(str, str)> = Vec.with_capacity(paths.len())
     let defs: Vec<bsafe.index.SymbolEntry> = []
     let calls: Vec<bsafe.index.CallEdge> = []
+    let reexports: Vec<JsReexport> = []
     let base: u64 = 0
     while base < paths.len() {
         let n = std.num.min(paths.len() - base, INDEX_BATCH)
@@ -927,12 +1020,14 @@ priv fn scan_callers_batched(
                 let h = live_content_hash(raw_bytes)
                 let fdefs: Vec<bsafe.index.SymbolEntry> = []
                 let fcalls: Vec<bsafe.index.CallEdge> = []
+                let freexp: Vec<JsReexport> = []
+                maybe_parse_js_reexports(rel, raw_bytes, mut freexp)
                 if bytes_may_match_symbol(rel, raw_bytes, needle) {
                     if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) {
                         collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
                     }
                 }
-                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls })
+                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls, reexports: move freexp })
             }
             move part
         }
@@ -941,10 +1036,12 @@ priv fn scan_callers_batched(
                 hash_pairs.push((item.rel_path, item.live_hash))
                 defs.append_move(move item.defs)
                 calls.append_move(move item.calls)
+                reexports.append_move(move item.reexports)
             }
         }
         base += n
     }
+    resolve_reexport_callers_checkout(p, paths, is_scoped, mut reexports, sym, sym_last, whole, mut calls)
     defs.sort_by(order_sym_entries)
     let checked = hash_pairs.len()
     let tree_fp = tree_fingerprint_hashes(hash_pairs)
@@ -961,7 +1058,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
     let inner = ".$sym"
 
     if is_scoped || paths.len() > SNAPSHOT_PERSIST_MAX {
-        return scan_callers_batched(p, paths, sym, needle, sym_last, whole, inner)
+        return scan_callers_batched(p, paths, is_scoped, sym, needle, sym_last, whole, inner)
     }
 
     let (head_sha, shared_dir) = head_commit_sha(p)
@@ -994,6 +1091,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
         let unchanged: Set<str> = Set.new()
         let defs: Vec<bsafe.index.SymbolEntry> = []
         let calls: Vec<bsafe.index.CallEdge> = []
+        let reexports: Vec<JsReexport> = []
         let dirty: u64 = deleted_count
         let base: u64 = 0
         while base < paths.len() {
@@ -1004,9 +1102,11 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
                     let rel = paths[base + off]
                     let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
                     let h = live_content_hash(raw_bytes)
+                    let freexp: Vec<JsReexport> = []
+                    maybe_parse_js_reexports(rel, raw_bytes, mut freexp)
                     if snap_hashes.get_view_str(rel) is .Some(old_h) {
                         if old_h == h {
-                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h })
+                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, reexports: move freexp })
                         } else {
                             let fdefs: Vec<bsafe.index.SymbolEntry> = []
                             let fcalls: Vec<bsafe.index.CallEdge> = []
@@ -1015,7 +1115,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
                                     collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
                                 }
                             }
-                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, modified: true, defs: move fdefs, calls: move fcalls })
+                            part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, modified: true, defs: move fdefs, calls: move fcalls, reexports: move freexp })
                         }
                     } else {
                         let fdefs: Vec<bsafe.index.SymbolEntry> = []
@@ -1025,7 +1125,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
                                 collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
                             }
                         }
-                        part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, added: true, defs: move fdefs, calls: move fcalls })
+                        part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, added: true, defs: move fdefs, calls: move fcalls, reexports: move freexp })
                     }
                 }
                 move part
@@ -1039,6 +1139,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
                     } else {
                         let _ = unchanged.insert(item.rel_path.clone())
                     }
+                    reexports.append_move(move item.reexports)
                     hash_pairs.push((item.rel_path, item.live_hash))
                 }
             }
@@ -1051,6 +1152,7 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
         for e in move snap_calls {
             if unchanged.contains(e.file_path) && call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
         }
+        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls)
         defs.sort_by(order_sym_entries)
         let checked = hash_pairs.len()
         let tree_fp = tree_fingerprint_hashes(hash_pairs)
@@ -1061,16 +1163,24 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
     // Small unscoped repo with cache: persist a complete snapshot so warm follow-ups hit `snapshot+live`.
     if own_dir != "" && paths.len() <= SNAPSHOT_PERSIST_MAX {
         let rounds = std.tasks.par_map(make_chunks(paths.len(), workers)) { span =>
-            let part: Vec<bsafe.index.FileFacts> = []
+            let part: Vec<(bsafe.index.FileFacts, Vec<JsReexport>)> = []
             for idx in span.0..span.1 {
                 let rel = paths[idx]
                 let .Some(raw_bytes) = read_index_bytes(fp, p.root, rel) else { continue }
-                if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) { part.push(move ff) }
+                let freexp: Vec<JsReexport> = []
+                maybe_parse_js_reexports(rel, raw_bytes, mut freexp)
+                if extract_file_facts_safe(rel, raw_bytes) is .Some(ff) { part.push((move ff, move freexp)) }
             }
             move part
         }
         let all_facts: Vec<bsafe.index.FileFacts> = []
-        for part in move rounds { all_facts.append_move(move part) }
+        let reexports: Vec<JsReexport> = []
+        for part in move rounds {
+            for item in move part {
+                all_facts.push(move item.0)
+                reexports.append_move(move item.1)
+            }
+        }
         let snap = bsafe.index.CodeSnapshot.from_facts(head_sha, "", 0, move all_facts)
         let _ = persist_snapshot(own_dir, snap)
         let hash_pairs: Vec<(str, str)> = [(f.rel_path.clone(), f.content_hash.clone()) for f in snap.files]
@@ -1083,13 +1193,14 @@ fn scan_callers_live(p: Policy, glob: Filters, is_scoped: bool, sym: str) -> Cal
         for e in move snap_calls {
             if call_matches_query(e.callee_name, sym, sym_last, whole, inner) { calls.push(move e) }
         }
+        resolve_reexport_callers_checkout(p, paths, false, mut reexports, sym, sym_last, whole, mut calls)
         defs.sort_by(order_sym_entries)
         let checked = hash_pairs.len()
         let tree_fp = tree_fingerprint_hashes(hash_pairs)
         return CallersScan { defs, calls, tree_fp, source: "live", dirty_files: 0, files_checked: checked }
     }
 
-    scan_callers_batched(p, paths, sym, needle, sym_last, whole, inner)
+    scan_callers_batched(p, paths, is_scoped, sym, needle, sym_last, whole, inner)
 }
 
 /// Scoped, literal-prefiltered callers scan for a historical Git revision (`--ref REV`).
@@ -1108,6 +1219,7 @@ fn scan_callers_revision(p: Policy, rev: str, glob: Filters, sym: str) -> Caller
     let hash_pairs: Vec<(str, str)> = Vec.with_capacity(files.len())
     let defs: Vec<bsafe.index.SymbolEntry> = []
     let calls: Vec<bsafe.index.CallEdge> = []
+    let reexports: Vec<JsReexport> = []
     let base: u64 = 0
     while base < files.len() {
         let n = std.num.min(files.len() - base, INDEX_BATCH)
@@ -1125,12 +1237,14 @@ fn scan_callers_revision(p: Policy, rev: str, glob: Filters, sym: str) -> Caller
                 let h = live_content_hash(b)
                 let fdefs: Vec<bsafe.index.SymbolEntry> = []
                 let fcalls: Vec<bsafe.index.CallEdge> = []
+                let freexp: Vec<JsReexport> = []
+                maybe_parse_js_reexports(rel, b, mut freexp)
                 if bytes_may_match_symbol(rel, b, needle) {
                     if extract_file_facts_safe(rel, b) is .Some(ff) {
                         collect_matching_from_facts(move ff, sym, sym_last, whole, inner, mut fdefs, mut fcalls)
                     }
                 }
-                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls })
+                part.push(ScannedCallerFile { rel_path: rel.clone(), live_hash: move h, defs: move fdefs, calls: move fcalls, reexports: move freexp })
             }
             move part
         }
@@ -1139,10 +1253,12 @@ fn scan_callers_revision(p: Policy, rev: str, glob: Filters, sym: str) -> Caller
                 hash_pairs.push((item.rel_path, item.live_hash))
                 defs.append_move(move item.defs)
                 calls.append_move(move item.calls)
+                reexports.append_move(move item.reexports)
             }
         }
         base += n
     }
+    resolve_reexport_callers_revision(mut r, root, files, reexports, sym, sym_last, whole, mut calls)
     defs.sort_by(order_sym_entries)
     let checked = hash_pairs.len()
     let tree_fp = tree_fingerprint_hashes(hash_pairs)

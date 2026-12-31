@@ -2469,3 +2469,1269 @@ priv fn resolve_vue_import_aliases(rel: str, raw: [u8], mut out_calls: Vec<bsafe
     }
     apply_js_import_aliases(aliases, by_line, false, ranges, mut out_calls)
 }
+
+// ---- 5. Python aliased named import resolution (`from <mod> import <orig> as <alias>`)
+
+priv fn py_read_dotted_mod(src: [u8], t: [bcode.code.Tok], mut k: u64) -> str {
+    let out: str = ""
+    while k < t.len() {
+        if t[k].is_op('.') {
+            out.push(".")
+            k += 1
+        } else if t[k].kind == bcode.code.NAME && !t[k].is(src, "import") && !t[k].is(src, "as") {
+            out.push(t[k].text(src))
+            k += 1
+            if k < t.len() && !t[k].is_op('.') { break }
+        } else {
+            break
+        }
+    }
+    move out
+}
+
+priv fn py_clean_mod_prefix(spec: str) -> str {
+    let m: u64 = 0
+    while m < spec.len() && spec.byte(m) == '.' { m += 1 }
+    spec[m..].clone()
+}
+
+/// Parse a Python `from <mod> import ...` statement starting at token `from_idx`.
+/// Returns `(bindings, next_tok)` where each `(local_name, target)` maps an aliased import to
+/// `"<mod>.<orig>"` (or `"<orig>"` for bare relative `from . import ...`) and non-aliased imports
+/// to `""` (shadowing any prior alias of that local name).
+priv fn py_parse_from_import(
+    src: [u8],
+    t: [bcode.code.Tok],
+    from_idx: u64,
+    mut skip_ref: Vec<bool>,
+    mark_skip: bool,
+) -> (Vec<(str, str)>, u64) {
+    let n = t.len()
+    let k = from_idx + 1
+    let spec = py_read_dotted_mod(src, t, mut k)
+    if spec.len() == 0 || k >= n || !t[k].is(src, "import") { return ([], from_idx + 1) }
+    k += 1
+    let paren = false
+    if k < n && t[k].is_op('(') { paren = true; k += 1 }
+    let mod_prefix = py_clean_mod_prefix(spec)
+    let out: Vec<(str, str)> = []
+    while k < n {
+        if paren && t[k].is_op(')') { k += 1; break }
+        if t[k].is_op('*') { k += 1; break }
+        if t[k].kind != bcode.code.NAME { break }
+        let orig = t[k].text(src)
+        k += 1
+        if k + 1 < n && t[k].is(src, "as") && t[k + 1].kind == bcode.code.NAME {
+            let alias = t[k + 1].text(src)
+            k += 2
+            if alias != orig {
+                let target = if mod_prefix != "" { "$mod_prefix.$orig" } else { orig.clone() }
+                out.push((move alias, move target))
+            } else {
+                out.push((move alias, ""))
+            }
+        } else {
+            out.push((move orig, ""))
+        }
+        if k < n && t[k].is_op(',') { k += 1; continue }
+        if paren && k < n && t[k].is_op(')') { k += 1 }
+        break
+    }
+    if mark_skip {
+        let hi = std.num.min(k, skip_ref.len())
+        for m in from_idx..hi { skip_ref[m] = true }
+    }
+    (move out, k)
+}
+
+/// Collect all local alias names defined by any `from <mod> import <orig> as <alias>` in the file.
+priv fn collect_py_tracked_aliases(src: [u8], t: [bcode.code.Tok]) -> Set<str> {
+    let tracked: Set<str> = Set.new()
+    let dummy_skip: Vec<bool> = []
+    let n = t.len()
+    let i: u64 = 1
+    while i < n {
+        if t[i].kind == bcode.code.NAME && t[i].is(src, "from") {
+            let head = t[i - 1].kind == bcode.code.LINE || t[i - 1].is_op(';') || t[i - 1].is_op(':')
+            if head {
+                let (binds, next_i) = py_parse_from_import(src, t, i, mut dummy_skip, false)
+                for b in move binds {
+                    if b.1 != "" { let _ = tracked.insert(move b.0) }
+                }
+                i = if next_i > i { next_i } else { i + 1 }
+                continue
+            }
+        }
+        i += 1
+    }
+    move tracked
+}
+
+/// Find the end token index (exclusive) of a Python logical statement starting at `stmt_start`.
+priv fn py_stmt_end(t: [bcode.code.Tok], stmt_start: u64, limit: u64) -> u64 {
+    let k = stmt_start
+    let depth: u64 = 0
+    while k < limit {
+        if t[k].kind == bcode.code.END || t[k].kind == bcode.code.LINE { return k }
+        if t[k].is_op('(') || t[k].is_op('[') || t[k].is_op('{') { depth += 1 }
+        else if (t[k].is_op(')') || t[k].is_op(']') || t[k].is_op('}')) && depth > 0 { depth -= 1 }
+        else if depth == 0 && t[k].is_op(';') { return k }
+        k += 1
+    }
+    limit
+}
+
+/// Collect bare variable target names bound by a Python target list `t[from..to)`
+/// (e.g. `a`, `a, b`, `(a, *b)`, `[a, b]`), ignoring attribute (`obj.a`) and subscript (`arr[a]`) targets.
+priv fn py_collect_target_names(
+    src: [u8],
+    t: [bcode.code.Tok],
+    from: u64,
+    to: u64,
+    tracked: Set<str>,
+    mut out: Vec<str>,
+) {
+    let p = from
+    while p < to {
+        if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op(')') || t[p].is_op(']') ||
+            t[p].is_op(',') || t[p].is_op('*')
+        {
+            p += 1
+            continue
+        }
+        if t[p].kind == bcode.code.NAME {
+            let start = p
+            p += 1
+            let is_chain = false
+            while p < to {
+                if t[p].is_op('.') {
+                    is_chain = true
+                    p += 1
+                    if p < to && t[p].kind == bcode.code.NAME { p += 1 }
+                } else if t[p].is_op('[') || t[p].is_op('(') {
+                    is_chain = true
+                    if t[p].mate != bcode.code.NONE { p = std.num.min(t[p].mate.to_u64() + 1, to) }
+                    else { p += 1 }
+                } else {
+                    break
+                }
+            }
+            if !is_chain {
+                let nm = t[start].text(src)
+                if tracked.contains(nm) && !out.contains(nm) { out.push(move nm) }
+            }
+            continue
+        }
+        p += 1
+    }
+}
+
+/// Scan a single Python statement `t[from..end)` for local variable bindings (`=`, `: T`, `for`,
+/// `with ... as`, `except ... as`, `import`, `def`, `class`, and walrus `:=`).
+/// Returns `true` if `from` is a `from ... import ...` statement (handled separately for aliases).
+priv fn py_scan_stmt_bindings(
+    src: [u8],
+    t: [bcode.code.Tok],
+    from: u64,
+    end: u64,
+    tracked: Set<str>,
+    non_local: Set<str>,
+    mut out: Vec<str>,
+) {
+    if from >= end { return }
+    // Collect any walrus `name := expr` bindings anywhere inside the statement.
+    let w = from
+    while w + 1 < end {
+        if t[w].kind == bcode.code.NAME && t[w + 1].op_is(src, ":=") && !(w > from && t[w - 1].is_op('.')) {
+            let nm = t[w].text(src)
+            if tracked.contains(nm) && !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) }
+        }
+        w += 1
+    }
+    let k = from
+    if t[k].kind == bcode.code.NAME && t[k].is(src, "async") && k + 1 < end { k += 1 }
+    if t[k].kind != bcode.code.NAME { return }
+
+    if t[k].is(src, "def") || t[k].is(src, "class") {
+        if k + 1 < end && t[k + 1].kind == bcode.code.NAME {
+            let nm = t[k + 1].text(src)
+            if tracked.contains(nm) && !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) }
+        }
+        return
+    }
+    if t[k].is(src, "import") {
+        let p = k + 1
+        while p < end {
+            let mod_start = p
+            let mod_spec = py_read_dotted_mod(src, t, mut p)
+            if mod_spec.len() == 0 { break }
+            let bound = if p + 1 < end && t[p].is(src, "as") && t[p + 1].kind == bcode.code.NAME {
+                let a = t[p + 1].text(src)
+                p += 2
+                a
+            } else {
+                t[mod_start].text(src)
+            }
+            if tracked.contains(bound) && !non_local.contains(bound) && !out.contains(bound) { out.push(move bound) }
+            if p < end && t[p].is_op(',') { p += 1 } else { break }
+        }
+        return
+    }
+    if t[k].is(src, "from") { return }
+    if t[k].is(src, "for") {
+        let p = k + 1
+        let depth: u64 = 0
+        while p < end {
+            if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { depth += 1 }
+            else if (t[p].is_op(')') || t[p].is_op(']') || t[p].is_op('}')) && depth > 0 { depth -= 1 }
+            else if depth == 0 && t[p].kind == bcode.code.NAME && t[p].is(src, "in") { break }
+            p += 1
+        }
+        let found: Vec<str> = []
+        py_collect_target_names(src, t, k + 1, p, tracked, mut found)
+        for nm in move found { if !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) } }
+        return
+    }
+    if t[k].is(src, "with") || t[k].is(src, "except") {
+        let p = k + 1
+        let depth: u64 = 0
+        while p < end {
+            if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { depth += 1 }
+            else if (t[p].is_op(')') || t[p].is_op(']') || t[p].is_op('}')) && depth > 0 { depth -= 1 }
+            else if depth == 0 && t[p].kind == bcode.code.NAME && t[p].is(src, "as") {
+                let ts = p + 1
+                let te = ts
+                let td: u64 = 0
+                while te < end {
+                    if t[te].is_op('(') || t[te].is_op('[') || t[te].is_op('{') { td += 1 }
+                    else if (t[te].is_op(')') || t[te].is_op(']') || t[te].is_op('}')) && td > 0 { td -= 1 }
+                    else if td == 0 && (t[te].is_op(',') || t[te].is_op(':')) { break }
+                    te += 1
+                }
+                let found: Vec<str> = []
+                py_collect_target_names(src, t, ts, te, tracked, mut found)
+                for nm in move found { if !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) } }
+                p = te
+                continue
+            }
+            p += 1
+        }
+        return
+    }
+    if t[k].is(src, "if") || t[k].is(src, "elif") || t[k].is(src, "else") || t[k].is(src, "while") ||
+        t[k].is(src, "try") || t[k].is(src, "finally") || t[k].is(src, "return") || t[k].is(src, "yield") ||
+        t[k].is(src, "raise") || t[k].is(src, "assert") || t[k].is(src, "del") || t[k].is(src, "pass") ||
+        t[k].is(src, "global") || t[k].is(src, "nonlocal")
+    {
+        return
+    }
+    // Check top-level `lhs = ...` (chained `a = b = expr` supported) or annotated `name: Type [= expr]`.
+    let p = from
+    let seg_start = from
+    let depth: u64 = 0
+    let saw_eq = false
+    while p < end {
+        if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { depth += 1 }
+        else if (t[p].is_op(')') || t[p].is_op(']') || t[p].is_op('}')) && depth > 0 { depth -= 1 }
+        else if depth == 0 && t[p].is_op('=') {
+            let found: Vec<str> = []
+            py_collect_target_names(src, t, seg_start, p, tracked, mut found)
+            for nm in move found { if !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) } }
+            seg_start = p + 1
+            saw_eq = true
+        }
+        p += 1
+    }
+    if !saw_eq && from + 1 < end && t[from].kind == bcode.code.NAME && t[from + 1].is_op(':') {
+        let nm = t[from].text(src)
+        if tracked.contains(nm) && !non_local.contains(nm) && !out.contains(nm) { out.push(move nm) }
+    }
+}
+
+/// Find the exclusive token index where an indented Python block starting at `line_idx` ends.
+priv fn py_block_end(t: [bcode.code.Tok], line_idx: u64) -> u64 {
+    let base_indent = t[line_idx].mate
+    let cur = bcode.py.next_line(t, line_idx)
+    while cur < t.len() && t[cur].mate > base_indent {
+        cur = bcode.py.next_line(t, cur)
+    }
+    cur
+}
+
+/// Collect parameter names from a `def` parameter list `(t[open_p + 1 .. close_p))`.
+priv fn py_collect_def_params(
+    src: [u8],
+    t: [bcode.code.Tok],
+    open_p: u64,
+    close_p: u64,
+    tracked: Set<str>,
+    mut skip_ref: Vec<bool>,
+    mut out: Vec<str>,
+) {
+    let p = open_p + 1
+    while p < close_p {
+        if t[p].is_op(',') || t[p].is_op('/') || t[p].is_op('*') { p += 1; continue }
+        if t[p].kind == bcode.code.NAME {
+            skip_ref[p] = true
+            let nm = t[p].text(src)
+            if tracked.contains(nm) && !out.contains(nm) { out.push(move nm) }
+            p += 1
+        }
+        let depth: u64 = 0
+        while p < close_p {
+            if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { depth += 1 }
+            else if (t[p].is_op(')') || t[p].is_op(']') || t[p].is_op('}')) && depth > 0 { depth -= 1 }
+            else if depth == 0 && t[p].is_op(',') { p += 1; break }
+            p += 1
+        }
+    }
+}
+
+/// Pre-scan a Python function body `[body_start..body_end)` for local variable bindings
+/// (skipping nested `def`/`class` bodies and respecting `global`/`nonlocal`).
+priv fn py_prescan_fn_locals(
+    src: [u8],
+    t: [bcode.code.Tok],
+    body_start: u64,
+    body_end: u64,
+    tracked: Set<str>,
+    mut shadowed: Vec<str>,
+) {
+    let non_local: Set<str> = Set.new()
+    let cur = body_start
+    while cur < body_end {
+        if t[cur].kind == bcode.code.LINE {
+            let k = cur + 1
+            if k < body_end && t[k].kind == bcode.code.NAME && (t[k].is(src, "def") || t[k].is(src, "class") || (t[k].is(src, "async") && k + 1 < body_end && t[k + 1].is(src, "def"))) {
+                cur = std.num.min(py_block_end(t, cur), body_end)
+                continue
+            }
+            if k < body_end && t[k].kind == bcode.code.NAME && (t[k].is(src, "global") || t[k].is(src, "nonlocal")) {
+                let se = py_stmt_end(t, k, body_end)
+                for p in k + 1..se {
+                    if t[p].kind == bcode.code.NAME { let _ = non_local.insert(t[p].text(src)) }
+                }
+            }
+            cur = bcode.py.next_line(t, cur)
+            continue
+        }
+        cur += 1
+    }
+    let dummy_skip: Vec<bool> = []
+    cur = body_start
+    while cur < body_end {
+        if t[cur].kind == bcode.code.LINE {
+            let k = cur + 1
+            if k < body_end && t[k].kind == bcode.code.NAME && (t[k].is(src, "def") || t[k].is(src, "class") || (t[k].is(src, "async") && k + 1 < body_end && t[k + 1].is(src, "def"))) {
+                let nm_idx = if t[k].is(src, "async") { k + 2 } else { k + 1 }
+                if nm_idx < body_end && t[nm_idx].kind == bcode.code.NAME {
+                    let nm = t[nm_idx].text(src)
+                    if tracked.contains(nm) && !non_local.contains(nm) && !shadowed.contains(nm) { shadowed.push(move nm) }
+                }
+                cur = std.num.min(py_block_end(t, cur), body_end)
+                continue
+            }
+            let line_end = std.num.min(bcode.py.next_line(t, cur), body_end)
+            let s = k
+            while s < line_end {
+                let se = py_stmt_end(t, s, line_end)
+                if s < se && t[s].kind == bcode.code.NAME && t[s].is(src, "from") {
+                    let (binds, _) = py_parse_from_import(src, t, s, mut dummy_skip, false)
+                    for b in move binds {
+                        if b.1 == "" && tracked.contains(b.0) && !non_local.contains(b.0) && !shadowed.contains(b.0) {
+                            shadowed.push(move b.0)
+                        }
+                    }
+                } else {
+                    py_scan_stmt_bindings(src, t, s, se, tracked, non_local, mut shadowed)
+                }
+                s = if se < line_end && t[se].is_op(';') { se + 1 } else { line_end }
+            }
+            cur = line_end
+            continue
+        }
+        cur += 1
+    }
+}
+
+priv struct PyAliasScope {
+    end_tok: u64
+    is_fn: bool
+    is_class: bool
+    bindings: Map<str, str>
+}
+
+priv struct PyAliasLineInfo {
+    sites: Vec<(u64, str, str)> = []
+}
+
+priv fn py_schedule_scope(mut pending: Map<u64, Vec<PyAliasScope>>, start_tok: u64, move sc: PyAliasScope) {
+    if pending.get_view(start_tok) is .Some(_) {
+        let cur = pending.remove(start_tok) ?? []
+        cur.push(move sc)
+        pending.insert(start_tok, move cur)
+    } else {
+        pending.insert(start_tok, [move sc])
+    }
+}
+
+priv fn py_resolve_in_scopes(scopes: [PyAliasScope], nm: str) -> Option<str> {
+    let in_fn = for sc in scopes { if sc.is_fn { break true } } else { false }
+    let idx = scopes.len()
+    while idx > 0 {
+        idx -= 1
+        if in_fn && scopes[idx].is_class && idx + 1 < scopes.len() { continue }
+        if scopes[idx].bindings.get_view_str(nm) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    .None
+}
+
+priv fn py_record_call_site(
+    mut by_line: Map<str, PyAliasLineInfo>,
+    move key: str,
+    byte_at: u64,
+    move caller: str,
+    move target: str,
+) {
+    let info = by_line.remove(key) ?? PyAliasLineInfo {}
+    info.sites.push((byte_at, move caller, move target))
+    by_line.insert(move key, move info)
+}
+
+/// Record any alias call sites inside a Python f-string token using the active scope map.
+priv fn py_scan_fstring_alias_sites(
+    src: [u8],
+    tok: bcode.code.Tok,
+    scopes: [PyAliasScope],
+    tracked: Set<str>,
+    syms: [bsafe.index.SymbolEntry],
+    mut by_line: Map<str, PyAliasLineInfo>,
+) {
+    let raw = tok.view(src)
+    let q: u64 = 0
+    let has_f = false
+    while q < raw.len() && q < 2 && is_py_str_prefix(raw[q]) {
+        if raw[q] == 'f' || raw[q] == 'F' { has_f = true }
+        q += 1
+    }
+    if !has_f || std.bytes.find_byte(raw, q, raw.len(), '{') == raw.len() || std.bytes.find_byte(raw, q, raw.len(), '(') == raw.len() {
+        return
+    }
+    let line = tok.line.to_u64()
+    let i = q
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '\n' { line += 1; i += 1; continue }
+        if raw[i] == '{' {
+            if i + 1 < n && raw[i + 1] == '{' { i += 2; continue }
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let c = raw[i]
+                if c == '\n' { line += 1; i += 1; continue }
+                if c == '{' { depth += 1; i += 1; continue }
+                if c == '}' { depth -= 1; i += 1; continue }
+                if bcode.util.is_word(c) && !bcode.util.is_digit(c) {
+                    let s = i
+                    while i < n && bcode.util.is_word(raw[i]) { i += 1 }
+                    let after_dot = s > 0 && raw[s - 1] == '.'
+                    let k = i
+                    while k < n && (raw[k] == ' ' || raw[k] == '\t') { k += 1 }
+                    if !after_dot && k < n && raw[k] == '(' {
+                        let nm = bcode.util.text(raw[s..i])
+                        if tracked.contains(nm) {
+                            let tgt = py_resolve_in_scopes(scopes, nm) ?? ""
+                            let caller = enclosing_py_symbol(syms, line)
+                            py_record_call_site(mut by_line, "$nm:$line", tok.at.to_u64() + s, move caller, move tgt)
+                        }
+                    }
+                    continue
+                }
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Collect per-call-site Python alias resolutions across module, `def`, `class`, `lambda`, and comprehension scopes.
+priv fn collect_py_alias_call_sites(
+    src: [u8],
+    t: [bcode.code.Tok],
+    tracked: Set<str>,
+    syms: [bsafe.index.SymbolEntry],
+    mut by_line: Map<str, PyAliasLineInfo>,
+) {
+    let n = t.len()
+    let skip_ref: Vec<bool> = Vec.filled(n, false)
+    let scopes: Vec<PyAliasScope> = [PyAliasScope { end_tok: n, is_fn: false, is_class: false, bindings: Map.new() }]
+    let pending: Map<u64, Vec<PyAliasScope>> = Map.new()
+    let pending_seq: Map<u64, Vec<str>> = Map.new()
+    let empty_set: Set<str> = Set.new()
+    let cur_line_idx: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        while scopes.len() > 1 && i >= scopes[scopes.len() - 1].end_tok {
+            scopes.truncate(scopes.len() - 1)
+        }
+        if pending_seq.remove(i) is .Some(seq_list) {
+            let top = scopes.len() - 1
+            for bn in move seq_list { scopes[top].bindings.insert(move bn, "") }
+        }
+        if pending.remove(i) is .Some(ps_list) {
+            for ps in move ps_list { scopes.push(move ps) }
+        }
+        if t[i].kind == bcode.code.LINE {
+            cur_line_idx = i
+            i += 1
+            continue
+        }
+        let stmt_head = i > 0 && (t[i - 1].kind == bcode.code.LINE || t[i - 1].is_op(';') || t[i - 1].is_op(':'))
+        // 1. `from <mod> import <orig> [as <alias>]`
+        if stmt_head && t[i].kind == bcode.code.NAME && t[i].is(src, "from") {
+            let (binds, next_i) = py_parse_from_import(src, t, i, mut skip_ref, true)
+            let top = scopes.len() - 1
+            for b in move binds {
+                if tracked.contains(b.0) { scopes[top].bindings.insert(move b.0, move b.1) }
+            }
+            i = if next_i > i { next_i } else { i + 1 }
+            continue
+        }
+        // 2. `def` / `async def`
+        if stmt_head && t[i].kind == bcode.code.NAME && (t[i].is(src, "def") || (t[i].is(src, "async") && i + 1 < n && t[i + 1].is(src, "def"))) {
+            let def_k = if t[i].is(src, "async") { i + 1 } else { i }
+            let nm_k = def_k + 1
+            if nm_k < n && t[nm_k].kind == bcode.code.NAME {
+                skip_ref[nm_k] = true
+                let fn_nm = t[nm_k].text(src)
+                if tracked.contains(fn_nm) {
+                    let top = scopes.len() - 1
+                    scopes[top].bindings.insert(move fn_nm, "")
+                }
+            }
+            let open_p = nm_k + 1
+            if open_p < n && t[open_p].is_op('(') && t[open_p].mate != bcode.code.NONE {
+                let close_p = t[open_p].mate.to_u64()
+                let params: Vec<str> = []
+                py_collect_def_params(src, t, open_p, close_p, tracked, mut skip_ref, mut params)
+                let colon = close_p + 1
+                while colon < n && t[colon].kind != bcode.code.END && t[colon].kind != bcode.code.LINE && !t[colon].is_op(':') {
+                    colon += 1
+                }
+                if colon < n && t[colon].is_op(':') {
+                    let body_start = colon + 1
+                    let body_end = py_block_end(t, cur_line_idx)
+                    let locals: Vec<str> = []
+                    if body_start < body_end {
+                        py_prescan_fn_locals(src, t, body_start, body_end, tracked, mut locals)
+                    }
+                    let bmap: Map<str, str> = Map.new()
+                    for pn in move params { bmap.insert(move pn, "") }
+                    for ln in move locals { bmap.insert(move ln, "") }
+                    py_schedule_scope(mut pending, body_start, PyAliasScope {
+                        end_tok: body_end, is_fn: true, is_class: false, bindings: move bmap,
+                    })
+                }
+            }
+            i = nm_k + 1
+            continue
+        }
+        // 3. `class Name:`
+        if stmt_head && t[i].kind == bcode.code.NAME && t[i].is(src, "class") {
+            let nm_k = i + 1
+            if nm_k < n && t[nm_k].kind == bcode.code.NAME {
+                skip_ref[nm_k] = true
+                let cls_nm = t[nm_k].text(src)
+                if tracked.contains(cls_nm) {
+                    let top = scopes.len() - 1
+                    scopes[top].bindings.insert(move cls_nm, "")
+                }
+            }
+            let colon = nm_k + 1
+            while colon < n && t[colon].kind != bcode.code.END && t[colon].kind != bcode.code.LINE && !t[colon].is_op(':') {
+                colon += 1
+            }
+            if colon < n && t[colon].is_op(':') {
+                let body_start = colon + 1
+                let body_end = py_block_end(t, cur_line_idx)
+                py_schedule_scope(mut pending, body_start, PyAliasScope {
+                    end_tok: body_end, is_fn: false, is_class: true, bindings: Map.new(),
+                })
+            }
+            i = nm_k + 1
+            continue
+        }
+        // 4. `lambda params: expr`
+        if t[i].kind == bcode.code.NAME && t[i].is(src, "lambda") && !(i > 0 && t[i - 1].is_op('.')) {
+            let colon = i + 1
+            let depth: u64 = 0
+            while colon < n && t[colon].kind != bcode.code.END && t[colon].kind != bcode.code.LINE {
+                if t[colon].is_op('(') || t[colon].is_op('[') || t[colon].is_op('{') { depth += 1 }
+                else if (t[colon].is_op(')') || t[colon].is_op(']') || t[colon].is_op('}')) && depth > 0 { depth -= 1 }
+                else if depth == 0 && t[colon].is_op(':') { break }
+                colon += 1
+            }
+            if colon < n && t[colon].is_op(':') {
+                let params: Vec<str> = []
+                py_collect_def_params(src, t, i, colon, tracked, mut skip_ref, mut params)
+                if !params.is_empty() {
+                    let end_e = colon + 1
+                    let ed: u64 = 0
+                    while end_e < n && t[end_e].kind != bcode.code.END && t[end_e].kind != bcode.code.LINE {
+                        if t[end_e].is_op('(') || t[end_e].is_op('[') || t[end_e].is_op('{') { ed += 1 }
+                        else if t[end_e].is_op(')') || t[end_e].is_op(']') || t[end_e].is_op('}') {
+                            if ed == 0 { break }
+                            ed -= 1
+                        } else if ed == 0 && (t[end_e].is_op(',') || t[end_e].is_op(';')) {
+                            break
+                        }
+                        end_e += 1
+                    }
+                    let bmap: Map<str, str> = Map.new()
+                    for pn in move params { bmap.insert(move pn, "") }
+                    py_schedule_scope(mut pending, colon + 1, PyAliasScope {
+                        end_tok: end_e, is_fn: true, is_class: false, bindings: move bmap,
+                    })
+                }
+            }
+        }
+        // 5. Comprehension `[expr for x in ...]` / `(expr for x in ...)` / `{k: v for x in ...}`
+        if (t[i].is_op('[') || t[i].is_op('(') || t[i].is_op('{')) && t[i].mate != bcode.code.NONE {
+            let close = t[i].mate.to_u64()
+            let comp_vars: Vec<str> = []
+            let p = i + 1
+            let d: u64 = 0
+            while p < close {
+                if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { d += 1 }
+                else if (t[p].is_op(')') || t[p].is_op(']') || t[p].is_op('}')) && d > 0 { d -= 1 }
+                else if d == 0 && t[p].kind == bcode.code.NAME && t[p].is(src, "for") {
+                    let q = p + 1
+                    let qd: u64 = 0
+                    while q < close {
+                        if t[q].is_op('(') || t[q].is_op('[') || t[q].is_op('{') { qd += 1 }
+                        else if (t[q].is_op(')') || t[q].is_op(']') || t[q].is_op('}')) && qd > 0 { qd -= 1 }
+                        else if qd == 0 && t[q].kind == bcode.code.NAME && t[q].is(src, "in") { break }
+                        q += 1
+                    }
+                    py_collect_target_names(src, t, p + 1, q, tracked, mut comp_vars)
+                    p = q
+                }
+                p += 1
+            }
+            if !comp_vars.is_empty() {
+                let bmap: Map<str, str> = Map.new()
+                for cn in move comp_vars { bmap.insert(move cn, "") }
+                py_schedule_scope(mut pending, i + 1, PyAliasScope {
+                    end_tok: close, is_fn: true, is_class: false, bindings: move bmap,
+                })
+            }
+        }
+        // 6. Sequential statement-level bindings in module / class scopes (`send = ...`, `for send in ...`, `import ...`),
+        // applied at statement end `se` so `send = send()` still sees the prior binding on its RHS.
+        if stmt_head && !scopes[scopes.len() - 1].is_fn {
+            let se = py_stmt_end(t, i, n)
+            let seq_binds: Vec<str> = []
+            py_scan_stmt_bindings(src, t, i, se, tracked, empty_set, mut seq_binds)
+            if !seq_binds.is_empty() {
+                if pending_seq.get_view(se) is .Some(_) {
+                    let cur = pending_seq.remove(se) ?? []
+                    for bn in move seq_binds { cur.push(move bn) }
+                    pending_seq.insert(se, move cur)
+                } else {
+                    pending_seq.insert(se, move seq_binds)
+                }
+            }
+        }
+        // 7. F-string call sites.
+        if t[i].kind == bcode.code.STR {
+            py_scan_fstring_alias_sites(src, t[i], scopes, tracked, syms, mut by_line)
+        }
+        // 8. Direct call sites `alias(...)`.
+        if !skip_ref[i] && t[i].kind == bcode.code.NAME && !(i > 0 && t[i - 1].is_op('.')) &&
+            i + 1 < n && t[i + 1].is_op('(')
+        {
+            let nm = t[i].text(src)
+            if tracked.contains(nm) {
+                let line = t[i].line.to_u64()
+                let tgt = py_resolve_in_scopes(scopes, nm) ?? ""
+                let caller = enclosing_py_symbol(syms, line)
+                py_record_call_site(mut by_line, "$nm:$line", t[i].at.to_u64(), move caller, move tgt)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn resolve_py_import_aliases(
+    rel: str,
+    raw: [u8],
+    syms: [bsafe.index.SymbolEntry],
+    mut out_calls: Vec<bsafe.index.CallEdge>,
+) {
+    if out_calls.is_empty() { return }
+    if std.bytes.find(raw, 0, raw.len(), "from") == raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "import") == raw.len() ||
+        std.bytes.find(raw, 0, raw.len(), "as") == raw.len()
+    {
+        return
+    }
+    let clean_buf = bcode.code.clean(raw)
+    let src: [u8] = clean_buf.view_of()
+    let .Ok(t) = (try bcode.py.lex(src)) else { return }
+    let tracked = collect_py_tracked_aliases(src, t)
+    if tracked.is_empty() { return }
+    let by_line: Map<str, PyAliasLineInfo> = Map.new()
+    collect_py_alias_call_sites(src, t, tracked, syms, mut by_line)
+    if by_line.is_empty() { return }
+
+    let extra: Vec<bsafe.index.CallEdge> = []
+    let occ_seen: Map<str, u64> = Map.new()
+    for e in out_calls {
+        if e.edge_kind != .Direct || !tracked.contains(e.callee_name) { continue }
+        let key = "${e.callee_name}:${e.line}"
+        let .Some(info) = by_line.get_view_str(key) else { continue }
+        if info.sites.is_empty() { continue }
+        let first_tgt = info.sites[0].2
+        let all_same = for s in info.sites { if s.2 != first_tgt { break false } } else { true }
+        let resolved: str = ""
+        if all_same {
+            resolved = first_tgt.clone()
+        } else {
+            let matched_any = false
+            let matched_same = true
+            let matched_tgt: str = ""
+            for s in info.sites {
+                if s.1 == e.caller_sym {
+                    if !matched_any { matched_tgt = s.2.clone(); matched_any = true }
+                    else if s.2 != matched_tgt { matched_same = false }
+                }
+            }
+            if matched_any && matched_same {
+                resolved = move matched_tgt
+            } else {
+                let idx = occ_seen.get(key) ?? 0u64
+                occ_seen.insert(key.clone(), idx + 1)
+                if idx < info.sites.len() { resolved = info.sites[idx].2.clone() }
+            }
+        }
+        if resolved == "" { continue }
+        let dup_existing = for cur in out_calls {
+            if cur.line == e.line && cur.callee_name == resolved && cur.caller_sym == e.caller_sym && cur.edge_kind == e.edge_kind {
+                break true
+            }
+        } else { false }
+        if dup_existing { continue }
+        let dup_extra = for cur in extra {
+            if cur.line == e.line && cur.callee_name == resolved && cur.caller_sym == e.caller_sym && cur.edge_kind == e.edge_kind {
+                break true
+            }
+        } else { false }
+        if !dup_extra {
+            extra.push(bsafe.index.CallEdge {
+                file_path: rel.clone(),
+                caller_sym: e.caller_sym.clone(),
+                callee_name: move resolved,
+                line: e.line,
+                edge_kind: e.edge_kind,
+            })
+        }
+    }
+    out_calls.append_move(move extra)
+}
+
+// ---- 6. Cross-file TS/JS/Vue renamed re-export resolution (`export { orig as exported } from '...'`)
+
+priv struct JsReexport {
+    barrel_file: str
+    source_spec: str
+    orig_name: str
+    exported_name: str
+}
+
+const JS_MODULE_EXTS: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+const MAX_REEXPORT_HOPS: u64 = 16
+
+/// Parse static JS/TS named re-exports (`export { orig as exported } from '...'`, passthrough
+/// `export { name } from '...'`, local renamed `export { orig as exported }`) and star re-exports
+/// (`export * from '...'`), skipping `export type` and per-specifier `type` entries.
+priv fn parse_js_reexports(rel: str, src: [u8], is_jsx: bool, mut out: Vec<JsReexport>) {
+    if std.bytes.find(src, 0, src.len(), "export") == src.len() { return }
+    let has_from = std.bytes.find(src, 0, src.len(), "from") < src.len()
+    let has_local_rename = std.bytes.find_byte(src, 0, src.len(), '{') < src.len() &&
+        std.bytes.find(src, 0, src.len(), "as") < src.len()
+    if !has_from && !has_local_rename { return }
+    let t = bcode.js.lex(src, is_jsx)
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if t[i].kind != bcode.code.NAME || t[i].c != 0 || !t[i].is(src, "export") {
+            i += 1
+            continue
+        }
+        if i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?.")) {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        if k >= n { break }
+        if t[k].kind == bcode.code.NAME && t[k].c == 0 && t[k].is(src, "type") {
+            i = k + 1
+            continue
+        }
+        if t[k].is_op('*') && k + 2 < n && t[k + 1].is(src, "from") && t[k + 2].kind == bcode.code.STR {
+            let spec = unquote_js_import_str(t[k + 2].view(src))
+            if spec != "" {
+                out.push(JsReexport { barrel_file: rel.clone(), source_spec: move spec, orig_name: "*", exported_name: "*" })
+            }
+            i = k + 3
+            continue
+        }
+        if t[k].is_op('{') && t[k].mate != bcode.code.NONE {
+            let close = t[k].mate.to_u64()
+            let spec: str = ""
+            let next_i = close + 1
+            if close + 2 < n && t[close + 1].is(src, "from") && t[close + 2].kind == bcode.code.STR {
+                spec = unquote_js_import_str(t[close + 2].view(src))
+                next_i = close + 3
+            }
+            let pos = k + 1
+            while pos < close {
+                let sep = pos
+                while sep < close && !t[sep].is_op(',') { sep += 1 }
+                let count = sep - pos
+                let is_type_spec = count >= 2 && t[pos].kind == bcode.code.NAME && t[pos].c == 0 &&
+                    t[pos].is(src, "type") && !(count == 3 && t[pos + 1].is(src, "as"))
+                if !is_type_spec {
+                    if count == 3 && t[pos + 1].is(src, "as") {
+                        let orig = if t[pos].kind == bcode.code.NAME && t[pos].c == 0 { t[pos].text(src) }
+                            else if t[pos].kind == bcode.code.STR { unquote_js_import_str(t[pos].view(src)) }
+                            else { "" }
+                        let exported = if t[pos + 2].kind == bcode.code.NAME && t[pos + 2].c == 0 { t[pos + 2].text(src) }
+                            else if t[pos + 2].kind == bcode.code.STR { unquote_js_import_str(t[pos + 2].view(src)) }
+                            else { "" }
+                        if orig != "" && orig != "default" && exported != "" && exported != "default" &&
+                            (spec != "" || orig != exported)
+                        {
+                            out.push(JsReexport {
+                                barrel_file: rel.clone(),
+                                source_spec: spec.clone(),
+                                orig_name: move orig,
+                                exported_name: move exported,
+                            })
+                        }
+                    } else if count == 1 && spec != "" {
+                        let orig = if t[pos].kind == bcode.code.NAME && t[pos].c == 0 { t[pos].text(src) }
+                            else if t[pos].kind == bcode.code.STR { unquote_js_import_str(t[pos].view(src)) }
+                            else { "" }
+                        if orig != "" && orig != "default" {
+                            out.push(JsReexport {
+                                barrel_file: rel.clone(),
+                                source_spec: spec.clone(),
+                                orig_name: orig.clone(),
+                                exported_name: move orig,
+                            })
+                        }
+                    }
+                }
+                pos = if sep < close { sep + 1 } else { close }
+            }
+            i = next_i
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Collect relative/alias module specifiers referenced by static `import`/`export ... from` statements.
+priv fn parse_js_module_specs(src: [u8], is_jsx: bool, mut specs: Vec<str>) {
+    if std.bytes.find(src, 0, src.len(), "from") == src.len() { return }
+    let t = bcode.js.lex(src, is_jsx)
+    let n = t.len()
+    for i in 0..n {
+        if t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "from") &&
+            i + 1 < n && t[i + 1].kind == bcode.code.STR
+        {
+            let spec = unquote_js_import_str(t[i + 1].view(src))
+            if spec != "" && (spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("@/")) {
+                if !specs.contains(spec) { specs.push(move spec) }
+            }
+        }
+    }
+}
+
+priv fn resolve_js_module_candidates(from_file: str, spec: str) -> Vec<str> {
+    if spec == "" { return [] }
+    let cand: str = ""
+    if spec == "." || spec == "./" || spec.starts_with("./") || spec == ".." || spec.starts_with("../") {
+        let segs: Vec<str> = []
+        let dir = bcode.util.dir(from_file).to_owned()
+        if dir != "" {
+            for part in dir.split("/") {
+                if part != "" { segs.push(part.clone()) }
+            }
+        }
+        for part in spec.split("/") {
+            if part == "" || part == "." { continue }
+            if part == ".." {
+                if segs.is_empty() { return [] }
+                segs.truncate(segs.len() - 1)
+            } else {
+                segs.push(part.clone())
+            }
+        }
+        cand = std.text.join(segs, "/")
+    } else if spec.starts_with("@/") {
+        cand = "src/${spec[2..]}"
+    } else {
+        cand = spec.clone()
+    }
+    let out: Vec<str> = []
+    if cand != "" { out.push(cand.clone()) }
+    for js_ext in [".js", ".jsx", ".mjs", ".cjs"] {
+        if cand.ends_with(js_ext) && cand.len() > js_ext.len() {
+            let stem = cand[..cand.len() - js_ext.len()].clone()
+            for ext in JS_MODULE_EXTS {
+                let c = "$stem$ext"
+                if !out.contains(c) { out.push(move c) }
+            }
+        }
+    }
+    if cand != "" {
+        for ext in JS_MODULE_EXTS {
+            let c = "$cand$ext"
+            if !out.contains(c) { out.push(move c) }
+        }
+    }
+    for ext in JS_MODULE_EXTS {
+        let c = if cand == "" { "index$ext" } else { "$cand/index$ext" }
+        if !out.contains(c) { out.push(move c) }
+    }
+    move out
+}
+
+priv fn resolve_js_module_path(from_file: str, spec: str, all_paths: Set<str>) -> Option<str> {
+    if spec == "" { return .None }
+    for cand in resolve_js_module_candidates(from_file, spec) {
+        if all_paths.contains(cand) { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+priv fn reexport_matches_qualified(
+    resolved_src: Option<str>,
+    source_spec: str,
+    sym: str,
+    sym_last: str,
+    whole: bool,
+) -> bool {
+    if whole || sym.len() <= sym_last.len() + 1 { return true }
+    let prefix = sym[..sym.len() - sym_last.len() - 1].clone()
+    let target = match resolved_src {
+        .Some(p) => index_module_path(p),
+        .None => source_spec.clone(),
+    }
+    let dotted = target.replace("/", ".")
+    dotted == prefix || dotted.ends_with(".$prefix")
+}
+
+priv fn add_barrel_export(
+    mut barrel_exports: Map<str, Vec<(str, str)>>,
+    barrel: str,
+    exported: str,
+    target_callee: str,
+) {
+    let list = barrel_exports.remove(barrel) ?? []
+    let dup = for item in list {
+        if item.0 == exported && item.1 == target_callee { break true }
+    } else { false }
+    if !dup { list.push((exported.clone(), target_callee.clone())) }
+    barrel_exports.insert(barrel.clone(), move list)
+}
+
+/// Forward-propagate renamed TS/JS re-export chains (cycle-safe BFS up to `MAX_REEXPORT_HOPS`),
+/// returning `barrel_file -> [(exported_name, target_callee_name)]` for every renamed export of `sym`.
+priv fn expand_js_reexports(
+    reexports: [JsReexport],
+    all_paths: Set<str>,
+    sym: str,
+    sym_last: str,
+    whole: bool,
+) -> Map<str, Vec<(str, str)>> {
+    let barrel_exports: Map<str, Vec<(str, str)>> = Map.new()
+    if reexports.is_empty() || sym_last == "" { return move barrel_exports }
+    let resolved_srcs: Vec<Option<str>> = [
+        if r.source_spec == "" { .Some(r.barrel_file.clone()) }
+        else { resolve_js_module_path(r.barrel_file, r.source_spec, all_paths) }
+        for r in reexports
+    ]
+    let queue: Vec<(str, str, str, u64)> = []
+    let visited: Set<str> = Set.new()
+    let target_callee = if whole { sym_last.clone() } else { sym.clone() }
+
+    for idx in 0..reexports.len() {
+        let r = reexports[idx]
+        if r.orig_name != sym_last { continue }
+        if !reexport_matches_qualified(resolved_srcs[idx], r.source_spec, sym, sym_last, whole) { continue }
+        let key = "${r.barrel_file}\0${r.exported_name}"
+        if visited.insert(move key) {
+            if r.exported_name != sym_last {
+                add_barrel_export(mut barrel_exports, r.barrel_file, r.exported_name, target_callee)
+            }
+            queue.push((r.barrel_file.clone(), r.exported_name.clone(), target_callee.clone(), 0))
+        }
+    }
+
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let cur_file = queue[q_idx].0.clone()
+        let cur_name = queue[q_idx].1.clone()
+        let cur_target = queue[q_idx].2.clone()
+        let depth = queue[q_idx].3
+        q_idx += 1
+        if depth >= MAX_REEXPORT_HOPS { continue }
+        for idx in 0..reexports.len() {
+            let .Some(src_file) = resolved_srcs[idx] else { continue }
+            if src_file != cur_file { continue }
+            let r = reexports[idx]
+            if r.orig_name != cur_name && r.orig_name != "*" { continue }
+            let next_name = if r.orig_name == "*" { cur_name.clone() } else { r.exported_name.clone() }
+            let key = "${r.barrel_file}\0$next_name"
+            if visited.insert(move key) {
+                if next_name != sym_last {
+                    add_barrel_export(mut barrel_exports, r.barrel_file, next_name, cur_target)
+                }
+                queue.push((r.barrel_file.clone(), move next_name, cur_target.clone(), depth + 1))
+            }
+        }
+    }
+    move barrel_exports
+}
+
+priv fn collect_barrel_exported_names(barrel_exports: Map<str, Vec<(str, str)>>) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in barrel_exports.keys_view() {
+        if barrel_exports.get_view_str(k) is .Some(list) {
+            for item in list {
+                if !names.contains(item.0) { names.push(item.0.clone()) }
+            }
+        }
+    }
+    move names
+}
+
+/// Parse static JS/TS named imports whose resolved module appears in `barrel_exports`,
+/// populating `local_name -> target_callee_name` in `aliases`.
+priv fn parse_js_import_bindings_for_barrels(
+    rel: str,
+    src: [u8],
+    is_jsx: bool,
+    all_paths: Set<str>,
+    barrel_exports: Map<str, Vec<(str, str)>>,
+    mut aliases: Map<str, str>,
+) {
+    if std.bytes.find(src, 0, src.len(), "import") == src.len() || std.bytes.find(src, 0, src.len(), "from") == src.len() {
+        return
+    }
+    let t = bcode.js.lex(src, is_jsx)
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        if t[i].kind != bcode.code.NAME || t[i].c != 0 || !t[i].is(src, "import") {
+            i += 1
+            continue
+        }
+        if i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?.")) {
+            i += 1
+            continue
+        }
+        let k = i + 1
+        if k >= n { break }
+        if t[k].kind == bcode.code.NAME && t[k].c == 0 {
+            if t[k].is(src, "type") && k + 1 < n &&
+                (t[k + 1].is_op('{') || (t[k + 1].kind == bcode.code.NAME && k + 2 < n && t[k + 2].is_op(',')))
+            {
+                i = k + 1
+                continue
+            }
+            if k + 1 < n && t[k + 1].is_op(',') { k += 2 } else { i += 1; continue }
+        }
+        if k >= n || !t[k].is_op('{') || t[k].mate == bcode.code.NONE {
+            i += 1
+            continue
+        }
+        let close = t[k].mate.to_u64()
+        if close + 2 >= n || !t[close + 1].is(src, "from") || t[close + 2].kind != bcode.code.STR {
+            i += 1
+            continue
+        }
+        let spec = unquote_js_import_str(t[close + 2].view(src))
+        if resolve_js_module_path(rel, spec, all_paths) is .Some(barrel_file) {
+            if barrel_exports.get_view_str(barrel_file) is .Some(entries) {
+                let pos = k + 1
+                while pos < close {
+                    let sep = pos
+                    while sep < close && !t[sep].is_op(',') { sep += 1 }
+                    let count = sep - pos
+                    let is_type_spec = count >= 2 && t[pos].kind == bcode.code.NAME && t[pos].c == 0 &&
+                        t[pos].is(src, "type") && !(count == 3 && t[pos + 1].is(src, "as"))
+                    if !is_type_spec {
+                        let imported: str = ""
+                        let local: str = ""
+                        if count == 3 && t[pos + 1].is(src, "as") && t[pos + 2].kind == bcode.code.NAME && t[pos + 2].c == 0 {
+                            imported = if t[pos].kind == bcode.code.NAME && t[pos].c == 0 { t[pos].text(src) }
+                                else if t[pos].kind == bcode.code.STR { unquote_js_import_str(t[pos].view(src)) }
+                                else { "" }
+                            local = t[pos + 2].text(src)
+                        } else if count == 1 && t[pos].kind == bcode.code.NAME && t[pos].c == 0 {
+                            imported = t[pos].text(src)
+                            local = imported.clone()
+                        }
+                        if imported != "" && local != "" {
+                            for ent in entries {
+                                if ent.0 == imported { aliases.insert(local.clone(), ent.1.clone()); break }
+                            }
+                        }
+                    }
+                    pos = if sep < close { sep + 1 } else { close }
+                }
+            }
+        }
+        i = close + 3
+    }
+}
+
+/// Resolve unshadowed calls in one JS/TS/Vue file that arrive through renamed barrel re-exports,
+/// appending only the newly resolved `CallEdge`s to `out_calls`.
+priv fn extract_js_reexport_calls_for_file(
+    rel: str,
+    raw: [u8],
+    all_paths: Set<str>,
+    barrel_exports: Map<str, Vec<(str, str)>>,
+    exported_names: [str],
+    mut out_calls: Vec<bsafe.index.CallEdge>,
+) {
+    let lang = bsafe.index.language_of(rel)
+    if lang != .TypeScript && lang != .JavaScript && lang != .Vue { return }
+    if std.bytes.find(raw, 0, raw.len(), "import") == raw.len() { return }
+    let any_name = for nm in exported_names {
+        if std.bytes.find(raw, 0, raw.len(), nm) < raw.len() { break true }
+    } else { false }
+    if !any_name { return }
+
+    let aliases: Map<str, str> = Map.new()
+    if lang == .Vue {
+        let blocks: Vec<(u64, u64, u64)> = []
+        let at: u64 = 0
+        while at < raw.len() {
+            let open = std.bytes.find(raw, at, raw.len(), "<script")
+            if open == raw.len() { break }
+            let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
+            let to = std.bytes.find(raw, from, raw.len(), "</script")
+            let start_line = 1 + std.bytes.count_byte(raw[0..from], '\n')
+            parse_js_import_bindings_for_barrels(rel, raw[from..to], false, all_paths, barrel_exports, mut aliases)
+            blocks.push((from, to, start_line))
+            at = to + 1
+        }
+        if aliases.is_empty() { return }
+        let .Some(ff) = extract_file_facts_safe(rel, raw) else { return }
+        let prev_len = ff.calls.len()
+        let base = bcode.util.base(rel)
+        let stem = match std.bytes.rfind_byte(base, '.') {
+            .Some(dot) => bcode.util.text(base[..dot]),
+            .None => base.to_owned(),
+        }
+        let by_line: Map<str, JsAliasLineInfo> = Map.new()
+        let ranges: Vec<(u64, u64)> = []
+        for blk in blocks {
+            let end_line = blk.2 + std.bytes.count_byte(raw[blk.0..blk.1], '\n')
+            ranges.push((blk.2, end_line))
+            collect_unshadowed_js_alias_lines(raw[blk.0..blk.1], false, blk.2 - 1, stem, false, aliases, mut by_line)
+        }
+        apply_js_import_aliases(aliases, by_line, false, ranges, mut ff.calls)
+        for idx in prev_len..ff.calls.len() { out_calls.push(ff.calls[idx].clone()) }
+        return
+    }
+
+    let ext = bcode.util.ext(rel)
+    let is_jsx = ext == ".tsx" || ext == ".jsx"
+    parse_js_import_bindings_for_barrels(rel, raw, is_jsx, all_paths, barrel_exports, mut aliases)
+    if aliases.is_empty() { return }
+    let .Some(ff) = extract_file_facts_safe(rel, raw) else { return }
+    let prev_len = ff.calls.len()
+    let by_line: Map<str, JsAliasLineInfo> = Map.new()
+    let is_test = bsafe.index.is_test_path(rel)
+    collect_unshadowed_js_alias_lines(raw, is_jsx, 0, "", is_test, aliases, mut by_line)
+    apply_js_import_aliases(aliases, by_line, true, [], mut ff.calls)
+    for idx in prev_len..ff.calls.len() { out_calls.push(ff.calls[idx].clone()) }
+}
+
+/// For path/glob-scoped caller queries, follow relative JS/TS module imports out from `paths`
+/// through `bsafe.pinned` + `fence(p)` (up to `MAX_REEXPORT_HOPS`) so barrel files outside the
+/// requested path filter still participate in renamed re-export resolution.
+priv fn collect_scoped_js_reexports(
+    p: Policy,
+    paths: [str],
+    mut all_paths: Set<str>,
+    mut reexports: Vec<JsReexport>,
+) needs { std.sys.Fs } {
+    let fp = fence(p)
+    let visited: Set<str> = Set.new()
+    let queue: Vec<(str, u64)> = []
+    for path in paths {
+        let lang = bsafe.index.language_of(path)
+        if lang == .TypeScript || lang == .JavaScript || lang == .Vue {
+            let _ = all_paths.insert(path.clone())
+            if visited.insert(path.clone()) { queue.push((path.clone(), 0)) }
+        }
+    }
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let cur = queue[q_idx].0.clone()
+        let depth = queue[q_idx].1
+        q_idx += 1
+        if depth >= MAX_REEXPORT_HOPS { continue }
+        let .Some(raw) = read_index_bytes(fp, p.root, cur) else { continue }
+        let lang = bsafe.index.language_of(cur)
+        let ext = bcode.util.ext(cur)
+        let is_jsx = ext == ".tsx" || ext == ".jsx"
+        let specs: Vec<str> = []
+        if lang == .Vue {
+            let at: u64 = 0
+            while at < raw.len() {
+                let open = std.bytes.find(raw, at, raw.len(), "<script")
+                if open == raw.len() { break }
+                let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
+                let to = std.bytes.find(raw, from, raw.len(), "</script")
+                parse_js_module_specs(raw[from..to], false, mut specs)
+                at = to + 1
+            }
+        } else {
+            if depth > 0 { parse_js_reexports(cur, raw, is_jsx, mut reexports) }
+            parse_js_module_specs(raw, is_jsx, mut specs)
+        }
+        for spec in specs {
+            for cand in resolve_js_module_candidates(cur, spec) {
+                if visited.contains(cand) { break }
+                if read_index_bytes(fp, p.root, cand).is_some() {
+                    let _ = all_paths.insert(cand.clone())
+                    if visited.insert(cand.clone()) { queue.push((cand.clone(), depth + 1)) }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn append_unique_call_edges(mut dst: Vec<bsafe.index.CallEdge>, move src: Vec<bsafe.index.CallEdge>) {
+    for e in move src {
+        let dup = for cur in dst {
+            if cur.file_path == e.file_path && cur.line == e.line && cur.callee_name == e.callee_name &&
+                cur.caller_sym == e.caller_sym && cur.edge_kind == e.edge_kind
+            {
+                break true
+            }
+        } else { false }
+        if !dup { dst.push(move e) }
+    }
+}

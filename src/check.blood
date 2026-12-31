@@ -601,7 +601,7 @@ priv fn match_test_block_open(b: [u8], after_test: u64) -> Option<u64> {
 }
 
 /// True when `provide` (at `after_provide`) is followed by a `{ ... }` capability list
-/// (single-line or multiline) containing `std.sys.Host` as a whole path token.
+/// (single-line, multiline, or whitespace-separated path tokens) containing `std.sys.Host` as a whole path.
 priv fn provide_block_has_host(b: [u8], after_provide: u64) -> bool {
     let n = b.len()
     let open = skip_stripped_ws(b, after_provide)
@@ -615,14 +615,38 @@ priv fn provide_block_has_host(b: [u8], after_provide: u64) -> bool {
     }
     let close = if depth == 0 { j - 1 } else { n }
     let pos = open + 1
-    while pos + 12 <= close {
-        let hit = std.bytes.find(b, pos, close, "std.sys.Host")
-        if hit >= close { return false }
-        let before_ok = hit == open + 1 || (!bcode.util.is_word(b[hit - 1]) && b[hit - 1] != '.')
-        let after = hit + 12
-        let after_ok = after >= close || !bcode.util.is_word(b[after])
-        if before_ok && after_ok { return true }
-        pos = after
+    let prev_non_ws: u8 = 0
+    while pos < close {
+        let c = b[pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { pos += 1; continue }
+        if bcode.util.is_word(c) {
+            let start = pos
+            while pos < close && bcode.util.is_word(b[pos]) { pos += 1 }
+            if prev_non_ws != '.' && prev_non_ws != '#' && pos - start == 3 && bcode.util.at(b, start, "std") {
+                let d1 = skip_stripped_ws(b, pos)
+                if d1 < close && b[d1] == '.' {
+                    let s2 = skip_stripped_ws(b, d1 + 1)
+                    let e2 = s2
+                    while e2 < close && bcode.util.is_word(b[e2]) { e2 += 1 }
+                    if e2 - s2 == 3 && bcode.util.at(b, s2, "sys") {
+                        let d2 = skip_stripped_ws(b, e2)
+                        if d2 < close && b[d2] == '.' {
+                            let s3 = skip_stripped_ws(b, d2 + 1)
+                            let e3 = s3
+                            while e3 < close && bcode.util.is_word(b[e3]) { e3 += 1 }
+                            if e3 - s3 == 4 && bcode.util.at(b, s3, "Host") {
+                                let after = skip_stripped_ws(b, e3)
+                                if after >= close || b[after] != '.' { return true }
+                            }
+                        }
+                    }
+                }
+            }
+            prev_non_ws = b[pos - 1]
+            continue
+        }
+        prev_non_ws = c
+        pos += 1
     }
     false
 }
@@ -681,6 +705,25 @@ priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFin
     }
 }
 
+/// Extract the 1-based line number from a Python parser diagnostic note (e.g. `at line 3; ...`),
+/// falling back to `1` when no positive line number is present.
+priv fn extract_python_error_line(note: str) -> u64 {
+    let b: [u8] = note
+    let n = b.len()
+    let hit = std.bytes.find(b, 0, n, "line ")
+    while hit < n {
+        let p = hit + 5
+        let end = p
+        while end < n && bcode.util.is_digit(b[end]) { end += 1 }
+        if end > p {
+            let parsed = std.text.parse_u64(note[p..end]) ?? 0
+            if parsed > 0 { return parsed }
+        }
+        hit = std.bytes.find(b, p, n, "line ")
+    }
+    1
+}
+
 priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFinding>, mut stats: CheckReadStats) needs { std.sys.Fs } {
     let ext = bcode.util.lower(bcode.util.ext(path))
     match read_scoped_content(p, path, scope) {
@@ -690,7 +733,8 @@ priv fn check_one_file(p: Policy, path: str, scope: str, mut out: Vec<CheckFindi
             if lang == "python" {
                 let parsed = bcode.py.outline(bcode.code.clean(data))
                 if parsed.note != "" {
-                    out.push(CheckFinding { file: path.clone(), line: 1, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
+                    let err_line = extract_python_error_line(parsed.note)
+                    out.push(CheckFinding { file: path.clone(), line: err_line, severity: "error", scope: scope.clone(), rule: "python/syntax", message: parsed.note })
                 }
             } else if lang == "blood" {
                 check_blood_file(path, data, scope, mut out)
@@ -1006,4 +1050,25 @@ test "blood/host-boundary ignores comments and strings while flagging real libra
     for checked in ["src/health_check.blood", "src/check.blood", "src/checks.blood", "src/lib.blood", "src/validate_checks.blood"] {
         assert !is_blood_host_exempt_path(checked)
     }
+
+    // Whitespace-, newline-, and comment-separated `std . sys . Host` paths inside `provide { ... }`.
+    let spaced_src = "namespace demo\npub fn work() -> u8 { provide { std . sys . Host } { 0 } }\n"
+    let spaced_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", spaced_src, "dirty", mut spaced_findings)
+    assert spaced_findings.len() == 1 && spaced_findings[0].rule == "blood/host-boundary" && spaced_findings[0].line == 2
+
+    let nl_spaced_src = "namespace demo\npub fn work() -> u8 {\n    provide {\n        std /* c */\n          .\n          sys\n          . Host\n    } { 0 }\n}\n"
+    let nl_spaced_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", nl_spaced_src, "dirty", mut nl_spaced_findings)
+    assert nl_spaced_findings.len() == 1 && nl_spaced_findings[0].rule == "blood/host-boundary" && nl_spaced_findings[0].line == 3
+
+    let spaced_ok = "namespace demo\npub fn ok() -> u8 {\n    provide { foo . std . sys . Host } { 0 }\n    provide { std . sys . HostExtra } { 0 }\n    provide { std . sys . Host . Sub } { 0 }\n    let _ = \"provide { std . sys . Host }\"\n    0\n}\ntest \"spaced ok in test\" {\n    provide { std . sys . Host } { let _ = 1 }\n}\n"
+    let spaced_ok_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", spaced_ok, "dirty", mut spaced_ok_findings)
+    assert spaced_ok_findings.is_empty()
+
+    assert extract_python_error_line("Python parse failed at line 3; partial outline") == 3
+    assert extract_python_error_line("Python parse failed at line 42") == 42
+    assert extract_python_error_line("syntax error with no number") == 1
+    assert extract_python_error_line("line 0 invalid") == 1
 }

@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: stale `bcode-idx-v1`..`v8` snapshots must be ignored
-/// and rebuilt into `bcode-idx-v9` by both CLI `bcode callers` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1`..`v9` snapshots must be ignored
+/// and rebuilt into `bcode-idx-v10` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1347,11 +1347,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         ("k.ts", "import { charge as bill } from \"./api\"\nexport function runAlias() { return bill(1) }\n"),
         ("l.ts", "import { charge as bill } from \"./api\"\nexport function shadowed(bill: (x: number) => number) { return bill(1) }\n"),
         ("m.ts", "import { charge as bill } from \"./api\"\nexport function defaults(bill: () => number, val = bill()) { return val }\nexport function viaClosure() {\n  const fn = () => bill()\n  var bill = () => 10\n  return fn()\n}\n"),
+        ("n.py", "from lib import charge as py_bill\ndef pay(): return py_bill(1)\n"),
+        ("o.py", "from lib import charge as py_bill\ndef shadowed(py_bill): return py_bill(1)\n"),
     ]
     bsafe.fixture.write_fixture_tree(root, files)?
 
     // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
-    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`/`j.ts`/`k.ts`).
+    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`/`j.ts`/`k.ts`/`n.py`).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1371,7 +1373,8 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     let stale_v6_dir = "$xdg/bcode-idx-v6/repo-$wt_hash"
     let stale_v7_dir = "$xdg/bcode-idx-v7/repo-$wt_hash"
     let stale_v8_dir = "$xdg/bcode-idx-v8/repo-$wt_hash"
-    let fresh_v9_dir = "$xdg/bcode-idx-v9/repo-$wt_hash"
+    let stale_v9_dir = "$xdg/bcode-idx-v9/repo-$wt_hash"
+    let fresh_v10_dir = "$xdg/bcode-idx-v10/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v3_dir, stale_snap)).is_err() { return false }
@@ -1380,16 +1383,17 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     if (try bsafe.index.write_snapshot(stale_v6_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v7_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v8_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v9_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v9_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v10_dir)).is_ok() { return false }
 
-    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql", "j.ts", "k.ts"]
+    let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql", "j.ts", "k.ts", "n.py"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v9" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v10" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v9_dir { return false }
+        if cache_index_dir(p) != fresh_v10_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1..v8 snapshots on disk must ignore all eight and build v9.
+        // 1. Cold CLI `bcode callers charge` with stale v1..v9 snapshots on disk must ignore all nine and build v10.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1399,13 +1403,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v9_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v10_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v9 snapshot so ONLY stale v1..v8 remain; cold native MCP `code_callers` must also ignore them & rebuild v9.
-        std.sys.Fs.remove("$fresh_v9_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v9_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v8_dir)).is_err() { return false }
+        // 2. Remove v10 snapshot so ONLY stale v1..v9 remain; cold native MCP `code_callers` must also ignore them & rebuild v10.
+        std.sys.Fs.remove("$fresh_v10_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v10_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v9_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1417,10 +1421,10 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v9_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v10_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v9 snapshot and keeps exact 9 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v10 snapshot and keeps exact 10 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
@@ -2696,10 +2700,203 @@ fn v0701_stress11_regressions_check(base: str) -> bool
         }
         let r_pk = tool_json(replies[8])
         let r_pk_content = field(r_pk, "content")
-        count_of(r_pk, "total") == 3 &&
+        let s11_ok = count_of(r_pk, "total") == 3 &&
             r_pk_content.contains("lib.ts:1..1") &&
             r_pk_content.contains("use.ts:2..2") &&
             !r_pk_content.contains("shadow_only.ts")
+        if !s11_ok { return false }
+    }
+    v0701_stress12_regressions_check("$base/s12")?
+}
+
+/// Cold Stress #12 finisher regressions (Torture #73):
+/// 1. Whitespace-separated `std . sys . Host` in `blood/host-boundary` (CLI & MCP).
+/// 2. Renamed TypeScript/JS re-exports (`export { deliver as ship } from './api'` -> `import { ship as send } from './barrel'`),
+///    multi-hop barrels, star re-exports, cycle safety, and local shadowing across `callers` & `pack --symbol` (CLI & MCP).
+/// 3. Python imported aliases (`from lib import dispatch as send`, multiline/comma-separated, f-strings, shadowing)
+///    for `dispatch` and `lib.dispatch` across `callers` & `pack --symbol` (CLI & MCP).
+/// 4. Python syntax diagnostic exact line number (`indent.py` line 3 in CLI text, CLI JSON & MCP `code_check`).
+fn v0701_stress12_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+
+    // 1. Whitespace-separated `std . sys . Host` in `blood/host-boundary` + Python syntax line number.
+    let chk_dir = "$base/chk_s12"
+    std.sys.Fs.make_dir_all("$chk_dir/src")?
+    bsafe.fixture.write_fixture_tree(chk_dir, [
+        ("src/spaced_host.blood", "namespace demo\npub fn work() -> u8 { provide { std . sys . Host } { 0 } }\n"),
+        ("src/clean_host.blood", "namespace demo\npub fn ok() -> u8 {\n    provide { foo . std . sys . Host } { 0 }\n    provide { std . sys . HostExtra } { 0 }\n    let _ = \"provide { std . sys . Host }\"\n    0\n}\ntest \"ok\" { provide { std . sys . Host } { let _ = 1 } }\n"),
+        ("main.blood", "namespace demo\npub fn main() { provide { std . sys . Host } { let _ = 1 } }\n"),
+        ("indent.py", "if True:\n    y = 4\n  z = 2\n"),
+    ])?
+    let chk_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c1 = run_counted(["check", "--repo", chk_dir.clone(), "--path", "src/spaced_host.blood", "--json"], bytes)
+        let o1 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c2 = run_counted(["check", "--repo", chk_dir.clone(), "--path", "src/clean_host.blood", "--path", "main.blood", "--json"], bytes)
+        let o2 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c3 = run_counted(["check", "--repo", chk_dir.clone(), "--path", "indent.py", "--json"], bytes)
+        let o3 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let c4 = run_counted(["check", "--repo", chk_dir.clone(), "--path", "indent.py"], bytes)
+        let o4 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        c1 == 1 && o1.contains("\"rule\":\"blood/host-boundary\"") && o1.contains("\"line\":2") &&
+        c2 == 0 && o2.contains("\"total\":0") &&
+        c3 == 1 && o3.contains("\"rule\":\"python/syntax\"") && o3.contains("\"line\":3") &&
+        c4 == 1 && o4.contains("indent.py:3")
+    }
+    if !chk_ok { return false }
+
+    // 2. Renamed TS/JS re-exports (single-hop, multi-hop, star re-export, direct import, cycle safety, shadowing).
+    let ts_dir = "$base/reexp_s12"
+    std.sys.Fs.make_dir_all(ts_dir)?
+    bsafe.fixture.write_fixture_tree(ts_dir, [
+        ("api.ts", "export function deliver() { return 1 }\n"),
+        ("barrel.ts", "export { deliver as ship } from './api'\n"),
+        ("barrel2.ts", "export { ship as forward } from './barrel'\n"),
+        ("barrel3.ts", "export * from './barrel2'\n"),
+        ("cyc_a.ts", "export { ship as cycA } from './barrel'\nexport { cycB as cycLoop } from './cyc_b'\n"),
+        ("cyc_b.ts", "export { cycA as cycB } from './cyc_a'\n"),
+        ("use.ts", "import { ship as send } from './barrel'\nsend()\n"),
+        ("use_direct.ts", "import { ship } from './barrel'\nship()\n"),
+        ("use_hop.ts", "import { forward as relay } from './barrel3'\nexport function runHop() { return relay() }\n"),
+        ("shadow.ts", "import { ship as send } from './barrel'\nexport function bad(send: () => number) { return send() }\n"),
+        ("unrelated.ts", "export function ship() { return 9 }\nship()\n"),
+    ])?
+    let p_ts = Policy { root: ts_dir.clone(), index_cache: "$base/idx_ts_s12" }
+    // Cold live + warm snapshot+live + scoped callers.
+    let ts_cold = json_of(p_ts, ["callers", "deliver", "-C", "0", "--json"])?
+    let ts_warm = json_of(p_ts, ["callers", "deliver", "-C", "0", "--json"])?
+    let ts_scoped = json_of(p_ts, ["callers", "deliver", "use.ts", "-C", "0", "--json"])?
+    let ts_want = ["use.ts", "use_direct.ts", "use_hop.ts"]
+    if !caller_paths_eq(ts_cold, ts_want) || !caller_paths_eq(ts_warm, ts_want) { return false }
+    let ts_cold_enc = std.json.encode(ts_cold)
+    if !ts_cold_enc.contains("\"path\":\"use.ts\"") || !ts_cold_enc.contains("\"line\":2") ||
+        ts_cold_enc.contains("shadow.ts") || ts_cold_enc.contains("unrelated.ts")
+    {
+        return false
+    }
+    let ts_scoped_enc = std.json.encode(ts_scoped)
+    if count_of(ts_scoped, "total") != 1 || !ts_scoped_enc.contains("\"path\":\"use.ts\"") || !ts_scoped_enc.contains("\"line\":2") {
+        return false
+    }
+    let pk_ts = json_of(p_ts, ["pack", "--symbol", "deliver", "--max-tokens", "8000", "--json"])?
+    let pk_ts_content = field(pk_ts, "content")
+    if !pk_ts_content.contains("api.ts:") || !pk_ts_content.contains("barrel.ts:") ||
+        !pk_ts_content.contains("use.ts:") || !pk_ts_content.contains("send()") ||
+        !pk_ts_content.contains("use_hop.ts:") || !pk_ts_content.contains("use_direct.ts:") ||
+        pk_ts_content.contains("shadow.ts") || pk_ts_content.contains("unrelated.ts")
+    {
+        return false
+    }
+
+    // 3. Python imported aliases (`from lib import dispatch as send`, multiline, f-strings, shadowing).
+    let py_dir = "$base/py_alias_s12"
+    std.sys.Fs.make_dir_all(py_dir)?
+    let py_multi = "from lib import (\n    helper,\n    dispatch as send,\n)\ndef ok():\n    return send()\ndef ok_fstr():\n    return f\"{send()}\"\ndef bad_param(send):\n    return send()\ndef bad_assign():\n    send = lambda: 0\n    return send()\ndef ok_kwarg(other):\n    return other(send=1) + send()\n"
+    bsafe.fixture.write_fixture_tree(py_dir, [
+        ("lib.py", "def dispatch(): return 42\ndef helper(): return 1\n"),
+        ("other.py", "def nope(): return 0\n"),
+        ("use.py", "from lib import dispatch as send\nsend()\n"),
+        ("multi.py", move py_multi),
+        ("shadow_only.py", "from other import dispatch as send\ndef shadowed(send):\n    return send()\n"),
+    ])?
+    let p_py = Policy { root: py_dir.clone(), index_cache: "$base/idx_py_s12" }
+    let py_unqual = json_of(p_py, ["callers", "dispatch", "-C", "0", "--json"])?
+    let py_qual = json_of(p_py, ["callers", "lib.dispatch", "-C", "0", "--json"])?
+    let py_u_enc = std.json.encode(py_unqual)
+    let py_q_enc = std.json.encode(py_qual)
+    if count_of(py_unqual, "total") != 4 || count_of(py_qual, "total") != 4 ||
+        !py_u_enc.contains("\"path\":\"use.py\"") || !py_u_enc.contains("\"line\":2") ||
+        !py_u_enc.contains("\"caller\":\"multi.ok\"") ||
+        !py_u_enc.contains("\"caller\":\"multi.ok_fstr\"") ||
+        !py_u_enc.contains("\"caller\":\"multi.ok_kwarg\"") ||
+        py_u_enc.contains("bad_param") || py_u_enc.contains("bad_assign") || py_u_enc.contains("shadow_only.py") ||
+        !py_q_enc.contains("\"path\":\"use.py\"") || !py_q_enc.contains("\"line\":2") ||
+        py_q_enc.contains("bad_param") || py_q_enc.contains("bad_assign")
+    {
+        return false
+    }
+    let pk_py = json_of(p_py, ["pack", "--symbol", "dispatch", "--max-tokens", "8000", "--json"])?
+    let pk_py_content = field(pk_py, "content")
+    if !pk_py_content.contains("lib.py:") || !pk_py_content.contains("use.py:") ||
+        !pk_py_content.contains("multi.py:") || pk_py_content.contains("shadow_only.py")
+    {
+        return false
+    }
+
+    // 4. Live stdio MCP verification of `code_check`, `code_callers`, and `code_pack` across all 4 findings.
+    let mcp_chk = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_check","arguments":{"paths":["src/spaced_host.blood"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_check","arguments":{"paths":["indent.py"]}}}"#,
+    ], "\n")
+    let mcp_chk_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_chk\n")
+        let code = run_counted(["mcp", "--repo", chk_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 2 { return false }
+        let r0 = std.json.encode(tool_json(replies[0]))
+        let r1 = std.json.encode(tool_json(replies[1]))
+        r0.contains("\"rule\":\"blood/host-boundary\"") && r0.contains("\"line\":2") &&
+        r1.contains("\"rule\":\"python/syntax\"") && r1.contains("\"line\":3")
+    }
+    if !mcp_chk_ok { return false }
+
+    let mcp_ts = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"deliver","context_lines":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"deliver","max_tokens":8000}}}"#,
+    ], "\n")
+    let mcp_ts_ok = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_ts\n")
+        let code = run_counted(["mcp", "--repo", ts_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 2 { return false }
+        let r_cal = tool_json(replies[0])
+        let r_pk = tool_json(replies[1])
+        let pk_c = field(r_pk, "content")
+        caller_paths_eq(r_cal, ts_want) &&
+            pk_c.contains("api.ts:") && pk_c.contains("use.ts:") && pk_c.contains("send()") && !pk_c.contains("shadow.ts")
+    }
+    if !mcp_ts_ok { return false }
+
+    let mcp_py = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"dispatch","context_lines":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"lib.dispatch","context_lines":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"dispatch","max_tokens":8000}}}"#,
+    ], "\n")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_py\n")
+        let code = run_counted(["mcp", "--repo", py_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 3 { return false }
+        let r_u = tool_json(replies[0])
+        let r_q = tool_json(replies[1])
+        let r_pk = tool_json(replies[2])
+        let pk_c = field(r_pk, "content")
+        let r_q_enc = std.json.encode(r_q)
+        count_of(r_u, "total") == 4 && count_of(r_q, "total") == 4 &&
+            r_q_enc.contains("\"path\":\"use.py\"") && r_q_enc.contains("\"line\":2") &&
+            pk_c.contains("lib.py:") && pk_c.contains("use.py:") && !pk_c.contains("shadow_only.py")
     }
 }
 
@@ -2967,9 +3164,9 @@ test "v0701 Stress #3: non-Git check, outline/tree page_empty and TS/JS/Py/Vue c
     }
 }
 
-test "v0701 stale bcode-idx-v1..v7 snapshots are ignored and rebuilt into v8 for CLI and MCP callers" {
+test "v0701 stale bcode-idx-v1..v9 snapshots are ignored and rebuilt into v10 for CLI and MCP callers" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
-        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v6-up-")?
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-v10-up-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stale_v1_snapshot_upgrade_check(canonical(dir.path())?)?
     }
@@ -3044,6 +3241,14 @@ test "v0701 Stress #11: per-call-site TS/JS alias shadowing, default-param/hoist
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s11-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress11_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #12: spaced Blood host-boundary, TS/JS renamed re-exports, Python imported aliases and Python syntax line numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s12-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress12_regressions_check(canonical(dir.path())?)?
     }
 }
 

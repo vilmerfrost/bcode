@@ -272,7 +272,16 @@ priv fn scan_seed_file_pass2(
     raw: [u8],
     imp_targets: [ImporterTarget],
     caller_qs: [HandlerCallerQuery],
+    all_paths: Set<str>,
+    barrel_exports: Map<str, Vec<(str, str)>>,
+    exported_names: [str],
 ) -> Vec<(str, f64, u64)> {
+    let out: Vec<(str, f64, u64)> = []
+    if !barrel_exports.is_empty() {
+        let reexp_calls: Vec<bsafe.index.CallEdge> = []
+        extract_js_reexport_calls_for_file(rel, raw, all_paths, barrel_exports, exported_names, mut reexp_calls)
+        for e in reexp_calls { out.push((rel.clone(), 65.0, e.line)) }
+    }
     let rel_fam = import_lang_family(rel)
     let want_imp = for it in imp_targets {
         if !import_lang_compatible_fam(it.seed_path, it.lang_family, rel, rel_fam) { continue }
@@ -291,9 +300,8 @@ priv fn scan_seed_file_pass2(
     let want_call = for cq in caller_qs {
         if rel != cq.handler_path && bytes_may_match_symbol(rel, raw, cq.needle) { break true }
     } else { false }
-    if !want_imp && !want_call { return [] }
-    let .Some(ff) = extract_file_facts_safe(rel, raw) else { return [] }
-    let out: Vec<(str, f64, u64)> = []
+    if !want_imp && !want_call { return move out }
+    let .Some(ff) = extract_file_facts_safe(rel, raw) else { return move out }
     if want_imp {
         for it in imp_targets {
             if !import_lang_compatible_fam(it.seed_path, it.lang_family, rel, rel_fam) { continue }
@@ -323,6 +331,7 @@ priv fn collect_seed_hits_checkout(
     paths: [str],
     syms: [PackSymQuery],
     routes: [PackRouteQuery],
+    mut reexports: Vec<JsReexport>,
 ) -> Vec<SeedPass1Hit> needs { std.sys.Fs, std.tasks.Tasks } {
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
     let fp = fence(p)
@@ -331,15 +340,20 @@ priv fn collect_seed_hits_checkout(
     while base < paths.len() {
         let n = std.num.min(paths.len() - base, INDEX_BATCH)
         let rounds = std.tasks.par_map(make_chunks(n, workers)) { span =>
-            let part: Vec<SeedPass1Hit> = []
+            let part_hits: Vec<SeedPass1Hit> = []
+            let part_reexp: Vec<JsReexport> = []
             for off in span.0..span.1 {
                 let rel = paths[base + off]
                 let .Some(raw) = read_index_bytes(fp, p.root, rel) else { continue }
-                if scan_seed_file_pass1(rel, raw, syms, routes) is .Some(h) { part.push(move h) }
+                if !syms.is_empty() { maybe_parse_js_reexports(rel, raw, mut part_reexp) }
+                if scan_seed_file_pass1(rel, raw, syms, routes) is .Some(h) { part_hits.push(move h) }
             }
-            move part
+            (move part_hits, move part_reexp)
         }
-        for part in move rounds { hits.append_move(move part) }
+        for pair in move rounds {
+            hits.append_move(move pair.0)
+            reexports.append_move(move pair.1)
+        }
         base += n
     }
     move hits
@@ -350,6 +364,9 @@ priv fn collect_seed_pass2_checkout(
     paths: [str],
     imp_targets: [ImporterTarget],
     caller_qs: [HandlerCallerQuery],
+    all_paths: Set<str>,
+    barrel_exports: Map<str, Vec<(str, str)>>,
+    exported_names: [str],
     mut boosts: Map<str, f64>,
     mut focus: Map<str, u64>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -363,7 +380,7 @@ priv fn collect_seed_pass2_checkout(
             for off in span.0..span.1 {
                 let rel = paths[base + off]
                 let .Some(raw) = read_index_bytes(fp, p.root, rel) else { continue }
-                let items = scan_seed_file_pass2(rel, raw, imp_targets, caller_qs)
+                let items = scan_seed_file_pass2(rel, raw, imp_targets, caller_qs, all_paths, barrel_exports, exported_names)
                 part.append_move(move items)
             }
             move part
@@ -381,6 +398,7 @@ priv fn collect_seed_hits_revision(
     paths: [str],
     syms: [PackSymQuery],
     routes: [PackRouteQuery],
+    mut reexports: Vec<JsReexport>,
 ) -> Vec<SeedPass1Hit> needs { std.sys.Fs, std.tasks.Tasks } {
     let workers = std.num.max(std.tasks.Tasks.width(), 1u64) * 3
     let hits: Vec<SeedPass1Hit> = []
@@ -394,14 +412,19 @@ priv fn collect_seed_hits_revision(
             texts.push((rel.clone(), move data))
         }
         let rounds = std.tasks.par_map(make_chunks(texts.len(), workers)) { span =>
-            let part: Vec<SeedPass1Hit> = []
+            let part_hits: Vec<SeedPass1Hit> = []
+            let part_reexp: Vec<JsReexport> = []
             for idx in span.0..span.1 {
                 let raw: [u8] = texts[idx].1
-                if scan_seed_file_pass1(texts[idx].0, raw, syms, routes) is .Some(h) { part.push(move h) }
+                if !syms.is_empty() { maybe_parse_js_reexports(texts[idx].0, raw, mut part_reexp) }
+                if scan_seed_file_pass1(texts[idx].0, raw, syms, routes) is .Some(h) { part_hits.push(move h) }
             }
-            move part
+            (move part_hits, move part_reexp)
         }
-        for part in move rounds { hits.append_move(move part) }
+        for pair in move rounds {
+            hits.append_move(move pair.0)
+            reexports.append_move(move pair.1)
+        }
         base += n
     }
     move hits
@@ -413,6 +436,9 @@ priv fn collect_seed_pass2_revision(
     paths: [str],
     imp_targets: [ImporterTarget],
     caller_qs: [HandlerCallerQuery],
+    all_paths: Set<str>,
+    barrel_exports: Map<str, Vec<(str, str)>>,
+    exported_names: [str],
     mut boosts: Map<str, f64>,
     mut focus: Map<str, u64>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -430,7 +456,7 @@ priv fn collect_seed_pass2_revision(
             let part: Vec<(str, f64, u64)> = []
             for idx in span.0..span.1 {
                 let raw: [u8] = texts[idx].1
-                let items = scan_seed_file_pass2(texts[idx].0, raw, imp_targets, caller_qs)
+                let items = scan_seed_file_pass2(texts[idx].0, raw, imp_targets, caller_qs, all_paths, barrel_exports, exported_names)
                 part.append_move(move items)
             }
             move part
@@ -457,18 +483,38 @@ priv fn seed_pack_index_stream(
 
     let paths: Vec<str> = []
     let hits: Vec<SeedPass1Hit> = []
+    let reexports: Vec<JsReexport> = []
     if q.rev == "" {
         let listed = checkout_files(p, glob, Walk { stat: false, ignore: true, nested: false, skip_heavy: true })?
         paths = [f.path.clone() for f in listed if is_index_source(f.path)]
-        hits = collect_seed_hits_checkout(p, paths, sym_qs, route_qs)
+        hits = collect_seed_hits_checkout(p, paths, sym_qs, route_qs, mut reexports)
     } else {
         let r = repository(p)?
         defer bgit.close(move r)
         let oid = r.resolve(q.rev)?
         let (root, raw_files) = revision_files(p, mut r, oid, glob)?
         paths = [f.clone() for f in raw_files if is_index_source(f)]
-        hits = collect_seed_hits_revision(mut r, root, paths, sym_qs, route_qs)
+        hits = collect_seed_hits_revision(mut r, root, paths, sym_qs, route_qs, mut reexports)
     }
+
+    let all_paths: Set<str> = Set.new()
+    for path in paths { let _ = all_paths.insert(path.clone()) }
+    if q.rev == "" && (!q.paths.is_empty() || !q.globs.is_empty()) && !sym_qs.is_empty() {
+        collect_scoped_js_reexports(p, paths, mut all_paths, mut reexports)
+    }
+    let barrel_exports: Map<str, Vec<(str, str)>> = Map.new()
+    if !reexports.is_empty() && !sym_qs.is_empty() {
+        for sq in sym_qs {
+            let expanded = expand_js_reexports(reexports, all_paths, sq.clean, sq.sym_last, sq.whole)
+            for bk in expanded.keys_view() {
+                add_boost(mut boosts, mut focus, bk, 35.0, 1)
+                if expanded.get_view_str(bk) is .Some(entries) {
+                    for ent in entries { add_barrel_export(mut barrel_exports, bk, ent.0, ent.1) }
+                }
+            }
+        }
+    }
+    let exported_names = collect_barrel_exported_names(barrel_exports)
 
     let imp_weights: Map<str, f64> = Map.new()
     let caller_qs: Vec<HandlerCallerQuery> = []
@@ -525,15 +571,15 @@ priv fn seed_pack_index_stream(
         let (stem, idx_dir) = import_prefilter(k)
         imp_targets.push(ImporterTarget { seed_path: k.clone(), lang_family: import_lang_family(k), names: import_names_for_path(k), stem, idx_dir, weight: w })
     }
-    if imp_targets.is_empty() && caller_qs.is_empty() { return }
+    if imp_targets.is_empty() && caller_qs.is_empty() && barrel_exports.is_empty() { return }
 
     if q.rev == "" {
-        collect_seed_pass2_checkout(p, paths, imp_targets, caller_qs, mut boosts, mut focus)
+        collect_seed_pass2_checkout(p, paths, imp_targets, caller_qs, all_paths, barrel_exports, exported_names, mut boosts, mut focus)
     } else {
         let r = repository(p)?
         defer bgit.close(move r)
         let oid = r.resolve(q.rev)?
         let (root, _) = revision_files(p, mut r, oid, glob)?
-        collect_seed_pass2_revision(mut r, root, paths, imp_targets, caller_qs, mut boosts, mut focus)
+        collect_seed_pass2_revision(mut r, root, paths, imp_targets, caller_qs, all_paths, barrel_exports, exported_names, mut boosts, mut focus)
     }
 }
