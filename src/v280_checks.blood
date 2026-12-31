@@ -1323,8 +1323,8 @@ priv fn snap_charge_paths_eq(snap: bsafe.index.CodeSnapshot, want: [str]) -> boo
     true
 }
 
-/// Upgrade regression: stale `bcode-idx-v1`..`v7` snapshots must be ignored
-/// and rebuilt into `bcode-idx-v8` by both CLI `bcode callers` and native MCP `code_callers`.
+/// Upgrade regression: stale `bcode-idx-v1`..`v8` snapshots must be ignored
+/// and rebuilt into `bcode-idx-v9` by both CLI `bcode callers` and native MCP `code_callers`.
 fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -1346,6 +1346,7 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         ("j.ts", "export function runAssert(charge?: () => void) { return (charge as any)() }\n"),
         ("k.ts", "import { charge as bill } from \"./api\"\nexport function runAlias() { return bill(1) }\n"),
         ("l.ts", "import { charge as bill } from \"./api\"\nexport function shadowed(bill: (x: number) => number) { return bill(1) }\n"),
+        ("m.ts", "import { charge as bill } from \"./api\"\nexport function defaults(bill: () => number, val = bill()) { return val }\nexport function viaClosure() {\n  const fn = () => bill()\n  var bill = () => 10\n  return fn()\n}\n"),
     ]
     bsafe.fixture.write_fixture_tree(root, files)?
 
@@ -1369,7 +1370,8 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     let stale_v5_dir = "$xdg/bcode-idx-v5/repo-$wt_hash"
     let stale_v6_dir = "$xdg/bcode-idx-v6/repo-$wt_hash"
     let stale_v7_dir = "$xdg/bcode-idx-v7/repo-$wt_hash"
-    let fresh_v8_dir = "$xdg/bcode-idx-v8/repo-$wt_hash"
+    let stale_v8_dir = "$xdg/bcode-idx-v8/repo-$wt_hash"
+    let fresh_v9_dir = "$xdg/bcode-idx-v9/repo-$wt_hash"
     if (try bsafe.index.write_snapshot(stale_v1_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v2_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v3_dir, stale_snap)).is_err() { return false }
@@ -1377,16 +1379,17 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     if (try bsafe.index.write_snapshot(stale_v5_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v6_dir, stale_snap)).is_err() { return false }
     if (try bsafe.index.write_snapshot(stale_v7_dir, stale_snap)).is_err() { return false }
-    if (try bsafe.index.read_snapshot(fresh_v8_dir)).is_ok() { return false }
+    if (try bsafe.index.write_snapshot(stale_v8_dir, stale_snap)).is_err() { return false }
+    if (try bsafe.index.read_snapshot(fresh_v9_dir)).is_ok() { return false }
 
     let want = ["b.js", "c.py", "d.vue", "e.js", "f.ts", "h.ts", "i.sql", "j.ts", "k.ts"]
     let bytes = std.sync.Atomic.new(0u64)
     provide { XdgCacheEnv(xdg) } {
-        if default_index_cache() != "$xdg/bcode-idx-v8" { return false }
+        if default_index_cache() != "$xdg/bcode-idx-v9" { return false }
         let p = policy(root, "")?
-        if cache_index_dir(p) != fresh_v8_dir { return false }
+        if cache_index_dir(p) != fresh_v9_dir { return false }
 
-        // 1. Cold CLI `bcode callers charge` with stale v1..v7 snapshots on disk must ignore all seven and build v8.
+        // 1. Cold CLI `bcode callers charge` with stale v1..v8 snapshots on disk must ignore all eight and build v9.
         let cli_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
@@ -1396,13 +1399,13 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             std.json.Value.parse_bytes(out) ?? return false
         }
         if !caller_paths_eq(cli_v, want) { return false }
-        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v8_dir)) else { return false }
+        let .Ok(rebuilt_cli) = (try bsafe.index.read_snapshot(fresh_v9_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_cli, want) { return false }
 
-        // 2. Remove v8 snapshot so ONLY stale v1..v7 remain; cold native MCP `code_callers` must also ignore them & rebuild v8.
-        std.sys.Fs.remove("$fresh_v8_dir/snapshot.bidx")?
-        if (try bsafe.index.read_snapshot(fresh_v8_dir)).is_ok() { return false }
-        if (try bsafe.index.read_snapshot(stale_v7_dir)).is_err() { return false }
+        // 2. Remove v9 snapshot so ONLY stale v1..v8 remain; cold native MCP `code_callers` must also ignore them & rebuild v9.
+        std.sys.Fs.remove("$fresh_v9_dir/snapshot.bidx")?
+        if (try bsafe.index.read_snapshot(fresh_v9_dir)).is_ok() { return false }
+        if (try bsafe.index.read_snapshot(stale_v8_dir)).is_err() { return false }
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"charge","context_lines":0}}}"#
         let mcp_v = provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
@@ -1414,10 +1417,10 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
             tool_json(out.trim())
         }
         if !caller_paths_eq(mcp_v, want) { return false }
-        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v8_dir)) else { return false }
+        let .Ok(rebuilt_mcp) = (try bsafe.index.read_snapshot(fresh_v9_dir)) else { return false }
         if !snap_charge_paths_eq(rebuilt_mcp, want) { return false }
 
-        // 3. Warm follow-up via CLI and MCP hits rebuilt v8 snapshot and keeps exact 9 callers.
+        // 3. Warm follow-up via CLI and MCP hits rebuilt v9 snapshot and keeps exact 9 callers.
         let warm_cli = json_of(p, ["callers", "charge", "-C", "0", "--json"])?
         let warm_mcp = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"charge","context_lines":0}"#))
         caller_paths_eq(warm_cli, want) && caller_paths_eq(warm_mcp, want)
@@ -2581,7 +2584,123 @@ fn v0701_stress10_regressions_check(base: str) -> bool
     let p_bl = Policy { root: bl_dir.clone() }
     let m_main = tool_json(rpc_tool(p_bl, "code_check", r#"{"paths":["main.blood"]}"#))
     let m_hc = tool_json(rpc_tool(p_bl, "code_check", r#"{"paths":["src/health_check.blood"]}"#))
-    count_of(m_main, "total") == 0 && count_of(m_hc, "total") == 1 && std.json.encode(m_hc).contains("blood/host-boundary")
+    count_of(m_main, "total") == 0 && count_of(m_hc, "total") == 1 && std.json.encode(m_hc).contains("blood/host-boundary") &&
+        v0701_stress11_regressions_check("$base/s11")?
+}
+
+/// Cold Stress #11 regressions (Torture #73):
+/// 1. Per-call-site TS/JS alias shadowing on the same line (`real` vs `local`), left-to-right
+///    parameter default scope (`defaults`), and hoisted `var`/closure scope (`viaClosure.fn`),
+///    verified across CLI `callers`, CLI `pack --symbol pulse`, live stdio MCP `code_callers` & `code_pack`.
+/// 2. MCP `initialize` requires every entry value inside `capabilities.experimental` to be a JSON object.
+fn v0701_stress11_regressions_check(base: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
+    fails { bgit.GitError, std.sys.IoError }
+{
+    let bytes = std.sync.Atomic.new(0u64)
+    let ts_dir = "$base/alias_stress11"
+    std.sys.Fs.make_dir_all(ts_dir)?
+    let use_src = "import { pulse as tick } from './lib';\nfunction real(){ return tick() } function local(tick: Function){ return tick() }\nfunction defaults(tick: () => number, val = tick()){ return val }\nfunction viaClosure(){\n const fn = () => tick();\n var tick = () => 10;\n return fn();\n}\n"
+    let shadow_only_src = "import { pulse as tick } from './other';\nfunction local(tick: Function){ return tick() }\nfunction defaults(tick: () => number, val = tick()){ return val }\nfunction viaClosure(){\n const fn = () => tick();\n var tick = () => 10;\n return fn();\n}\n"
+    let extra_src = "import { pulse as tick } from './lib';\nexport const a = () => tick(); export const b = (tick: () => number) => tick();\nexport function outerOk() {\n  const inner = () => { var tick = () => 99; return tick(); };\n  return tick() + inner();\n}\nexport function destructDefault([tick, val = tick()]: [() => number, number?]) { return val }\nexport class Svc { ok(){ return tick() } bad(tick: () => number){ return tick() } }\n"
+    bsafe.fixture.write_fixture_tree(ts_dir, [
+        ("lib.ts", "export function pulse(){ return 1 }\n"),
+        ("other.ts", "export function nope(){ return 0 }\n"),
+        ("use.ts", move use_src),
+        ("shadow_only.ts", move shadow_only_src),
+        ("extra.ts", move extra_src),
+    ])?
+
+    // 1. CLI `bcode callers pulse use.ts --json` must include ONLY `real` (line 2).
+    let p_ts = Policy { root: ts_dir.clone(), index_cache: "$base/idx_s11" }
+    let cal_use = json_of(p_ts, ["callers", "pulse", "use.ts", "-C", "0", "--json"])?
+    let cal_use_enc = std.json.encode(cal_use)
+    if count_of(cal_use, "total") != 1 ||
+        !cal_use_enc.contains("\"caller\":\"real\"") ||
+        !cal_use_enc.contains("\"line\":2") ||
+        cal_use_enc.contains("\"caller\":\"local\"") ||
+        cal_use_enc.contains("\"caller\":\"defaults\"") ||
+        cal_use_enc.contains("viaClosure")
+    {
+        return false
+    }
+
+    // 2. CLI `bcode callers pulse shadow_only.ts --json` must return 0 callers.
+    let cal_shadow = json_of(p_ts, ["callers", "pulse", "shadow_only.ts", "-C", "0", "--json"])?
+    if count_of(cal_shadow, "total") != 0 { return false }
+
+    // 3. CLI `bcode callers pulse extra.ts --json` verifies same-line arrows/methods, nested inner-fn var non-leak, destructured default param.
+    let cal_extra = json_of(p_ts, ["callers", "pulse", "extra.ts", "-C", "0", "--json"])?
+    let cal_extra_enc = std.json.encode(cal_extra)
+    if count_of(cal_extra, "total") != 3 ||
+        !cal_extra_enc.contains("\"caller\":\"a\"") ||
+        !cal_extra_enc.contains("\"caller\":\"outerOk\"") ||
+        !cal_extra_enc.contains("\"caller\":\"Svc.ok\"") ||
+        cal_extra_enc.contains("\"caller\":\"b\"") ||
+        cal_extra_enc.contains("\"caller\":\"outerOk.inner\"") ||
+        cal_extra_enc.contains("destructDefault") ||
+        cal_extra_enc.contains("\"caller\":\"Svc.bad\"")
+    {
+        return false
+    }
+
+    // 4. CLI `bcode pack --symbol pulse --json`: includes `lib.ts` & `use.ts` (real caller at line 2), excludes `shadow_only.ts`.
+    let pk_cli = json_of(p_ts, ["pack", "--symbol", "pulse", "--max-tokens", "4000", "--json"])?
+    let pk_cli_content = field(pk_cli, "content")
+    if count_of(pk_cli, "total") != 3 ||
+        !pk_cli_content.contains("lib.ts:1..1") ||
+        !pk_cli_content.contains("use.ts:2..2") ||
+        pk_cli_content.contains("shadow_only.ts")
+    {
+        return false
+    }
+
+    // 5. Live stdio MCP: `capabilities.experimental` entry-value validation + `code_callers` + `code_pack`.
+    let mcp_lines = std.text.join([
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"demo":1}}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"demo":"x"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"demo":null}}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"demo":[]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"ok":{},"bad":true}}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{}}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"audit","version":"1"},"capabilities":{"experimental":{"demo":{}}}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"code_callers","arguments":{"symbol":"pulse","path":"use.ts","context_lines":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"code_pack","arguments":{"symbol":"pulse","max_tokens":4000}}}"#,
+    ], "\n")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("$mcp_lines\n")
+        let code = run_counted(["mcp", "--repo", ts_dir.clone()], bytes)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if code != 0 { return false }
+        let replies: Vec<str> = [ln.clone() for ln in out.lines() if !ln.trim().is_empty()]
+        if replies.len() != 9 { return false }
+        for idx in 0..5u64 {
+            if !replies[idx].contains("\"code\":-32602") { return false }
+        }
+        for idx in 5..7u64 {
+            if !replies[idx].contains("\"protocolVersion\":\"2025-06-18\"") || replies[idx].contains("\"error\":") {
+                return false
+            }
+        }
+        let r_cal = tool_json(replies[7])
+        let r_cal_enc = std.json.encode(r_cal)
+        if count_of(r_cal, "total") != 1 ||
+            !r_cal_enc.contains("\"caller\":\"real\"") ||
+            r_cal_enc.contains("\"caller\":\"local\"") ||
+            r_cal_enc.contains("\"caller\":\"defaults\"") ||
+            r_cal_enc.contains("viaClosure")
+        {
+            return false
+        }
+        let r_pk = tool_json(replies[8])
+        let r_pk_content = field(r_pk, "content")
+        count_of(r_pk, "total") == 3 &&
+            r_pk_content.contains("lib.ts:1..1") &&
+            r_pk_content.contains("use.ts:2..2") &&
+            !r_pk_content.contains("shadow_only.ts")
+    }
 }
 
 /// All v2.8.0 torture checks (#62-#73), each in its own isolated folder.
@@ -2917,6 +3036,14 @@ test "v0701 Stress #10: multiline Blood host-boundary, root main/health_check ex
         let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s10-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         assert v0701_stress10_regressions_check(canonical(dir.path())?)?
+    }
+}
+
+test "v0701 Stress #11: per-call-site TS/JS alias shadowing, default-param/hoisted-var scopes and MCP experimental capability objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-v0701-s11-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_stress11_regressions_check(canonical(dir.path())?)?
     }
 }
 

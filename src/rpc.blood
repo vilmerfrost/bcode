@@ -444,7 +444,15 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
         }
         for cap_key in ["sampling", "elicitation", "experimental"] {
             if cap.get_view(cap_key) is .Some(cv) {
-                if !(cv is .Object { .. }) {
+                if cv is .Object { values, .. } {
+                    if cap_key == "experimental" {
+                        for i in 0..values.len() {
+                            if !(values.get(i) is .Object { .. }) {
+                                return rpc_error(id, -32602, "invalid params: capabilities.experimental entries must be objects")
+                            }
+                        }
+                    }
+                } else {
                     return rpc_error(id, -32602, "invalid params: capabilities.$cap_key must be an object")
                 }
             }
