@@ -535,24 +535,93 @@ priv fn strip_blood_comments_and_strings(data: str) -> str {
     bcode.util.text(out)
 }
 
-priv fn line_provides_host(line: str) -> bool {
-    let b: [u8] = line
+priv fn is_blood_host_exempt_path(path: str) -> bool {
+    let base = bcode.util.base(path)
+    if base == "main.blood" { return true }
+    if path.starts_with("tests/") || path.contains("/tests/") { return true }
+    if base.ends_with("_test.blood") || base.ends_with("_tests.blood") || base.starts_with("test_") { return true }
+    if base.starts_with("torture") { return true }
+    if base.starts_with("v") && base.ends_with("_checks.blood") && base.len() > 14 && bcode.util.is_digit(std.text.byte(base, 1)) {
+        return true
+    }
+    false
+}
+
+priv fn skip_stripped_ws(b: [u8], at: u64) -> u64 {
+    let i = at
     let n = b.len()
-    let pos: u64 = 0
-    while pos + 7 <= n {
-        let hit = std.bytes.find(b, pos, n, "provide")
-        if hit >= n { return false }
-        let before_ok = hit == 0 || !bcode.util.is_word(b[hit - 1])
-        let after = hit + 7
-        let after_ok = after >= n || !bcode.util.is_word(b[after])
-        if before_ok && after_ok {
-            let k = after
-            while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
-            if k < n && b[k] == '{' {
-                let close = std.bytes.find_byte(b, k + 1, n, '}')
-                if std.bytes.find(b, k + 1, close, "std.sys.Host") < close { return true }
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+    i
+}
+
+/// Match `test "..." {` or `test r#"..."# {` on comment/string-stripped Blood source,
+/// returning the byte index of the opening `{` if matched.
+priv fn match_test_block_open(b: [u8], after_test: u64) -> Option<u64> {
+    let n = b.len()
+    let k = skip_stripped_ws(b, after_test)
+    if k >= n { return .None }
+    if b[k] == '"' {
+        let j = k + 1
+        while j < n && b[j] != '"' {
+            if b[j] == '$' && j + 1 < n && b[j + 1] == '{' {
+                let braces: u64 = 1
+                j += 2
+                while j < n && braces > 0 {
+                    if b[j] == '{' { braces += 1 }
+                    else if b[j] == '}' { braces -= 1 }
+                    j += 1
+                }
+                continue
             }
+            j += 1
         }
+        if j >= n { return .None }
+        k = j + 1
+    } else if b[k] == 'r' {
+        let p = k + 1
+        while p < n && b[p] == '#' { p += 1 }
+        if p >= n || b[p] != '"' { return .None }
+        let marks = p - k - 1
+        let j = p + 1
+        let closed = false
+        while j < n {
+            if b[j] == '"' {
+                let same: u64 = 0
+                while same < marks && j + 1 + same < n && b[j + 1 + same] == '#' { same += 1 }
+                if same == marks { k = j + 1 + marks; closed = true; break }
+            }
+            j += 1
+        }
+        if !closed { return .None }
+    } else {
+        return .None
+    }
+    let brace = skip_stripped_ws(b, k)
+    if brace < n && b[brace] == '{' { .Some(brace) } else { .None }
+}
+
+/// True when `provide` (at `after_provide`) is followed by a `{ ... }` capability list
+/// (single-line or multiline) containing `std.sys.Host` as a whole path token.
+priv fn provide_block_has_host(b: [u8], after_provide: u64) -> bool {
+    let n = b.len()
+    let open = skip_stripped_ws(b, after_provide)
+    if open >= n || b[open] != '{' { return false }
+    let j = open + 1
+    let depth: u64 = 1
+    while j < n && depth > 0 {
+        if b[j] == '{' { depth += 1 }
+        else if b[j] == '}' { depth -= 1 }
+        j += 1
+    }
+    let close = if depth == 0 { j - 1 } else { n }
+    let pos = open + 1
+    while pos + 12 <= close {
+        let hit = std.bytes.find(b, pos, close, "std.sys.Host")
+        if hit >= close { return false }
+        let before_ok = hit == open + 1 || (!bcode.util.is_word(b[hit - 1]) && b[hit - 1] != '.')
+        let after = hit + 12
+        let after_ok = after >= close || !bcode.util.is_word(b[after])
+        if before_ok && after_ok { return true }
         pos = after
     }
     false
@@ -567,41 +636,48 @@ priv fn check_blood_file(path: str, data: str, scope: str, mut out: Vec<CheckFin
                 message: "function ${s.name} is ${s.end - s.start + 1} lines (limit 450)" })
         }
     }
-    let is_entry = path == "src/main.blood" || path.ends_with("/main.blood") || path.contains("_test") || path.contains("_check")
-    if !is_entry {
-        let stripped = strip_blood_comments_and_strings(data)
-        let n: u64 = 0
-        let depth: u64 = 0
-        let in_test = false
-        let test_opened = false
-        for line in std.text.lines_views(stripped) {
-            n += 1
-            let tr = std.text.trim_view(line)
-            if depth == 0 && !in_test && tr.starts_with("test \"") {
-                in_test = true
-                test_opened = false
+    if is_blood_host_exempt_path(path) { return }
+    let stripped = strip_blood_comments_and_strings(data)
+    let b: [u8] = stripped
+    let n = b.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let depth: u64 = 0
+    let in_test = false
+    while i < n {
+        let c = b[i]
+        if c == '\n' { line += 1; i += 1; continue }
+        if c == '{' { depth += 1; i += 1; continue }
+        if c == '}' {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 && in_test { in_test = false }
             }
-            if !in_test && line_provides_host(tr) {
-                out.push(CheckFinding { file: path.clone(), line: n, severity: "warning", scope: scope.clone(), rule: "blood/host-boundary",
-                    message: "provide { std.sys.Host } should stay in main.blood or test blocks" })
-            }
-            for idx in 0..line.len() {
-                let c = line.byte(idx)
-                if c == '{' {
-                    depth += 1
-                    if in_test { test_opened = true }
-                } else if c == '}' && depth > 0 {
-                    depth -= 1
-                    if in_test && test_opened && depth == 0 {
-                        in_test = false
-                        test_opened = false
-                    }
+            i += 1
+            continue
+        }
+        if bcode.util.is_word(c) {
+            let start = i
+            while i < n && bcode.util.is_word(b[i]) { i += 1 }
+            let after_dot_or_raw = start > 0 && (b[start - 1] == '.' || b[start - 1] == '#')
+            if !after_dot_or_raw && depth == 0 && !in_test && i - start == 4 && bcode.util.at(b, start, "test") {
+                if match_test_block_open(b, i) is .Some(open_brace) {
+                    line += std.bytes.count_byte(b[i..open_brace + 1], '\n')
+                    depth = 1
+                    in_test = true
+                    i = open_brace + 1
+                    continue
                 }
             }
-            if in_test && !test_opened && !tr.is_empty() && !tr.starts_with("test \"") {
-                in_test = false
+            if !after_dot_or_raw && !in_test && i - start == 7 && bcode.util.at(b, start, "provide") {
+                if provide_block_has_host(b, i) {
+                    out.push(CheckFinding { file: path.clone(), line, severity: "warning", scope: scope.clone(), rule: "blood/host-boundary",
+                        message: "provide { std.sys.Host } should stay in main.blood or test blocks" })
+                }
             }
+            continue
         }
+        i += 1
     }
 }
 
@@ -901,4 +977,33 @@ test "blood/host-boundary ignores comments and strings while flagging real libra
     let bad_findings: Vec<CheckFinding> = []
     check_blood_file("src/lib.blood", bad_src, "dirty", mut bad_findings)
     assert bad_findings.len() == 1 && bad_findings[0].rule == "blood/host-boundary" && bad_findings[0].line == 6
+
+    // Multiline provide block across lines.
+    let multi_src = "namespace demo\npub fn leak_multi() {\n    provide {\n        std.tasks.PoolTasks,\n        std.sys.Host,\n    } {\n        let _ = 1\n    }\n}\n"
+    let multi_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", multi_src, "dirty", mut multi_findings)
+    assert multi_findings.len() == 1 && multi_findings[0].rule == "blood/host-boundary" && multi_findings[0].line == 3
+
+    // Same-line test block followed immediately by leaking library function.
+    let same_line_src = "namespace demo\ntest \"ok\" {} pub fn leak() { provide { std.sys.Host } {} }\n"
+    let same_line_findings: Vec<CheckFinding> = []
+    check_blood_file("src/lib.blood", same_line_src, "dirty", mut same_line_findings)
+    assert same_line_findings.len() == 1 && same_line_findings[0].rule == "blood/host-boundary" && same_line_findings[0].line == 2
+
+    // Narrow filename exemptions: `src/health_check.blood` MUST be checked, root `main.blood` MUST be exempt.
+    let hc_findings: Vec<CheckFinding> = []
+    check_blood_file("src/health_check.blood", bad_src, "dirty", mut hc_findings)
+    assert hc_findings.len() == 1 && hc_findings[0].rule == "blood/host-boundary"
+
+    let root_main_src = "namespace demo\npub fn main() {\n    provide {\n        std.sys.Host\n    } {\n        let _ = 1\n    }\n}\n"
+    let root_main_findings: Vec<CheckFinding> = []
+    check_blood_file("main.blood", root_main_src, "dirty", mut root_main_findings)
+    assert root_main_findings.is_empty()
+
+    for exempt in ["main.blood", "src/main.blood", "tests/a.blood", "pkg/tests/b.blood", "src/a_test.blood", "src/a_tests.blood", "src/test_a.blood", "src/torture.blood", "src/v280_checks.blood"] {
+        assert is_blood_host_exempt_path(exempt)
+    }
+    for checked in ["src/health_check.blood", "src/check.blood", "src/checks.blood", "src/lib.blood", "src/validate_checks.blood"] {
+        assert !is_blood_host_exempt_path(checked)
+    }
 }

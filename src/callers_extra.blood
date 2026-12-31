@@ -1555,12 +1555,527 @@ priv fn parse_js_import_aliases(src: [u8], is_jsx: bool, mut aliases: Map<str, s
     }
 }
 
-priv fn apply_js_import_aliases(aliases: Map<str, str>, mut out_calls: Vec<bsafe.index.CallEdge>) {
+priv struct JsAliasScope {
+    end_tok: u64
+    is_fn: bool
+    names: Vec<str>
+}
+
+priv fn alias_scope_add(mut names: Vec<str>, move nm: str) {
+    if !names.contains(nm) { names.push(move nm) }
+}
+
+priv fn alias_scope_bind_fn(mut scopes: Vec<JsAliasScope>, move nm: str) {
+    let idx = scopes.len()
+    while idx > 0 {
+        idx -= 1
+        if scopes[idx].is_fn {
+            alias_scope_add(mut scopes[idx].names, move nm)
+            return
+        }
+    }
+    if !scopes.is_empty() {
+        let last = scopes.len() - 1
+        alias_scope_add(mut scopes[last].names, move nm)
+    }
+}
+
+priv fn alias_scope_bind_cur(mut scopes: Vec<JsAliasScope>, move nm: str) {
+    if !scopes.is_empty() {
+        let last = scopes.len() - 1
+        alias_scope_add(mut scopes[last].names, move nm)
+    }
+}
+
+priv fn is_alias_shadowed(scopes: Vec<JsAliasScope>, nm: str) -> bool {
+    for sc in scopes {
+        if sc.names.contains(nm) { return true }
+    }
+    false
+}
+
+priv fn schedule_alias_scope(mut pending: Map<u64, Vec<JsAliasScope>>, start_tok: u64, move scope: JsAliasScope) {
+    if pending.get_view(start_tok) is .Some(_) {
+        let cur = pending.remove(start_tok) ?? []
+        cur.push(move scope)
+        pending.insert(start_tok, move cur)
+    } else {
+        pending.insert(start_tok, [move scope])
+    }
+}
+
+priv fn skip_js_to_comma_or_end(t: [bcode.code.Tok], from: u64, limit: u64) -> u64 {
+    let p = from
+    while p < limit {
+        if t[p].is_op(',') { return p }
+        if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') {
+            let next = bcode.js.after_mate(t, p)
+            p = if next <= p { p + 1 } else { std.num.min(next, limit) }
+            continue
+        }
+        p += 1
+    }
+    limit
+}
+
+/// Parse a JS/TS binding pattern (`x`, `...x`, `[a, b = def]`, `{ a, b: local, [k]: local }`),
+/// marking bound identifier tokens in `skip_ref` and collecting any names present in `aliases`.
+priv fn parse_js_binding_pattern(
+    src: [u8],
+    t: [bcode.code.Tok],
+    at: u64,
+    limit: u64,
+    aliases: Map<str, str>,
+    mut skip_ref: Vec<bool>,
+    mut bound: Vec<str>,
+) -> u64 {
+    let p = at
+    if p < limit && t[p].op_is(src, "...") { p += 1 }
+    if p >= limit { return limit }
+    if t[p].kind == bcode.code.NAME && t[p].c == 0 {
+        skip_ref[p] = true
+        let nm = t[p].text(src)
+        if aliases.get_view_str(nm).is_some() { alias_scope_add(mut bound, move nm) }
+        return p + 1
+    }
+    if t[p].is_op('[') && t[p].mate != bcode.code.NONE {
+        let close = std.num.min(t[p].mate.to_u64(), limit)
+        let k = p + 1
+        while k < close {
+            if t[k].is_op(',') { k += 1; continue }
+            let next = parse_js_binding_pattern(src, t, k, close, aliases, mut skip_ref, mut bound)
+            k = if next > k { next } else { k + 1 }
+            if k < close && t[k].is_op('=') { k = skip_js_to_comma_or_end(t, k + 1, close) }
+            if k < close && t[k].is_op(',') { k += 1 }
+        }
+        return std.num.min(close + 1, limit)
+    }
+    if t[p].is_op('{') && t[p].mate != bcode.code.NONE {
+        let close = std.num.min(t[p].mate.to_u64(), limit)
+        let k = p + 1
+        while k < close {
+            if t[k].is_op(',') { k += 1; continue }
+            if t[k].op_is(src, "...") {
+                let next = parse_js_binding_pattern(src, t, k, close, aliases, mut skip_ref, mut bound)
+                k = if next > k { next } else { k + 1 }
+            } else if t[k].is_op('[') && t[k].mate != bcode.code.NONE {
+                k = std.num.min(t[k].mate.to_u64() + 1, close)
+                if k < close && t[k].is_op(':') {
+                    let next = parse_js_binding_pattern(src, t, k + 1, close, aliases, mut skip_ref, mut bound)
+                    k = if next > k + 1 { next } else { k + 1 }
+                }
+            } else if t[k].kind == bcode.code.NAME || t[k].kind == bcode.code.STR || t[k].kind == bcode.code.NUM {
+                if k + 1 < close && t[k + 1].is_op(':') {
+                    skip_ref[k] = true
+                    let next = parse_js_binding_pattern(src, t, k + 2, close, aliases, mut skip_ref, mut bound)
+                    k = if next > k + 2 { next } else { k + 2 }
+                } else {
+                    let next = parse_js_binding_pattern(src, t, k, close, aliases, mut skip_ref, mut bound)
+                    k = if next > k { next } else { k + 1 }
+                }
+            } else {
+                k += 1
+            }
+            if k < close && t[k].is_op('=') { k = skip_js_to_comma_or_end(t, k + 1, close) }
+            if k < close && t[k].is_op(',') { k += 1 }
+        }
+        return std.num.min(close + 1, limit)
+    }
+    p
+}
+
+/// Collect parameter bindings from a `(...)` parameter list `[from..to)`, handling TS decorators,
+/// parameter property modifiers, `this` annotations, `?`, `: Type`, and `= default` initializers.
+priv fn collect_js_param_bindings(
+    src: [u8],
+    t: [bcode.code.Tok],
+    from: u64,
+    to: u64,
+    aliases: Map<str, str>,
+    mut skip_ref: Vec<bool>,
+    mut bound: Vec<str>,
+) {
+    let p = from
+    while p < to {
+        if t[p].is_op(',') { p += 1; continue }
+        while p < to && t[p].is_op('@') {
+            p += 1
+            while p < to && (t[p].kind == bcode.code.NAME || t[p].is_op('.')) { p += 1 }
+            if p < to && t[p].is_op('(') { p = std.num.min(bcode.js.after_mate(t, p), to) }
+        }
+        while p + 1 < to && t[p].kind == bcode.code.NAME && t[p].c == 0 &&
+            (t[p].is(src, "public") || t[p].is(src, "private") || t[p].is(src, "protected") ||
+             t[p].is(src, "readonly") || t[p].is(src, "override"))
+        {
+            let nx = t[p + 1]
+            if nx.is_op(',') || nx.is_op(':') || nx.is_op('=') || nx.is_op('?') { break }
+            p += 1
+        }
+        if p >= to { break }
+        if t[p].is(src, "this") && p + 1 < to && t[p + 1].is_op(':') {
+            p = skip_js_to_comma_or_end(t, p + 2, to)
+            if p < to && t[p].is_op(',') { p += 1 }
+            continue
+        }
+        let next = parse_js_binding_pattern(src, t, p, to, aliases, mut skip_ref, mut bound)
+        p = if next > p { next } else { p + 1 }
+        p = skip_js_to_comma_or_end(t, p, to)
+        if p < to && t[p].is_op(',') { p += 1 }
+    }
+}
+
+/// True when token `i` (`NAME`) is the callee of a direct call (`f(`, `f?.(`, `f!(`, `f<T>(`,
+/// `(f)(`, `(f!)(`, `(f as T)(`, `(f satisfies T)(`).
+priv fn is_js_direct_call_site(src: [u8], t: [bcode.code.Tok], i: u64) -> bool {
+    let n = t.len()
+    let k = bcode.js.past_angles(src, t, i + 1)
+    while k < n && t[k].is_op('!') { k += 1 }
+    if k < n && t[k].is_op('(') { return true }
+    if k + 1 < n && t[k].op_is(src, "?.") && t[k + 1].is_op('(') { return true }
+    // Parenthesized direct call: `(tick)()`, `(tick!)()`, `(tick as any)()`, `(tick satisfies Fn)()`.
+    if i > 0 && t[i - 1].is_op('(') && t[i - 1].mate != bcode.code.NONE {
+        let close = t[i - 1].mate.to_u64()
+        let cur = k
+        while cur < close && (t[cur].is(src, "as") || t[cur].is(src, "satisfies")) {
+            cur = bcode.js.past_type(src, t, cur + 1, false)
+            while cur < close && t[cur].is_op('!') { cur += 1 }
+        }
+        if cur == close {
+            let after = close + 1
+            while after < n && t[after].is_op('!') { after += 1 }
+            if after < n && t[after].is_op('(') { return true }
+            if after + 1 < n && t[after].op_is(src, "?.") && t[after + 1].is_op('(') { return true }
+        }
+    }
+    false
+}
+
+/// True when `name` is a JS control keyword that takes `(...) { ... }` and is NOT a method definition.
+priv fn is_js_control_kw(src: [u8], tok: bcode.code.Tok) -> bool {
+    tok.kind == bcode.code.NAME && tok.c == 0 && (
+        tok.is(src, "if") || tok.is(src, "while") || tok.is(src, "for") ||
+        tok.is(src, "with") || tok.is(src, "switch") || tok.is(src, "catch") ||
+        tok.is(src, "function")
+    )
+}
+
+/// Pre-scan direct statements inside block `{ ... }` (`open..close`) for hoisted `function <alias>` declarations.
+priv fn prescan_block_hoisted_fns(
+    src: [u8],
+    t: [bcode.code.Tok],
+    open: u64,
+    close: u64,
+    aliases: Map<str, str>,
+    mut out_names: Vec<str>,
+) {
+    let j = open + 1
+    while j < close {
+        if t[j].is_op('{') || t[j].is_op('(') || t[j].is_op('[') {
+            let next = bcode.js.after_mate(t, j)
+            j = if next > j { next } else { j + 1 }
+            continue
+        }
+        if t[j].kind == bcode.code.NAME && t[j].c == 0 && t[j].is(src, "function") &&
+            !(j > 0 && (t[j - 1].is_op('.') || t[j - 1].op_is(src, "?."))) &&
+            bcode.js.statement_start(src, t, j)
+        {
+            let k = j + 1
+            if k < close && t[k].is_op('*') { k += 1 }
+            if k < close && t[k].kind == bcode.code.NAME && t[k].c == 0 {
+                let nm = t[k].text(src)
+                if aliases.get_view_str(nm).is_some() { alias_scope_add(mut out_names, move nm) }
+            }
+        }
+        j += 1
+    }
+}
+
+/// Collect `"$alias:$line"` keys for every UNSHADOWED direct call to an imported alias in JS/TS source,
+/// tracking lexical shadowing across `{ ... }` blocks, function/method/arrow parameters (block & expression
+/// bodies), `const`/`let`/`var` declarations (with destructuring & `for` headers), inner `function` decls,
+/// `class` decls, and `catch (e)` bindings.
+priv fn collect_unshadowed_js_alias_lines(
+    src: [u8],
+    is_jsx: bool,
+    line_offset: u64,
+    aliases: Map<str, str>,
+    mut unshadowed: Set<str>,
+) {
+    if aliases.is_empty() { return }
+    let t = bcode.js.lex(src, is_jsx)
+    let n = t.len()
+    if n == 0 { return }
+    let skip_ref: Vec<bool> = Vec.filled(n, false)
+    let handled_decl: Vec<bool> = Vec.filled(n, false)
+    let in_class_brace: Vec<bool> = Vec.filled(n + 1, false)
+    let scopes: Vec<JsAliasScope> = [JsAliasScope { end_tok: n, is_fn: true, names: [] }]
+    let pending: Map<u64, Vec<JsAliasScope>> = Map.new()
+    let brace_stack: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        while scopes.len() > 1 && i > scopes[scopes.len() - 1].end_tok {
+            scopes.truncate(scopes.len() - 1)
+        }
+        while !brace_stack.is_empty() && i > t[brace_stack[brace_stack.len() - 1]].mate.to_u64() {
+            brace_stack.truncate(brace_stack.len() - 1)
+        }
+        // Activate any pending non-brace scopes or brace scopes anchored at `i`.
+        let opened_brace_scope = false
+        if pending.remove(i) is .Some(ps_list) {
+            for ps in move ps_list {
+                if t[i].is_op('{') && t[i].mate != bcode.code.NONE && ps.end_tok == t[i].mate.to_u64() {
+                    prescan_block_hoisted_fns(src, t, i, ps.end_tok, aliases, mut ps.names)
+                    opened_brace_scope = true
+                }
+                scopes.push(move ps)
+            }
+        }
+        if t[i].is_op('{') && t[i].mate != bcode.code.NONE {
+            brace_stack.push(i)
+            if !opened_brace_scope {
+                let close = t[i].mate.to_u64()
+                let hoisted: Vec<str> = []
+                prescan_block_hoisted_fns(src, t, i, close, aliases, mut hoisted)
+                scopes.push(JsAliasScope { end_tok: close, is_fn: false, names: move hoisted })
+            }
+            i += 1
+            continue
+        }
+        let after_dot = i > 0 && (t[i - 1].is_op('.') || t[i - 1].op_is(src, "?."))
+        // 1. Skip `import ... from '...'` specifiers so imported alias names aren't treated as calls.
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "import") {
+            let k = i + 1
+            if k < n && t[k].kind == bcode.code.NAME && t[k].is(src, "type") { k += 1 }
+            if k < n && t[k].kind == bcode.code.NAME && k + 1 < n && t[k + 1].is_op(',') { k += 2 }
+            if k < n && t[k].is_op('{') && t[k].mate != bcode.code.NONE {
+                let close = t[k].mate.to_u64()
+                for m in k..=close { skip_ref[m] = true }
+            }
+        }
+        // 2. `class [Name] ... { ... }`
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "class") {
+            let body = bcode.js.body_brace(src, t, i + 1)
+            if body < n && t[body].mate != bcode.code.NONE { in_class_brace[body] = true }
+            if i + 1 < n && t[i + 1].kind == bcode.code.NAME && t[i + 1].c == 0 &&
+                !t[i + 1].is(src, "extends") && !t[i + 1].is(src, "implements")
+            {
+                skip_ref[i + 1] = true
+                let nm = t[i + 1].text(src)
+                if aliases.get_view_str(nm).is_some() {
+                    if bcode.js.statement_start(src, t, i) {
+                        alias_scope_bind_cur(mut scopes, move nm)
+                    } else if body < n && t[body].mate != bcode.code.NONE {
+                        schedule_alias_scope(mut pending, body, move JsAliasScope { end_tok: t[body].mate.to_u64(), is_fn: false, names: [move nm] })
+                    }
+                }
+            }
+        }
+        // 3. `function [*] [name] [<T>] (params) [: Ret] { ... }`
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "function") {
+            let k = i + 1
+            if k < n && t[k].is_op('*') { k += 1 }
+            let fn_expr_name: str = ""
+            if k < n && t[k].kind == bcode.code.NAME && t[k].c == 0 {
+                skip_ref[k] = true
+                let nm = t[k].text(src)
+                if aliases.get_view_str(nm).is_some() {
+                    if bcode.js.statement_start(src, t, i) {
+                        alias_scope_bind_cur(mut scopes, move nm)
+                    } else {
+                        fn_expr_name = move nm
+                    }
+                }
+                k += 1
+            }
+            k = bcode.js.past_angles(src, t, k)
+            if k < n && t[k].is_op('(') && t[k].mate != bcode.code.NONE {
+                let close_p = t[k].mate.to_u64()
+                let bound: Vec<str> = []
+                if fn_expr_name != "" { bound.push(move fn_expr_name) }
+                collect_js_param_bindings(src, t, k + 1, close_p, aliases, mut skip_ref, mut bound)
+                let body_k = close_p + 1
+                if body_k < n && t[body_k].is_op(':') { body_k = bcode.js.past_type(src, t, body_k + 1, true) }
+                if body_k < n && t[body_k].is_op('{') && t[body_k].mate != bcode.code.NONE {
+                    handled_decl[k] = true
+                    schedule_alias_scope(mut pending, body_k, move JsAliasScope {
+                        end_tok: t[body_k].mate.to_u64(), is_fn: true, names: move bound,
+                    })
+                }
+            }
+        }
+        // 4. `catch (param) { ... }`
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "catch") {
+            if i + 1 < n && t[i + 1].is_op('(') && t[i + 1].mate != bcode.code.NONE {
+                let close_p = t[i + 1].mate.to_u64()
+                let bound: Vec<str> = []
+                collect_js_param_bindings(src, t, i + 2, close_p, aliases, mut skip_ref, mut bound)
+                let body_k = close_p + 1
+                if body_k < n && t[body_k].is_op('{') && t[body_k].mate != bcode.code.NONE {
+                    handled_decl[i + 1] = true
+                    schedule_alias_scope(mut pending, body_k, move JsAliasScope {
+                        end_tok: t[body_k].mate.to_u64(), is_fn: false, names: move bound,
+                    })
+                }
+            }
+        }
+        // 5. `for [await] (const|let|var ...)` (both block `{ ... }` and braceless single-statement bodies)
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && t[i].is(src, "for") {
+            let k = i + 1
+            if k < n && t[k].is(src, "await") { k += 1 }
+            if k < n && t[k].is_op('(') && t[k].mate != bcode.code.NONE {
+                let close_p = t[k].mate.to_u64()
+                if k + 1 < close_p && t[k + 1].kind == bcode.code.NAME && t[k + 1].c == 0 &&
+                    (t[k + 1].is(src, "const") || t[k + 1].is(src, "let") || t[k + 1].is(src, "var"))
+                {
+                    let is_var = t[k + 1].is(src, "var")
+                    handled_decl[k + 1] = true
+                    let bound: Vec<str> = []
+                    let p = k + 2
+                    let semi_pos = close_p
+                    while p < close_p {
+                        let next = parse_js_binding_pattern(src, t, p, close_p, aliases, mut skip_ref, mut bound)
+                        p = if next > p { next } else { p + 1 }
+                        if p < close_p && t[p].is_op('!') { p += 1 }
+                        if p < close_p && t[p].is_op(':') { p = std.num.min(bcode.js.past_type(src, t, p + 1, false), close_p) }
+                        if p < close_p && t[p].is_op('=') {
+                            p += 1
+                            while p < close_p && !t[p].is_op(',') && !t[p].is_op(';') {
+                                if t[p].is_op('(') || t[p].is_op('[') || t[p].is_op('{') { p = std.num.min(bcode.js.after_mate(t, p), close_p) }
+                                else { p += 1 }
+                            }
+                        }
+                        if p < close_p && t[p].is_op(',') { p += 1; continue }
+                        if p < close_p && t[p].is_op(';') { semi_pos = p }
+                        break
+                    }
+                    if is_var {
+                        for nm in move bound { alias_scope_bind_fn(mut scopes, move nm) }
+                    } else if !bound.is_empty() && close_p + 1 < n {
+                        let body_start = close_p + 1
+                        let body_end = if t[body_start].is_op('{') && t[body_start].mate != bcode.code.NONE {
+                            t[body_start].mate.to_u64()
+                        } else {
+                            bcode.js.value_end(src, t, body_start, false)
+                        }
+                        let sc_start = if semi_pos < close_p { semi_pos + 1 } else { body_start }
+                        schedule_alias_scope(mut pending, sc_start, move JsAliasScope {
+                            end_tok: body_end, is_fn: false, names: move bound,
+                        })
+                    }
+                }
+            }
+        }
+        // 6. Normal `const` / `let` / `var` declarations.
+        if !after_dot && !handled_decl[i] && t[i].kind == bcode.code.NAME && t[i].c == 0 &&
+            (t[i].is(src, "const") || t[i].is(src, "let") || t[i].is(src, "var")) &&
+            !(i > 0 && t[i - 1].is(src, "as")) &&
+            i + 1 < n && (t[i + 1].kind == bcode.code.NAME || t[i + 1].is_op('{') || t[i + 1].is_op('['))
+        {
+            let is_var = t[i].is(src, "var")
+            let bound: Vec<str> = []
+            let p = i + 1
+            while p < n {
+                let next = parse_js_binding_pattern(src, t, p, n, aliases, mut skip_ref, mut bound)
+                if next == p { break }
+                p = next
+                if p < n && t[p].is_op('!') { p += 1 }
+                if p < n && t[p].is_op(':') { p = bcode.js.past_type(src, t, p + 1, false) }
+                if p < n && t[p].is_op('=') {
+                    let ve = bcode.js.value_end(src, t, p + 1, true)
+                    p = if ve + 1 > p + 1 { ve + 1 } else { p + 1 }
+                }
+                if p < n && t[p].is_op(',') { p += 1; continue }
+                break
+            }
+            for nm in move bound {
+                if is_var { alias_scope_bind_fn(mut scopes, move nm) }
+                else { alias_scope_bind_cur(mut scopes, move nm) }
+            }
+        }
+        // 7. Parenthesized arrow `(params) [: Ret] => body` OR class/object method `name(params) [: Ret] { ... }`
+        if t[i].is_op('(') && t[i].mate != bcode.code.NONE && !handled_decl[i] {
+            let close_p = t[i].mate.to_u64()
+            let after = close_p + 1
+            if after < n && t[after].is_op(':') { after = bcode.js.past_type(src, t, after + 1, true) }
+            if after < n && t[after].op_is(src, "=>") {
+                let bound: Vec<str> = []
+                collect_js_param_bindings(src, t, i + 1, close_p, aliases, mut skip_ref, mut bound)
+                let body_k = after + 1
+                if body_k < n {
+                    let end_k = if t[body_k].is_op('{') && t[body_k].mate != bcode.code.NONE {
+                        t[body_k].mate.to_u64()
+                    } else {
+                        bcode.js.value_end(src, t, body_k, true)
+                    }
+                    schedule_alias_scope(mut pending, body_k, move JsAliasScope {
+                        end_tok: end_k, is_fn: true, names: move bound,
+                    })
+                }
+            } else if after < n && t[after].is_op('{') && t[after].mate != bcode.code.NONE {
+                let enclosing_brace = if !brace_stack.is_empty() { brace_stack[brace_stack.len() - 1] } else { n }
+                let in_member_ctx = enclosing_brace < n && (in_class_brace[enclosing_brace] || t[enclosing_brace].last == 0)
+                let same_line_brace = t[after].line == t[after - 1].last
+                let ctrl_before = i > 0 && is_js_control_kw(src, t[i - 1])
+                if !ctrl_before && (in_member_ctx || same_line_brace) {
+                    if i > 0 && t[i - 1].kind == bcode.code.NAME && t[i - 1].c == 0 { skip_ref[i - 1] = true }
+                    let bound: Vec<str> = []
+                    collect_js_param_bindings(src, t, i + 1, close_p, aliases, mut skip_ref, mut bound)
+                    schedule_alias_scope(mut pending, after, move JsAliasScope {
+                        end_tok: t[after].mate.to_u64(), is_fn: true, names: move bound,
+                    })
+                }
+            }
+        }
+        // 8. Bare single-identifier arrow `ident => body`
+        if !after_dot && t[i].kind == bcode.code.NAME && t[i].c == 0 && i + 1 < n && t[i + 1].op_is(src, "=>") {
+            skip_ref[i] = true
+            let nm = t[i].text(src)
+            let bound: Vec<str> = if aliases.get_view_str(nm).is_some() { [move nm] } else { [] }
+            let body_k = i + 2
+            if body_k < n {
+                let end_k = if t[body_k].is_op('{') && t[body_k].mate != bcode.code.NONE {
+                    t[body_k].mate.to_u64()
+                } else {
+                    bcode.js.value_end(src, t, body_k, true)
+                }
+                schedule_alias_scope(mut pending, body_k, move JsAliasScope {
+                    end_tok: end_k, is_fn: true, names: move bound,
+                })
+            }
+        }
+        // 9. Record unshadowed direct call sites to imported aliases.
+        if !after_dot && !skip_ref[i] && t[i].kind == bcode.code.NAME && t[i].c == 0 {
+            let nm = t[i].text(src)
+            if aliases.get_view_str(nm).is_some() && !is_alias_shadowed(scopes, nm) && is_js_direct_call_site(src, t, i) {
+                let _ = unshadowed.insert("$nm:${t[i].line.to_u64() + line_offset}")
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn line_in_ranges(line: u64, ranges: Vec<(u64, u64)>) -> bool {
+    for r in ranges {
+        if line >= r.0 && line <= r.1 { return true }
+    }
+    false
+}
+
+priv fn apply_js_import_aliases(
+    aliases: Map<str, str>,
+    unshadowed: Set<str>,
+    filter_all: bool,
+    script_ranges: Vec<(u64, u64)>,
+    mut out_calls: Vec<bsafe.index.CallEdge>,
+) {
     if aliases.is_empty() || out_calls.is_empty() { return }
     let extra: Vec<bsafe.index.CallEdge> = []
     for e in out_calls {
         if e.edge_kind != .Direct { continue }
         let .Some(orig_v) = aliases.get_view_str(e.callee_name) else { continue }
+        if (filter_all || line_in_ranges(e.line, script_ranges)) && !unshadowed.contains("${e.callee_name}:${e.line}") {
+            continue
+        }
         let orig = orig_v.to_owned()
         let dup_existing = for cur in out_calls {
             if cur.line == e.line && cur.callee_name == orig && cur.caller_sym == e.caller_sym && cur.edge_kind == e.edge_kind {
@@ -1590,20 +2105,36 @@ priv fn resolve_js_import_aliases(raw: [u8], is_jsx: bool, mut out_calls: Vec<bs
     if out_calls.is_empty() { return }
     let aliases: Map<str, str> = Map.new()
     parse_js_import_aliases(raw, is_jsx, mut aliases)
-    apply_js_import_aliases(aliases, mut out_calls)
+    if aliases.is_empty() { return }
+    let unshadowed: Set<str> = Set.new()
+    collect_unshadowed_js_alias_lines(raw, is_jsx, 0, aliases, mut unshadowed)
+    apply_js_import_aliases(aliases, unshadowed, true, [], mut out_calls)
 }
 
 priv fn resolve_vue_import_aliases(raw: [u8], mut out_calls: Vec<bsafe.index.CallEdge>) {
     if out_calls.is_empty() || std.bytes.find(raw, 0, raw.len(), "<script") == raw.len() { return }
     let aliases: Map<str, str> = Map.new()
+    let blocks: Vec<(u64, u64, u64)> = []
     let at: u64 = 0
     while at < raw.len() {
         let open = std.bytes.find(raw, at, raw.len(), "<script")
         if open == raw.len() { break }
         let from = std.num.min(std.bytes.find_byte(raw, open, raw.len(), '>') + 1, raw.len())
         let to = std.bytes.find(raw, from, raw.len(), "</script")
+        let start_line = 1 + std.bytes.count_byte(raw[0..from], '\n')
+        let end_line = start_line + std.bytes.count_byte(raw[from..to], '\n')
         parse_js_import_aliases(raw[from..to], false, mut aliases)
+        blocks.push((from, to, start_line))
+        let _ = end_line
         at = to + 1
     }
-    apply_js_import_aliases(aliases, mut out_calls)
+    if aliases.is_empty() { return }
+    let unshadowed: Set<str> = Set.new()
+    let ranges: Vec<(u64, u64)> = []
+    for blk in blocks {
+        let end_line = blk.2 + std.bytes.count_byte(raw[blk.0..blk.1], '\n')
+        ranges.push((blk.2, end_line))
+        collect_unshadowed_js_alias_lines(raw[blk.0..blk.1], false, blk.2 - 1, aliases, mut unshadowed)
+    }
+    apply_js_import_aliases(aliases, unshadowed, false, ranges, mut out_calls)
 }

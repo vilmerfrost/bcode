@@ -432,6 +432,23 @@ priv fn respond_tracked(p: Policy, line: [u8], off: bool, s: Scheduler, mut info
         if !(cap is .Object { .. }) {
             return rpc_error(id, -32602, "invalid params: capabilities must be an object")
         }
+        if cap.get_view("roots") is .Some(rv) {
+            if !(rv is .Object { .. }) {
+                return rpc_error(id, -32602, "invalid params: capabilities.roots must be an object")
+            }
+            if rv.get_view("listChanged") is .Some(lc) {
+                if lc.as_bool().is_none() {
+                    return rpc_error(id, -32602, "invalid params: capabilities.roots.listChanged must be a boolean")
+                }
+            }
+        }
+        for cap_key in ["sampling", "elicitation", "experimental"] {
+            if cap.get_view(cap_key) is .Some(cv) {
+                if !(cv is .Object { .. }) {
+                    return rpc_error(id, -32602, "invalid params: capabilities.$cap_key must be an object")
+                }
+            }
+        }
         let .Some(ci) = params.get_view("clientInfo") else {
             return rpc_error(id, -32602, "invalid params: clientInfo must be an object")
         }
