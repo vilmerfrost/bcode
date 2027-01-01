@@ -3072,7 +3072,76 @@ fn v0701_stress13_regressions_check(base: str) -> bool
     }
 }
 
-/// All v2.8.0 torture checks (#62-#73), each in its own isolated folder.
+/// #74: Exact, shell-safe `bedit` refactor hints on `bcode callers` / MCP `code_callers` (3+ callers).
+fn v0701_bedit_caller_hints_check(base: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError, std.sys.IoError } {
+    let root = "$base/my repo"
+    std.sys.Fs.make_dir_all(root)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("src/my dir/core.py", "def two_callers(x):\n    return x + 1\n\ndef three_callers(x):\n    return x * 2\n\ndef five_callers(x):\n    return x + 5\n"),
+        ("src/my dir/use_a.py", "from core import two_callers, three_callers, five_callers\n\ndef a():\n    return two_callers(1) + three_callers(1) + five_callers(1)\n\ndef b():\n    return two_callers(2) + three_callers(2) + five_callers(2)\n"),
+        ("src/my dir/use_b.py", "from core import three_callers, five_callers\n\ndef c():\n    return three_callers(3) + five_callers(3)\n\ndef d():\n    return five_callers(4) + five_callers(5)\n"),
+        ("src/my dir/tax.ts", "export function pay$$tax(n: number) { return n * 1.1 }\nexport const t1 = () => pay$$tax(1)\nexport const t2 = () => pay$$tax(2)\nexport const t3 = () => pay$$tax(3)\n"),
+    ])?
+    let p = Policy { root: root.clone(), index_cache: "$base/idx_bedit_hints" }
+
+    // 1. < 3 callers: zero bedit hints in CLI JSON, CLI text, and MCP `code_callers`.
+    let j2 = json_of(p, ["callers", "two_callers", "--json"])?
+    if count_of(j2, "total") != 2 || j2.get_view("follow_ups").is_some() { return false }
+    let t2 = execute(p, options(["callers", "two_callers"])?.q)?
+    if t2.contains("bedit ") || t2.contains("Refactor") { return false }
+    let m2 = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"two_callers","context_lines":0}"#))
+    if count_of(m2, "total") != 2 || m2.get_view("follow_ups").is_some() { return false }
+
+    // 2. >= 3 callers with spaced path, glob, and spaced repo root: exact bedit rename-symbol + propagate-param.
+    let exp_rename = "bedit rename-symbol three_callers NEW_NAME --paths 'src/my dir' --glob '*.py' --root '$root' --dry-run"
+    let exp_prop = "bedit propagate-param three_callers --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --file 'src/my dir/core.py' --line 4 --paths 'src/my dir' --glob '*.py' --root '$root' --dry-run"
+    let j3 = json_of(p, ["callers", "three_callers", "src/my dir", "-g", "*.py", "--json"])?
+    if count_of(j3, "total") != 3 { return false }
+    let fu3 = j3.get("follow_ups") ?? return false
+    if fu3.len() != 2 { return false }
+    let h0 = (fu3.at(0) ?? std.json.Value.Null).as_str() ?? ""
+    let h1 = (fu3.at(1) ?? std.json.Value.Null).as_str() ?? ""
+    if h0 != exp_rename || h1 != exp_prop { return false }
+    if h0.contains("--old") || h0.contains("--new") { return false }
+
+    // CLI text output includes crisp Refactor footer with exact commands.
+    let t3 = execute(p, options(["callers", "three_callers", "src/my dir", "-g", "*.py"])?.q)?
+    if !t3.contains("Refactor (3 callers):\n  $exp_rename\n  $exp_prop\n") { return false }
+
+    // MCP `code_callers` matches CLI JSON `follow_ups` identically.
+    let m3 = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"three_callers","path":"src/my dir","glob":"*.py","context_lines":0}"#))
+    if count_of(m3, "total") != 3 { return false }
+    let mfu3 = m3.get("follow_ups") ?? return false
+    if mfu3.len() != 2 { return false }
+    if ((mfu3.at(0) ?? std.json.Value.Null).as_str() ?? "") != exp_rename { return false }
+    if ((mfu3.at(1) ?? std.json.Value.Null).as_str() ?? "") != exp_prop { return false }
+
+    // 3. Paginated 5-caller query (`--limit 1`) still emits `follow_ups` based on `total >= 3`.
+    let j5 = json_of(p, ["callers", "five_callers", "--limit", "1", "--json"])?
+    if count_of(j5, "total") != 5 || count_of(j5, "returned") != 1 || field(j5, "next_cursor") == "" { return false }
+    let fu5 = j5.get("follow_ups") ?? return false
+    if fu5.len() != 2 { return false }
+    let t5 = execute(p, options(["callers", "five_callers", "--limit", "1"])?.q)?
+    if !t5.contains("[truncated: 1 of 5 callers shown. Next page: --cursor ") || !t5.contains("Refactor (5 callers):\n  bedit rename-symbol five_callers NEW_NAME ") {
+        return false
+    }
+
+    // 4. Special-char symbol (`pay$tax`) is safely single-quoted in both CLI JSON and MCP `code_callers`.
+    let j_sym = json_of(p, ["callers", "pay$$tax", "--json"])?
+    if count_of(j_sym, "total") != 3 { return false }
+    let fu_sym = j_sym.get("follow_ups") ?? return false
+    if fu_sym.len() != 2 { return false }
+    let s0 = (fu_sym.at(0) ?? std.json.Value.Null).as_str() ?? ""
+    let s1 = (fu_sym.at(1) ?? std.json.Value.Null).as_str() ?? ""
+    if s0 != "bedit rename-symbol 'pay$$tax' NEW_NAME --root '$root' --dry-run" { return false }
+    if s1 != "bedit propagate-param 'pay$$tax' --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --file 'src/my dir/tax.ts' --line 1 --root '$root' --dry-run" { return false }
+    let m_sym = tool_json(rpc_tool(p, "code_callers", r#"{"symbol":"pay$tax","context_lines":0}"#))
+    let mfu_sym = m_sym.get("follow_ups") ?? return false
+    if mfu_sym.len() != 2 || ((mfu_sym.at(0) ?? std.json.Value.Null).as_str() ?? "") != s0 { return false }
+    true
+}
+
+/// All v2.8.0 torture checks (#62-#74), each in its own isolated folder.
 fn v280_torture(base: str) -> Vec<(str, bool)>
     needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.os.Libc, btelemetry.TelemetrySys }
     fails { bgit.GitError, std.sys.IoError }
@@ -3089,7 +3158,8 @@ fn v280_torture(base: str) -> Vec<(str, bool)>
      ("non-Git check, outline/tree page_empty and TS/JS/Python/Vue callers parity", v0701_stress3_regressions_check("$at/v0701_stress3")?),
      ("TS non-null calls, TSX element text vs exprs, ambient TS decls and MCP code_glob default", v0701_stress4_ts_tsx_mcp_check("$at/v0701_stress4")?),
      ("pack/check page_empty, SQL/paren-nonnull callers, ambient TS object-return sigs and MCP -32602", v0701_stress5_regressions_check("$at/v0701_stress5")?),
-     ("check read-error honesty, SQL dollar-quote outline, TS assertion calls, pack lang-gate and MCP -32602", v0701_stress6_regressions_check("$at/v0701_stress6")?)]
+     ("check read-error honesty, SQL dollar-quote outline, TS assertion calls, pack lang-gate and MCP -32602", v0701_stress6_regressions_check("$at/v0701_stress6")?),
+     ("bedit refactor follow_ups on 3+ callers across CLI JSON/text and MCP", v0701_bedit_caller_hints_check("$at/bedit_hints")?)]
 }
 
 test "v280 QA blockers exit 2 with cursor_stale_tree and page_empty in CLI JSON" {
@@ -3446,4 +3516,12 @@ SELECT ping(1);
     let .Some(tff) = extract_file_facts_safe("q.ts", ts) else { assert false; return }
     let ts_hits: Vec<u64> = [e.line for e in tff.calls if e.callee_name == "ping"]
     assert ts_hits == [8, 9, 10]
+}
+
+test "bedit caller hints emit exact follow_ups on 3+ callers in CLI JSON/text and MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bcode-bedit-hints-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert v0701_bedit_caller_hints_check(canonical(dir.path())?)?
+    }
 }

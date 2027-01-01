@@ -181,6 +181,7 @@ Usage: bcode callers SYMBOL [PATH...] [OPTIONS]
   -m N, --limit N             max callers per page (default 100)
   --cursor TOKEN              continue from opaque bcur_v1_ next_cursor (rejects stale edits)
   --ref REV  --repo DIR  --max-tokens N  --json  --config FILE
+When 3+ callers match, emits shell-safe bedit refactor commands in JSON follow_ups and the text Refactor footer.
 Exit 0 success, 2 usage, stale snapshot or repository error, 3 I/O.
 "#
 

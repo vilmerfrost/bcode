@@ -6,6 +6,87 @@ namespace bcode
 // file:line, edge kind, and opaque `V14` `bcur_v1_...` cursor pagination.
 
 const DEFAULT_CALLER_CONTEXT: u64 = 2
+const BEDIT_HINT_MIN_CALLERS: u64 = 3
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn is_shell_safe_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '_' || c == '.' || c == '-' || c == '/' || c == ':' || c == '@' || c == '+' || c == ','
+}
+
+/// POSIX single-quoting when any character is outside the strict shell-safe set.
+fn shell_quote(s: str) -> str {
+    if !s.is_empty() {
+        let safe = for i in 0..s.len() {
+            if !is_shell_safe_byte(s.byte(i)) { break false }
+        } else { true }
+        if safe { return s.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\'' { out.push_str("'\\''") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('\'')
+    bcode.util.text(out)
+}
+
+priv fn shell_flag(flag: str, val: str) -> str {
+    if val.starts_with("-") { return "$flag=${shell_quote(val)}" }
+    "$flag ${shell_quote(val)}"
+}
+
+priv fn join_bedit_csv(items: Vec<str>) -> Option<str> {
+    if items.is_empty() { return .None }
+    for item in items {
+        if item.is_empty() || has_control_chars(item) || item.contains(",") { return .None }
+    }
+    .Some(std.text.join(items, ","))
+}
+
+/// Build exact, shell-safe `bedit` refactor commands when `total >= 3`.
+/// Uses real `bedit rename-symbol` and `bedit propagate-param` syntax and returns `[]`
+/// for `< 3` callers or unsafe inputs (control characters or leading-dash symbol).
+fn bedit_refactor_hints(sym: str, total: u64, defs: Vec<DefHit>, scopes: Vec<str>, globs: Vec<str>, root: str, rev: str) -> Vec<str> {
+    if total < BEDIT_HINT_MIN_CALLERS { return [] }
+    if sym.is_empty() || has_control_chars(sym) || sym.starts_with("-") { return [] }
+    if has_control_chars(root) { return [] }
+
+    let tail: str = ""
+    if join_bedit_csv(scopes) is .Some(paths_csv) {
+        tail.push(" ${shell_flag("--paths", paths_csv)}")
+    }
+    if join_bedit_csv(globs) is .Some(globs_csv) {
+        tail.push(" ${shell_flag("--glob", globs_csv)}")
+    }
+    if root != "" && root != "." {
+        tail.push(" ${shell_flag("--root", root)}")
+    }
+    tail.push(" --dry-run")
+
+    let qsym = shell_quote(sym)
+    let new_name = if sym == "NEW_NAME" { "RENAMED_NAME" } else { "NEW_NAME" }
+    let rename_cmd = "bedit rename-symbol $qsym $new_name$tail"
+
+    let def_flags: str = ""
+    if rev == "" && defs.len() == 1 {
+        let d = defs[0]
+        if (d.kind == "function" || d.kind == "method") && d.path != "" && !has_control_chars(d.path) && d.start_line > 0 {
+            def_flags = " ${shell_flag("--file", d.path)} --line ${d.start_line}"
+        }
+    }
+    let prop_cmd = "bedit propagate-param $qsym --add 'NEW_PARAM' --value 'DEFAULT_VALUE'$def_flags$tail"
+    [move rename_cmd, move prop_cmd]
+}
 
 priv fn edge_kind_label(k: bsafe.index.EdgeKind) -> str {
     match k {
@@ -173,14 +254,19 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
     let next_tok = if more && next_idx > pc.offset {
         encode_page_cursor_tree(req, scan.tree_fp, PageCursor { offset: next_idx })
     } else { "" }
+    let hints = bedit_refactor_hints(sym, total, defs, glob.scopes, q.globs, p.root, q.rev)
 
     if !q.json {
         if rows.is_empty() { return "0 callers of $sym (checked ${scan.files_checked} files, ${scan.source})\n" }
-        let body = std.text.join(rows, "\n")
+        let out = std.text.join(rows, "\n")
         if more && next_tok != "" {
-            return "${body}[truncated: ${rows.len()} of $total callers shown. Next page: --cursor $next_tok]\n"
+            out.push("[truncated: ${rows.len()} of $total callers shown. Next page: --cursor $next_tok]\n")
         }
-        return body
+        if !hints.is_empty() {
+            out.push("Refactor ($total callers):\n")
+            for h in hints { out.push("  $h\n") }
+        }
+        return move out
     }
 
     let def_rows: Vec<str> = []
@@ -188,5 +274,71 @@ fn callers_answer(p: Policy, q: Query, cap: u64) -> str needs { std.sys.Fs, std.
         def_rows.push("{\"path\":${quoted(d.path)},\"name\":${quoted(d.name)},\"qualified_name\":${quoted(d.qualified_name)},\"kind\":${quoted(d.kind)},\"start_line\":${d.start_line},\"end_line\":${d.end_line}}")
     }
     let next_cur = if next_tok == "" { ",\"next_cursor\":null" } else { ",\"next_cursor\":${quoted(next_tok)}" }
-    "{\"symbol\":${quoted(sym)},\"callers\":[${std.text.join(rows, ",")}],\"definitions\":[${std.text.join(def_rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"context_lines\":$ctx_lines,\"index_source\":${quoted(scan.source)},\"dirty_files\":${scan.dirty_files},\"files_checked\":${scan.files_checked},\"tokens\":$used,\"truncated\":$more$next_cur}"
+    let follow_kv = if hints.is_empty() { "" } else {
+        let hint_rows = [quoted(h) for h in hints]
+        ",\"follow_ups\":[${std.text.join(hint_rows, ",")}]"
+    }
+    "{\"symbol\":${quoted(sym)},\"callers\":[${std.text.join(rows, ",")}],\"definitions\":[${std.text.join(def_rows, ",")}],\"count\":${rows.len()},\"returned\":${rows.len()},\"total\":$total,\"context_lines\":$ctx_lines,\"index_source\":${quoted(scan.source)},\"dirty_files\":${scan.dirty_files},\"files_checked\":${scan.files_checked},\"tokens\":$used,\"truncated\":$more$next_cur$follow_kv}"
+}
+
+test "bedit refactor hints require 3+ callers and reject control chars or leading dash" {
+    let one_def: Vec<DefHit> = [DefHit { path: "src/user.py", name: "loadUser", qualified_name: "loadUser", kind: "function", start_line: 12, end_line: 20 }]
+    assert bedit_refactor_hints("loadUser", 0, one_def, [], [], "/repo", "").is_empty()
+    assert bedit_refactor_hints("loadUser", 1, one_def, [], [], "/repo", "").is_empty()
+    assert bedit_refactor_hints("loadUser", 2, one_def, [], [], "/repo", "").is_empty()
+
+    let h = bedit_refactor_hints("loadUser", 3, one_def, [], [], "/repo", "")
+    assert h.len() == 2
+    assert h[0] == "bedit rename-symbol loadUser NEW_NAME --root /repo --dry-run"
+    assert h[1] == "bedit propagate-param loadUser --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --file src/user.py --line 12 --root /repo --dry-run"
+    assert !h[0].contains("--old") && !h[0].contains("--new")
+
+    // Reject empty, control characters (newline, CR, tab, NUL, ESC, DEL), and leading-dash symbols.
+    for bad in ["", "foo\nbar", "foo\rbar", "foo\tbar", "foo\0bar", "foo\x1bbar", "foo\x7fbar", "-flag", "--flag"] {
+        assert bedit_refactor_hints(bad, 5, one_def, [], [], "/repo", "").is_empty()
+    }
+    assert bedit_refactor_hints("loadUser", 5, one_def, [], [], "/bad\nroot", "").is_empty()
+
+    // Rename target avoids colliding with `NEW_NAME`.
+    let nn = bedit_refactor_hints("NEW_NAME", 3, [], [], [], ".", "")
+    assert nn.len() == 2 && nn[0] == "bedit rename-symbol NEW_NAME RENAMED_NAME --dry-run"
+    assert nn[1] == "bedit propagate-param NEW_NAME --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --dry-run"
+
+    // Multiple defs, non-function def, or historical revision omit `--file`/`--line`.
+    let two_defs: Vec<DefHit> = [
+        DefHit { path: "a.py", name: "loadUser", qualified_name: "loadUser", kind: "function", start_line: 1, end_line: 3 },
+        DefHit { path: "b.py", name: "loadUser", qualified_name: "loadUser", kind: "function", start_line: 5, end_line: 8 },
+    ]
+    let h_multi = bedit_refactor_hints("loadUser", 3, two_defs, [], [], ".", "")
+    assert h_multi.len() == 2 && !h_multi[1].contains("--file") && !h_multi[1].contains("--line")
+    let struct_def: Vec<DefHit> = [DefHit { path: "a.blood", name: "Config", qualified_name: "Config", kind: "struct", start_line: 1, end_line: 4 }]
+    let h_struct = bedit_refactor_hints("Config", 4, struct_def, [], [], ".", "")
+    assert h_struct.len() == 2 && !h_struct[1].contains("--file")
+    let h_rev = bedit_refactor_hints("loadUser", 3, one_def, [], [], "/repo", "HEAD~1")
+    assert h_rev.len() == 2 && !h_rev[1].contains("--file")
+}
+
+test "bedit refactor hints shell-quote spaces, globs, dollar signs, quotes and leading dashes" {
+    assert shell_quote("loadUser") == "loadUser"
+    assert shell_quote("Store.save") == "Store.save"
+    assert shell_quote("my sym") == "'my sym'"
+    assert shell_quote("pay$$tax") == "'pay$$tax'"
+    assert shell_quote("a'b") == "'a'\\''b'"
+    assert shell_quote("") == "''"
+
+    let spaced_def: Vec<DefHit> = [DefHit { path: "src/my dir/tax's.ts", name: "pay$$tax", qualified_name: "pay$$tax", kind: "function", start_line: 4, end_line: 9 }]
+    let h = bedit_refactor_hints("pay$$tax", 4, spaced_def, ["src/my dir"], ["*.ts", "!*_test.ts"], "/tmp/my repo/work", "")
+    assert h.len() == 2
+    assert h[0] == "bedit rename-symbol 'pay$$tax' NEW_NAME --paths 'src/my dir' --glob '*.ts,!*_test.ts' --root '/tmp/my repo/work' --dry-run"
+    assert h[1] == "bedit propagate-param 'pay$$tax' --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --file 'src/my dir/tax'\\''s.ts' --line 4 --paths 'src/my dir' --glob '*.ts,!*_test.ts' --root '/tmp/my repo/work' --dry-run"
+
+    // Leading-dash flag values use `--flag=val` form, and comma-containing paths/globs are safely omitted.
+    let dash_def: Vec<DefHit> = [DefHit { path: "-weird.ts", name: "my sym", qualified_name: "my sym", kind: "method", start_line: 7, end_line: 10 }]
+    let hd = bedit_refactor_hints("my sym", 3, dash_def, ["-dir"], ["*.ts"], "-root dir", "")
+    assert hd.len() == 2
+    assert hd[0] == "bedit rename-symbol 'my sym' NEW_NAME --paths=-dir --glob '*.ts' --root='-root dir' --dry-run"
+    assert hd[1] == "bedit propagate-param 'my sym' --add 'NEW_PARAM' --value 'DEFAULT_VALUE' --file=-weird.ts --line 7 --paths=-dir --glob '*.ts' --root='-root dir' --dry-run"
+
+    let hc = bedit_refactor_hints("loadUser", 3, [], ["a,b"], ["x,y"], ".", "")
+    assert hc.len() == 2 && !hc[0].contains("--paths") && !hc[0].contains("--glob")
 }
