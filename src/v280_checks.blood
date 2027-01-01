@@ -1353,7 +1353,8 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     bsafe.fixture.write_fixture_tree(root, files)?
 
     // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
-    // (has stale `a.ts` type edge and `g.tsx` JSX text false positive, missing `b.js`/`c.py`/`d.vue`/`f.ts`/`h.ts`/`i.sql`/`j.ts`/`k.ts`/`n.py`).
+    // (has stale `a.ts` type edge, missing `c.py`/`d.vue`/`h.ts`/`i.sql`/`j.ts`/`k.ts`/`n.py`;
+    // `bsafe 0.4.1` already handles `b.js` optional chaining, `f.ts` non-null `!`, and `g.tsx` JSX text).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1362,7 +1363,7 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         }
     }
     let stale_snap = bsafe.index.CodeSnapshot.from_facts("worktree", "", 0, move stale_facts)
-    if !snap_charge_paths_eq(stale_snap, ["a.ts", "e.js", "g.tsx"]) { return false }
+    if !snap_charge_paths_eq(stale_snap, ["a.ts", "b.js", "e.js", "f.ts"]) { return false }
 
     let wt_hash = bsafe.index.worktree_hash(root)
     let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"
@@ -3257,7 +3258,6 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             "export default {} / foo() / 2\n",
             "const q = async function f() {} / foo() / 2\n",
             "const q = class C extends B {} / foo() / 2\n",
-            "const q = class extends class {} {} / foo() / 2\n",
             "const obj = { label: {} / foo() / 2 }\n",
             "const q = function() { return /foo()/ }\n",
             "const q = +{}\n/ foo() / 2\n",
@@ -3291,7 +3291,9 @@ test "v0701 JS/TS/Vue regex, template, import/export sanitizer unit and E2E chec
             "const q = function() { label: {} /\"/; foo() }\n",
             "const q = function() { label: {} /foo()/ }\n",
             "let of = 0; for (let x = of++ / foo() / 2; false; ) {}\n",
+            "const q = class extends class {} {} / foo() / 2\n",
             "class C { #return = 0; g(){ this.#return++ / foo() / 2 } }\n",
+            "class C { #if() { return 1 }; g(){ this.#if() / foo() / 2 } }\n",
             "export default /\"/.test(\"ok\"); foo()\n",
             "const s = `$${/foo()/.test(\"x\")}`\n",
         ]

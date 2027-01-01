@@ -179,10 +179,12 @@ priv struct JsScan {
     postfix_bang: bool = false
     // 0 = none, 1 = `async` in expression position, 2 = `async` in declaration position.
     async_pos: u8 = 0
+    bsafe_async_expr: bool = false
     ctrl_close: bool = false
     block_close: bool = false
     // 0 = none, 1 = `if`/`while`/`with`, 2 = `for` / `for await`.
     ctrl_kw: u8 = 0
+    bsafe_ctrl_kw: u8 = 0
     fresh: bool = true
     saw_nl: bool = true
 }
@@ -284,6 +286,23 @@ priv fn clear_cur_hdr(mut scopes: Vec<JsScope>, mut top_hdr: u64) {
     }
 }
 
+priv fn peek_cur_bsafe_hdr(scopes: [JsScope], top: u64) -> u64 {
+    if scopes.is_empty() { top } else { scopes[scopes.len() - 1].bsafe_expr_hdr }
+}
+
+priv fn inc_cur_bsafe_hdr(mut scopes: Vec<JsScope>, mut top: u64) {
+    if scopes.is_empty() { top += 1 } else { scopes[scopes.len() - 1].bsafe_expr_hdr += 1 }
+}
+
+priv fn dec_cur_bsafe_hdr(mut scopes: Vec<JsScope>, mut top: u64) {
+    if scopes.is_empty() {
+        if top > 0 { top -= 1 }
+    } else {
+        let k = scopes.len() - 1
+        if scopes[k].bsafe_expr_hdr > 0 { scopes[k].bsafe_expr_hdr -= 1 }
+    }
+}
+
 priv fn inc_cur_ternary(mut scopes: Vec<JsScope>, mut top_ternary: u64) {
     if scopes.is_empty() { top_ternary += 1 } else { scopes[scopes.len() - 1].ternary += 1 }
 }
@@ -369,12 +388,15 @@ priv struct JsScope {
     angle: u64
     seen_eq: bool
     ctrl_head: bool
+    bsafe_ctrl_head: bool
     for_head: bool
     block_brace: bool
+    bsafe_block_brace: bool
     obj_brace: bool
     ternary: u64
     // 2-bit-packed stack of pending headers: 0 = empty, 1 = expr `function`/`class`, 2 = decl `function`/`class`/`interface`.
     hdr: u64
+    bsafe_expr_hdr: u64
 }
 
 @derive(Copy, Eq)
@@ -475,6 +497,7 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
     let braces: u64 = 0
     let top_ternary: u64 = 0
     let top_hdr: u64 = 0
+    let top_bsafe_hdr: u64 = 0
     let st = JsScan {}
     let i: u64 = 0
     while i < src.len() {
@@ -539,7 +562,8 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
             }
             let was_fresh = st.fresh
             let prev_semi = st.kind == 4 && st.ch == ';'
-            let after_prop = st.kind == 4 && (st.ch == '.' || (st.ch == '#' && start > 0 && src[start - 1] == '#'))
+            let after_dot = st.kind == 4 && st.ch == '.'
+            let after_prop = after_dot || (st.kind == 4 && st.ch == '#' && start > 0 && src[start - 1] == '#')
             let w = src[start..i]
             if (was_fresh || prev_semi) && std.bytes.eq(w, "import") {
                 if is_js_import_member(src, i) {
@@ -556,8 +580,11 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
                 if std.bytes.eq(w, "function") {
                     let h: u8 = if st.async_pos != 0 && !st.saw_nl { st.async_pos } else if js_is_expr_pos(st, false) { 1 } else { 2 }
                     push_cur_hdr(mut scopes, mut top_hdr, h)
+                    let bsafe_expr = if st.async_pos != 0 && !st.saw_nl { st.bsafe_async_expr } else { js_is_expr_pos(st, false) && !st.is_extends }
+                    if bsafe_expr { inc_cur_bsafe_hdr(mut scopes, mut top_bsafe_hdr) }
                 } else if std.bytes.eq(w, "class") {
                     push_cur_hdr(mut scopes, mut top_hdr, if js_is_expr_pos(st, false) { 1 } else { 2 })
+                    if js_is_expr_pos(st, false) && !st.is_extends { inc_cur_bsafe_hdr(mut scopes, mut top_bsafe_hdr) }
                 } else if std.bytes.eq(w, "interface") {
                     push_cur_hdr(mut scopes, mut top_hdr, 2)
                 } else if is_js_hdr_reset_kw(w) {
@@ -567,9 +594,14 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
             let next_async: u8 = if !after_prop && std.bytes.eq(w, "async") {
                 if js_is_expr_pos(st, false) { 1 } else { 2 }
             } else { 0 }
+            let next_bsafe_async = !after_prop && std.bytes.eq(w, "async") && js_is_expr_pos(st, false) && !st.is_extends
             let next_ctrl: u8 = if !after_prop {
                 let ck = js_ctrl_kw_kind(w)
                 if ck != 0 { ck } else if st.ctrl_kw == 2 && std.bytes.eq(w, "await") { 2 } else { 0 }
+            } else { 0 }
+            let next_bsafe_ctrl: u8 = if !after_dot {
+                let ck = js_ctrl_kw_kind(w)
+                if ck != 0 { ck } else if st.bsafe_ctrl_kw == 2 && std.bytes.eq(w, "await") { 2 } else { 0 }
             } else { 0 }
             let bsafe_kw = is_js_bsafe_regex_kw(w)
             let is_of = std.bytes.eq(w, "of")
@@ -589,7 +621,9 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
             st.is_extends = !after_prop && std.bytes.eq(w, "extends")
             st.no_nl_expr_kw = !after_prop && is_js_no_nl_expr_kw(w)
             st.async_pos = next_async
+            st.bsafe_async_expr = next_bsafe_async
             st.ctrl_kw = next_ctrl
+            st.bsafe_ctrl_kw = next_bsafe_ctrl
             continue
         }
         if b == '}' && braces == 0 && !tpl_braces.is_empty() {
@@ -645,9 +679,11 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
                 scopes[top].for_head = false
                 scopes[top].ternary = 0
                 scopes[top].hdr = 0
+                scopes[top].bsafe_expr_hdr = 0
             } else {
                 top_ternary = 0
                 top_hdr = 0
+                top_bsafe_hdr = 0
             }
             st = js_scan_at(4, ';', true)
             i += 1
@@ -656,8 +692,10 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
         if b == '(' || b == '[' || b == '{' {
             let kind: u64 = if b == '(' { 0 } else if b == '[' { 1 } else { 2 }
             let ctrl_head = b == '(' && st.ctrl_kw != 0
+            let bsafe_ctrl_head = b == '(' && st.bsafe_ctrl_kw != 0
             let for_head = b == '(' && st.ctrl_kw == 2
             let block_brace = false
+            let bsafe_block_brace = false
             let obj_brace = false
             if b == '{' {
                 let cur_h = peek_cur_hdr(scopes, top_hdr)
@@ -673,9 +711,19 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
                     block_brace = !is_expr
                     obj_brace = is_expr
                 }
+                let bsafe_hdr = peek_cur_bsafe_hdr(scopes, top_bsafe_hdr)
+                let bsafe_expr = (js_is_expr_pos(st, true) && !st.is_extends) || (st.kind == 4 && st.ch == ':' && bsafe_hdr > 0)
+                if !bsafe_expr {
+                    if bsafe_hdr > 0 { dec_cur_bsafe_hdr(mut scopes, mut top_bsafe_hdr) } else { bsafe_block_brace = true }
+                }
                 braces += 1
             }
-            scopes.push(JsScope { kind, risky: false, angle: 0, seen_eq: false, ctrl_head, for_head, block_brace, obj_brace, ternary: 0, hdr: 0 })
+            scopes.push(JsScope {
+                kind, risky: false, angle: 0, seen_eq: false,
+                ctrl_head, bsafe_ctrl_head, for_head,
+                block_brace, bsafe_block_brace, obj_brace,
+                ternary: 0, hdr: 0, bsafe_expr_hdr: 0,
+            })
             open[kind] += 1
             st = js_scan_at(4, b, true)
             i += 1
@@ -686,21 +734,32 @@ priv fn sanitize_js_slice_mode(src: [u8], is_ts: bool) -> Option<Vec<u8>> {
             if b == '}' && braces > 0 { braces -= 1 }
             let closed_ctrl = false
             let closed_block = false
+            let closed_bsafe_ctrl = false
+            let closed_bsafe_block = false
             if open[kind] > 0 {
                 let need_semi = false
                 while !scopes.is_empty() {
-                    let top = scopes.pop() ?? JsScope { kind: 0, risky: false, angle: 0, seen_eq: false, ctrl_head: false, for_head: false, block_brace: false, obj_brace: false, ternary: 0, hdr: 0 }
+                    let top = scopes.pop() ?? JsScope {
+                        kind: 0, risky: false, angle: 0, seen_eq: false,
+                        ctrl_head: false, bsafe_ctrl_head: false, for_head: false,
+                        block_brace: false, bsafe_block_brace: false, obj_brace: false,
+                        ternary: 0, hdr: 0, bsafe_expr_hdr: 0,
+                    }
                     open[top.kind] -= 1
                     if top.risky || top.angle > 0 { need_semi = true }
                     if top.kind == kind {
                         closed_ctrl = top.ctrl_head
                         closed_block = top.block_brace
+                        closed_bsafe_ctrl = top.bsafe_ctrl_head
+                        closed_bsafe_block = top.bsafe_block_brace
                         break
                     }
                 }
                 if need_semi { edits.push(JsEdit { start: i, end: i, kind: .Insert, ch: ';' }) }
             }
-            st = js_scan_at(4, b, false)
+            let bsafe_after = (b == ')' && !closed_ctrl && closed_bsafe_ctrl) ||
+                (b == '}' && !closed_block && closed_bsafe_block)
+            st = js_scan_at(4, b, bsafe_after)
             st.ctrl_close = closed_ctrl
             st.block_close = closed_block
             i += 1
