@@ -4,8 +4,8 @@ Lock {
       name: "bgit"
       url: "https://github.com/vilmerfrost/bgit.git"
       version: "2.8.0"
-      commit: "85be0d79334847245596049fe13d8d71728b8fb7"
-      hash: "blake3:810b73afbe5aa3f6ec3f06cd4088ce2ee55dd3e0cf8aabf20a2794118a3ee624"
+      commit: "f2ec8e823add7746139e73e57fb7e87f18685ae9"
+      hash: "blake3:a1a097cc133e8af62426cff01abd1dd8fef09decb8a4db60710893efc7385a76"
       deps: ["bsafe"]
       caps: [.Fs, .Scheduler]
     }
@@ -13,8 +13,8 @@ Lock {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
       version: "0.4.0"
-      commit: "66326db0a7387d1e6336007b6783b87f23225165"
-      hash: "blake3:f15f9d199e7451070e769a6c7936575f58d79445dd0c744ceecb1f0398d4fc8c"
+      commit: "6f9a64ded402a763f7dcd93f07e10cb48268d949"
+      hash: "blake3:23f84222c0873045d1b5bbbc2bf930455cde63e302cabbf9721b6e168cbde42d"
       caps: [.Fs]
     }
     LockedDep {

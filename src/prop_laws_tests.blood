@@ -1,0 +1,215 @@
+namespace bcode
+
+// Laws of the JS sanitizer, the extractor and the globs, held against random values from `bsafe.prop`. Everything follows
+// from the seed, so a failure comes back exactly and arrives as its smallest value. To look further, raise the seeds, and
+// keep what you find as an exact case in this file.
+
+/// Whole lines of every language, and below them the pieces that a parser stumbles over.
+const SNIPPETS: [str; 24] = [
+    "function f(a) { g(a) }\n", "import { a } from \"./b\"\n", "class C { m(x) { this.n(x) } }\n", "export const h = (a: T): U => k(a)\n", "const q = <A b={c(1)}>d(e)</A>\n",
+    "fetch(`/x/$${id}`)\n", "if (x) /a(b)/.test(c)\n", "const q = a++ / foo() / 2\n", "api.ping!()\n", "x?.(1)\n", "(ping as any)()\n", "interface I { m(a: number): void }\n",
+    "type F<T> = (a: T) => void\n", "declare function d(n: number): number\n", "const e = import.meta.env.DEV\n", "const r = /[/\"]/g\n", "export { a as b } from './c'\n",
+    "def f(x):\n    return g(f\"{h(x)}\")\n", "class D(E):\n    def m(self): self.n()\n", "func (s *T) Run() error { return s.go() }\n", "pub fn run(a: &str) -> u64 { b(a) }\n",
+    "pub fn go(a: u64) -> u64 needs { std.sys.Fs } { h(a) }\n", "<template><b @click=\"f(1)\">{{ g(2) }}</b></template>\n<script setup lang=\"ts\">\nconst a = h(3)\n</script>\n", "select f(a) from t;\n",
+]
+const PIECES: [str; 72] = [
+    "(", ")", "[", "]", "{", "}", "<", ">", "=>", "=", ":", ";", ",", ".", "\n", "\n    ", "\r\n", "\r", "`", "$${", "\"", "'", "'''", "/", "/", "//", "/*", "*/", "#", "@", "!", "?", "?.", "++", "\\", "\\\n",
+    "import ", "export ", "default ", "from ", "as ", "class A ", "interface I ", "function f", "const a = ", "async ", "def f(", "return ", "<div>", "</div>", "<A b=", "lambda x: ", "with ", "f\"", "a", "b.c", "1",
+    "type T = ", "declare ", "extends ", "for (", "if (", " of ", "fn", "satisfies ", "<script>", "</script>", "<template>", "</template>", "{{", "}}", "\u{FEFF}",
+]
+
+priv fn any_source(mut r: bsafe.prop.Rng) -> str {
+    let out: str = ""
+    if r.range_u64(0, 8) == 0 { out.push("\u{FEFF}") }
+    for _ in 0..r.range_u64(0, 40) {
+        match r.range_u64(0, 12) {
+            0 => out.push(r.utf8_string(20)),
+            1 | 2 => out.push(SNIPPETS[r.range_u64(0, SNIPPETS.len())]),
+            _ => out.push(PIECES[r.range_u64(0, PIECES.len())]),
+        }
+    }
+    match r.range_u64(0, 8) { 0 => out.replace("\n", "\r\n"), 1 => out.replace("\n", "\r"), _ => out }
+}
+
+/// Whether `out` is `src` with nothing but the edits of the sanitizer: a space, `0` or `%` in place of a byte, and `;` or
+/// `@` between two bytes. So the length grows only by what was put in, and every line end stays.
+priv fn only_edits(src: [u8], out: [u8]) -> bsafe.prop.PropOutcome {
+    let i: u64 = 0
+    let added: u64 = 0
+    for o in 0..out.len() {
+        let c = out[o]
+        if i < src.len() && c == src[i] { i += 1 }
+        else if c == ';' || c == '@' { added += 1 }
+        else if i < src.len() && src[i] != '\n' && (c == ' ' || c == '0' || c == '%') { i += 1 }
+        else { return bsafe.prop.holds(false, "byte $o of the output is no edit") }
+    }
+    if std.bytes.count_byte(out, '\n') != std.bytes.count_byte(src, '\n') { return bsafe.prop.holds(false, "another number of lines") }
+    bsafe.prop.equal((i, out.len()), (src.len(), src.len() + added))
+}
+
+/// The law above for each stage and for both dialects. The stages for JSX text and for types only put spaces.
+priv fn sanitizes(src: [u8]) -> bsafe.prop.PropOutcome {
+    for (stage, made) in [("js", sanitize_js_slice_mode(src, false)), ("ts", sanitize_js_slice_mode(src, true)), ("declare", terminate_ts_ambient_decls(src, false)),
+        ("declare tsx", terminate_ts_ambient_decls(src, true)), ("jsx text", neutralize_jsx_text(src)), ("types", neutralize_ts_types(src))]
+    {
+        let .Some(out) = made else { continue }
+        if only_edits(src, out) is .Fail { reason: why } { return bsafe.prop.holds(false, "$stage: $why") }
+        if (stage == "jsx text" || stage == "types") && out.len() != src.len() { return bsafe.prop.holds(false, "$stage: another length") }
+    }
+    .Pass
+}
+
+const NAMES: [str; 14] = ["a.js", "a.jsx", "a.mjs", "a.ts", "a.tsx", "a.d.ts", "a.py", "a.pyi", "a.go", "a.rs", "a.blood", "a.vue", "a.sql", "a.md"]
+
+priv fn extracts(raw: [u8]) -> bsafe.prop.PropOutcome {
+    let hash = live_content_hash(raw)
+    for name in NAMES {
+        let .Some(f) = extract_file_facts_safe(name, raw) else { return bsafe.prop.holds(false, "$name has no facts") }
+        if f.file.size_bytes != raw.len() || f.file.content_hash != hash { return bsafe.prop.holds(false, "$name: size ${f.file.size_bytes}, hash ${f.file.content_hash}") }
+        for s in f.symbols {
+            if s.start_line < 1 || s.end_line < s.start_line || s.end_line > f.file.line_count + 1 { return bsafe.prop.holds(false, "$name: ${s.name} at ${s.start_line}-${s.end_line} of ${f.file.line_count}") }
+        }
+        for c in f.calls { if c.line < 1 || c.line > f.file.line_count + 1 { return bsafe.prop.holds(false, "$name: call ${c.callee_name} at ${c.line} of ${f.file.line_count}") } }
+    }
+    .Pass
+}
+
+/// Names, wildcards, classes, groups and slashes, in an order that few of them expect.
+priv fn any_glob(mut r: bsafe.prop.Rng) -> str {
+    let parts = ["*", "**", "**/", "/**", "/", "?", "[a-c]", "[!a]", "[", "]", "[]]", "[^", "{a,b}", "{", "}", ",", "{,a}", "\\", "\\*", "a", "b", "src", ".ts", ".", "-", "!", "\u{E9}", "A"]
+    let out: str = ""
+    for _ in 0..r.range_u64(0, 9) { out.push(if r.range_u64(0, 20) == 0 { r.utf8_string(6) } else { parts[r.range_u64(0, parts.len())].clone() }) }
+    out
+}
+
+priv fn any_path(mut r: bsafe.prop.Rng) -> str {
+    let parts = ["a", "b", "c", "src", ".ts", ".", "-", "/", "/", "/", "*", "?", "[", "{", "}", ",", "\\", "!", "\u{E9}", "A", "\u{1F512}"]
+    let out: str = ""
+    for _ in 0..r.range_u64(0, 9) { out.push(if r.range_u64(0, 20) == 0 { r.utf8_string(6) } else { parts[r.range_u64(0, parts.len())].clone() }) }
+    out
+}
+
+/// A glob with a path. Every other time the glob is the path with wildcards in some places, or it would hardly ever match.
+priv fn glob_and_path(mut r: bsafe.prop.Rng) -> (str, str) {
+    let path = any_path(mut r)
+    if r.bool() { return (any_glob(mut r), path) }
+    let p = if r.range_u64(0, 4) == 0 { "**/" } else { "" }
+    for c in path.chars() {
+        let one = std.text.from_scalar(c)
+        match r.range_u64(0, 10) {
+            0 => p.push("*"),
+            1 => p.push("?"),
+            2 => p.push("**"),
+            3 => p.push("[a-c]"),
+            4 => p.push("{$one,b}"),
+            5 => p.push("$one*"),
+            _ => p.push(one),
+        }
+    }
+    (p, path)
+}
+
+/// Whether `p` matches `path`, or nothing when `p` is no glob.
+priv fn glob_hit(p: str, path: str, fold: bool) -> Option<bool> {
+    let g = try { bcode.glob.compile(p, fold)? } catch { bcode.glob.BadGlob { why: _ } => return .None }
+    .Some(g.matches(path))
+}
+
+/// `path` as a glob for itself alone, with `?` and `*` in place of the character at `at`.
+priv fn escaped(path: str, at: u64, wild: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    for c in path.chars() {
+        let n: u32 = c
+        if i == at && n < 128 && n != '/' { out.push(wild) }
+        else {
+            if n == '*' || n == '?' || n == '[' || n == ']' || n == '{' || n == '}' || n == ',' || n == '\\' || n == '!' { out.push("\\") }
+            out.push(std.text.from_scalar(c))
+        }
+        i += 1
+    }
+    out
+}
+
+/// A glob for a path itself matches that path and no other. A wildcard in place of a character matches at least as much.
+priv fn literal_laws(path: str, other: str) -> bsafe.prop.PropOutcome {
+    for fold in [false, true] {
+        let p = escaped(path, std.u64.MAX, "")
+        if glob_hit(p, path, fold) != .Some(true) { return bsafe.prop.holds(false, "$p does not match its own path") }
+        if !fold && path != other && glob_hit(p, other, fold) != .Some(false) { return bsafe.prop.holds(false, "$p matches another path") }
+        for at in 0..path.len() {
+            for wild in ["?", "*"] {
+                if glob_hit(escaped(path, at, wild), path, fold) != .Some(true) { return bsafe.prop.holds(false, "$wild at $at does not match") }
+            }
+        }
+    }
+    .Pass
+}
+
+/// What a glob matches, a wider one matches too.
+priv fn wider_laws(p: str, path: str) -> bsafe.prop.PropOutcome {
+    for fold in [false, true] {
+        let g = try { bcode.glob.compile(p, fold)? } catch { bcode.glob.BadGlob { why: _ } => return .Pass }
+        let hit = g.matches(path)
+        // The quick ways and both matchers agree.
+        let slow = false
+        for s in g.seqs {
+            let one = bcode.glob.walk_long(g, s, path)
+            if bcode.glob.walk(g, s, path) != one { return bsafe.prop.holds(false, "the matchers differ") }
+            slow = slow || one
+        }
+        if slow != hit { return bsafe.prop.holds(false, "the quick way says $hit") }
+        if glob_hit(p, path, fold) != .Some(hit) { return bsafe.prop.holds(false, "two answers") }
+        // Without case, `[!a]` refuses `A` too.
+        if hit && !fold && !p.contains("[!") && !p.contains("[^") && glob_hit(p, path, true) != .Some(true) { return bsafe.prop.holds(false, "no match without case") }
+        if hit && glob_hit("**/$p", path, fold) != .Some(true) { return bsafe.prop.holds(false, "no match behind **/") }
+        if hit && !p.contains(",") && glob_hit("{zz,$p}", path, fold) != .Some(true) { return bsafe.prop.holds(false, "no match in a group") }
+    }
+    .Pass
+}
+
+priv fn holds_for_source(s: str) -> bsafe.prop.PropOutcome {
+    for lang in ["python", "typescript", "javascript", "tsx", "vue", "blood", "go", "rust", "markdown", "css"] { let _ = parse_symbols(lang, s) }
+    extracts(s)
+}
+
+test "law: the JS sanitizer keeps every line and only makes its own edits" {
+    for seed in 0u64..4 {
+        bsafe.prop.assert_prop(bsafe.prop.prop_check("code in any order", seed, 200, { mut r => any_source(mut r) }, bsafe.prop.shrink_str, { s => sanitizes(s) }))
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_bytes("any bytes", seed, 50, 200, { b => sanitizes(b) }))
+    }
+}
+
+test "law: facts come from any file, with its own size and hash" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check("code in any order", 1, 120, { mut r => any_source(mut r) }, bsafe.prop.shrink_str, { s => holds_for_source(s) }))
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_bytes("any bytes", 2, 50, 200, { b => extracts(b) }))
+}
+
+test "law: a glob for a path matches that path and no other" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("two paths", 1, 400, { mut r => any_path(mut r) }, { mut r => any_path(mut r) }, bsafe.prop.shrink_str, bsafe.prop.shrink_str, { p, q => literal_laws(p, q) }))
+}
+
+test "law: a wider glob matches at least as much" {
+    for seed in 0u64..2 {
+        bsafe.prop.assert_prop(bsafe.prop.prop_check("glob and path", seed, 1000, { mut r => glob_and_path(mut r) },
+            { x, k => bsafe.prop.shrink_pair(x, k, bsafe.prop.shrink_str, bsafe.prop.shrink_str) }, { x => wider_laws(x.0, x.1) }))
+    }
+}
+
+test "law: the random values reach the rules, so the laws above say something" {
+    let changed: u64 = 0
+    let longer: u64 = 0
+    let calls: u64 = 0
+    let hits: u64 = 0
+    for run in 0u64..300 {
+        let r = bsafe.prop.Rng.for_run(0, run)
+        let s = any_source(mut r)
+        if sanitize_js_slice(s) is .Some(out) { changed += 1; if out.len() > s.len() { longer += 1 } }
+        if extract_file_facts_safe("a.tsx", s) is .Some(f) { if f.calls.len() > 0 { calls += 1 } }
+        let q = bsafe.prop.Rng.for_run(0, run)
+        let (p, path) = glob_and_path(mut q)
+        if glob_hit(p, path, false) == .Some(true) { hits += 1 }
+    }
+    let _ = dbg("$changed sources sanitized, $longer of them longer, $calls with calls, and $hits globs that match, of 300 each")
+    assert changed > 50 && longer > 5 && calls > 100 && hits > 40
+}

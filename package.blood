@@ -13,8 +13,8 @@ Package {
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }
-        Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "85be0d79334847245596049fe13d8d71728b8fb7" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "66326db0a7387d1e6336007b6783b87f23225165" }, caps: [.Fs] }
+        Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "f2ec8e823add7746139e73e57fb7e87f18685ae9" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "6f9a64ded402a763f7dcd93f07e10cb48268d949" }, caps: [.Fs] }
         Dep { name: "regex", source: .Blood }
     ]
 }

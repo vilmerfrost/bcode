@@ -48,7 +48,7 @@ Map a checkout, read files, search a checkout or commit, outline symbols and ass
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/f826017df245b5faca62a52fab8d761d337dd74c).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -65,7 +65,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`5bd05a81d94407029a793f73423efec0121b298a`, v2.8.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`5909e486fe6172e4fce9e4db148a1c7afb95220c`, v0.4.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`550f76d80d85b262344aac10eccbf5ebeb0be5d8`, v0.4.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
+Install Blood 0.0.28 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`f2ec8e823add7746139e73e57fb7e87f18685ae9`, v2.8.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`6f9a64ded402a763f7dcd93f07e10cb48268d949`, v0.4.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`f826017df245b5faca62a52fab8d761d337dd74c`, v0.4.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
 
 ```sh
 blood build --release -o ./bcode
