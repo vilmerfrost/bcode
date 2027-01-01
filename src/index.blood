@@ -887,7 +887,6 @@ priv fn extract_file_facts_safe(rel: str, raw: [u8]) -> Option<bsafe.index.FileF
     }
     let .Some(ff) = bsafe.index.extract_file_facts(rel, raw, raw.len(), 0) else { return .None }
     if lang == .Python {
-        extract_python_fstring_calls(rel, raw, ff.symbols, mut ff.calls)
         resolve_py_import_aliases(rel, raw, ff.symbols, mut ff.calls)
     } else if lang == .Sql {
         extract_sql_calls(rel, raw, mut ff.symbols, mut ff.calls)

@@ -44,11 +44,11 @@ MCP treats optional null fields as absent. `code_tree`, `code_check` and `code_g
 
 Repeated single-value flags (flags other than repeatable ones such as `-g`/`--glob`, `--path`, `-e`/`--pattern`, `--kind`, `--route`, `--must-include`/`--include`, `--dep`, `pack --symbol`, and `read --section`, as documented in command help), `base` beside `ref`, and ambiguous Git revision inputs are usage errors. In MCP these return `bad_args: ` and a message that names the argument and lists the allowed ones. Working file reads can return fixed, path-free refusals. Other failures return only their code. Use `args` with two revisions for Git comparisons. `outline` adds bounded declaration signatures. Pack weighs a matching declaration or filename word by how rare the task word is, so a helper named after a common word cannot outrank the named module. Test files rank lower.
 
-Map a checkout, read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.28 throughout, with 0% Python and no Git subprocesses.
+Map a checkout, read files, search a checkout or commit, outline symbols and assemble a small context pack. The CLI and JSON-RPC server share the same implementation. The runtime and tests use Blood 0.0.30 throughout, with 0% Python and no Git subprocesses.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/f826017df245b5faca62a52fab8d761d337dd74c).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/a799c5ae9b9c2e89adea758faba76786eba658ba).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each CLI command logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -65,7 +65,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`f2ec8e823add7746139e73e57fb7e87f18685ae9`, v2.8.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`6f9a64ded402a763f7dcd93f07e10cb48268d949`, v0.4.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`f826017df245b5faca62a52fab8d761d337dd74c`, v0.4.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
+Install Blood 0.0.30 and a C11 compiler. `package.blood` and `package.lock` pin [`bgit`](https://github.com/vilmerfrost/bgit) (`590997d26fa874b716a2f7879d90575013c10e72`, v2.8.0), [`bsafe`](https://github.com/vilmerfrost/bsafe) (`3fdf67b81db1f736e43bbb25644c440523136567`, v0.4.0) and [`btelemetry`](https://github.com/vilmerfrost/btelemetry) (`a799c5ae9b9c2e89adea758faba76786eba658ba`, v0.4.0) directly from GitHub. `bsafe` gets the `.Fs` capability only. `bgit` gets `.Fs` and `.Scheduler`, for its parallel status:
 
 ```sh
 blood build --release -o ./bcode

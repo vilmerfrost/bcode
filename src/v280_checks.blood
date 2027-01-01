@@ -1353,8 +1353,8 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
     bsafe.fixture.write_fixture_tree(root, files)?
 
     // Build an authentic stale legacy snapshot using raw unsanitized `bsafe.index.extract_file_facts`
-    // (has stale `a.ts` type edge, missing `c.py`/`d.vue`/`h.ts`/`i.sql`/`j.ts`/`k.ts`/`n.py`;
-    // `bsafe 0.4.1` already handles `b.js` optional chaining, `f.ts` non-null `!`, and `g.tsx` JSX text).
+    // (has stale `a.ts` type edge, missing `d.vue`/`h.ts`/`i.sql`/`j.ts`/`k.ts`/`n.py`;
+    // `bsafe` already handles `b.js` optional chaining, `c.py` PEP 701 f-strings, `f.ts` non-null `!`, and `g.tsx` JSX text).
     let stale_facts: Vec<bsafe.index.FileFacts> = []
     for pair in files {
         let raw: [u8] = pair.1
@@ -1363,7 +1363,7 @@ fn v0701_stale_v1_snapshot_upgrade_check(base: str) -> bool
         }
     }
     let stale_snap = bsafe.index.CodeSnapshot.from_facts("worktree", "", 0, move stale_facts)
-    if !snap_charge_paths_eq(stale_snap, ["a.ts", "b.js", "e.js", "f.ts"]) { return false }
+    if !snap_charge_paths_eq(stale_snap, ["a.ts", "b.js", "c.py", "e.js", "f.ts"]) { return false }
 
     let wt_hash = bsafe.index.worktree_hash(root)
     let stale_v1_dir = "$xdg/bcode-idx-v1/repo-$wt_hash"

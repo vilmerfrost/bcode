@@ -1,7 +1,7 @@
 Package {
     name: "bcode"
     version: "2.8.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "bcode.main"
     src: "src"
     caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Scheduler]
@@ -9,12 +9,12 @@ Package {
     deps: [
         Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "f826017df245b5faca62a52fab8d761d337dd74c" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "a799c5ae9b9c2e89adea758faba76786eba658ba" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }
-        Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "f2ec8e823add7746139e73e57fb7e87f18685ae9" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "6f9a64ded402a763f7dcd93f07e10cb48268d949" }, caps: [.Fs] }
+        Dep { name: "bgit", source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "590997d26fa874b716a2f7879d90575013c10e72" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "3fdf67b81db1f736e43bbb25644c440523136567" }, caps: [.Fs] }
         Dep { name: "regex", source: .Blood }
     ]
 }
